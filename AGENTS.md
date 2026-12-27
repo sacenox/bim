@@ -13,6 +13,7 @@
 - Skip LSP, autocomplete, snippets, macros, named registers/marks, tabs, and complex ex commands (`:s`, `:g`, `:!`).
 - Config UI backed by a config file.
 - Default theme is Jellybeans, code uses jetbrain mono, chrome uses figtree. (we will add more themes and fonts).
+- Dev install: `~/.local/bin/bim` symlinks to `./bim` (rebuild with `blood build bim.main -o ./bim`), and `Figtree.ttf` installs to `~/.local/share/bim/fonts/Figtree.ttf`.
 
 ## Reference
 

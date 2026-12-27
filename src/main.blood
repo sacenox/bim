@@ -1,15 +1,29 @@
 namespace bim
 
-priv fn resolve_chrome_font_spec(name: str, cwd: str) -> str needs { std.sys.Fs } {
+priv fn resolve_chrome_font_spec(name: str, cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
     if name == "Figtree" {
         let local_font = std.path.join(cwd, "assets/fonts/Figtree.ttf")
         let has_local = std.sys.Fs.exists(local_font) catch { std.sys.IoError { .. } => false }
         if has_local { return local_font }
+        if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+            if !xdg.is_empty() {
+                let p = std.path.join(xdg, "bim/fonts/Figtree.ttf")
+                let ok = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+                if ok { return p }
+            }
+        }
+        if std.sys.Env.var("HOME") is .Some(home) {
+            if !home.is_empty() {
+                let p = std.path.join(home, ".local/share/bim/fonts/Figtree.ttf")
+                let ok = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+                if ok { return p }
+            }
+        }
     }
     name.clone()
 }
 
-priv fn apply_fonts(mut sh: ui.Window, cfg: Config, cwd: str) -> Metrics needs { ui.WindowHost, std.sys.Fs } {
+priv fn apply_fonts(mut sh: ui.Window, cfg: Config, cwd: str) -> Metrics needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
     let chrome_spec = resolve_chrome_font_spec(cfg.chrome_font, cwd)
     let _ = sh.font(FACE_CHROME, chrome_spec, 0u8)
     let _ = sh.font(FACE_CHROME_MED, chrome_spec, 2u8)
