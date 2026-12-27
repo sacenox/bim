@@ -33,15 +33,6 @@ pub fn theme_id_name(id: ThemeId) -> str {
     }
 }
 
-pub fn theme_id_label(id: ThemeId) -> str {
-    match id {
-        .Jellybeans => "Jellybeans (Dark)"
-        .Slate => "Slate (Dark)"
-        .Paper => "Paper (Light)"
-        .Bone => "Bone (Light)"
-    }
-}
-
 pub fn theme_id_from_name(name: str) -> ThemeId {
     if name == "slate" { return .Slate }
     if name == "paper" { return .Paper }
@@ -49,18 +40,69 @@ pub fn theme_id_from_name(name: str) -> ThemeId {
     .Jellybeans
 }
 
-pub fn theme_id_step(id: ThemeId, delta: i64) -> ThemeId {
-    let idx: i64 = match id {
-        .Jellybeans => 0
-        .Slate => 1
-        .Paper => 2
-        .Bone => 3
+@derive(Copy, Eq, Show)
+pub enum LeaderKey {
+    Space,
+    Comma,
+    Backslash,
+    Semicolon,
+}
+
+pub fn leader_key_name(k: LeaderKey) -> str {
+    match k {
+        .Space => "space"
+        .Comma => ","
+        .Backslash => "\\"
+        .Semicolon => ";"
+    }
+}
+
+pub fn leader_key_label(k: LeaderKey) -> str {
+    match k {
+        .Space => "Space"
+        .Comma => ","
+        .Backslash => "\\"
+        .Semicolon => ";"
+    }
+}
+
+pub fn leader_key_from_name(raw: str) -> LeaderKey {
+    let s = raw.trim()
+    if s == "," || s == "comma" { return .Comma }
+    if s == "\\" || s == "backslash" { return .Backslash }
+    if s == ";" || s == "semicolon" { return .Semicolon }
+    .Space
+}
+
+pub fn leader_key_step(k: LeaderKey, delta: i64) -> LeaderKey {
+    let idx: i64 = match k {
+        .Space => 0
+        .Comma => 1
+        .Backslash => 2
+        .Semicolon => 3
     }
     let next = (idx + delta + 4) % 4
-    if next == 1 { return .Slate }
-    if next == 2 { return .Paper }
-    if next == 3 { return .Bone }
-    .Jellybeans
+    if next == 1 { return .Comma }
+    if next == 2 { return .Backslash }
+    if next == 3 { return .Semicolon }
+    .Space
+}
+
+pub fn key_matches_leader(key: ui.KeyIn, leader: LeaderKey) -> bool {
+    match leader {
+        .Space => key == ui.KeyIn.Space
+        .Comma => key == ui.KeyIn.Char { ch: ',' }
+        .Backslash => key == ui.KeyIn.Char { ch: '\\' }
+        .Semicolon => key == ui.KeyIn.Char { ch: ';' }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileGitStatus {
+    None,
+    Added,
+    Modified,
+    Deleted,
 }
 
 @derive(Copy, Eq, Show)

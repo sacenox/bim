@@ -16,12 +16,12 @@ pub struct AppView {
 
 priv fn mode_label(m: Mode) -> str {
     match m {
-        .Normal => "Normal"
-        .Insert => "Insert"
-        .Visual { .. } => "Visual"
-        .VisualLine { .. } => "V-Line"
-        .Command => "Command"
-        .Search => "Search"
+        .Normal => "NORMAL"
+        .Insert => "INSERT"
+        .Visual { .. } => "VISUAL"
+        .VisualLine { .. } => "V-LINE"
+        .Command => "COMMAND"
+        .Search => "SEARCH"
     }
 }
 
@@ -40,7 +40,7 @@ priv fn pending_label(ed: Editor) -> str {
         .Delete => "d"
         .Change => "c"
         .Yank => "y"
-        .Leader => "Space"
+        .Leader => leader_key_label(ed.config.leader_key)
         .Window => "Ctrl-w"
         .Go => "g"
         .FindChar { forward, till } => if forward { if till { "t" } else { "f" } } else { if till { "T" } else { "F" } }
@@ -104,25 +104,26 @@ pub fn update_split_geometry(mut ed: Editor, m: Metrics) {
         ed.splits[i].last_rows = rows_clamped
     }
     let prompt_h: f32 = if ed.tree.prompt_kind != TreePromptKind.None { 32.0 } else { 0.0 }
-    let list_h = if full_body_h > 31.0 + prompt_h { full_body_h - 31.0 - prompt_h } else { 40.0 }
-    let tree_rows = (list_h / 24.0).to_u64()
+    let list_h = if full_body_h > 48.0 + prompt_h { full_body_h - 48.0 - prompt_h } else { 40.0 }
+    let tree_rows = (list_h / TREE_ROW_STRIDE).to_u64()
     ed.tree.last_rows = if tree_rows < 1u64 { 1u64 } else { tree_rows }
 }
 
 priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
+    let _ = m
     let t = ed.theme
     let sw = ed.config.sidebar_width.to_f32()
-    let chrome_pt = ed.config.chrome_font_size.to_f32()
+    let chrome_pt = chrome_font_size_for(ed.config).to_f32()
     let side_st = v.style(ui.Style {
-        bg: .Some(t.surface),
+        bg: .Some(t.bg),
         clip_children: true,
     })
     let hdr_st = v.style(ui.Style {
-        pad: ui.Insets.xy(12.0, 6.0),
+        pad: ui.Insets { left: 16.0, top: 10.0, right: 14.0, bottom: 4.0 },
     })
     let hdr_txt = v.style(ui.Style {
-        color: .Some(if ed.focus == Focus.Tree { t.fg } else { t.muted }),
-        font: ui.Font.sized(chrome_pt - 1.0, FACE_CHROME_MED),
+        color: .Some(t.fg),
+        font: ui.Font.sized(chrome_pt, FACE_CHROME_MED),
     })
     let tag_txt = v.style(ui.Style {
         color: .Some(t.faint),
@@ -136,79 +137,121 @@ priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
             .None => ""
         }
     }
+    let norm_active = if active_path.is_empty() { "" } else { std.path.normalize(active_path) }
+
     v.col("sidebar", ui.Box { w: .Fixed { pt: sw }, h: .Fill, style: side_st }) { mut v =>
-        v.row("tree_hdr", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, justify: .SpaceBetween, style: hdr_st }) { mut v =>
-            v.text("root_lbl", root_name, hdr_txt)
+        v.row("tree_hdr", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, justify: .SpaceBetween, style: hdr_st }) { mut v =>
+            v.text("root_lbl", "${root_name}/", hdr_txt)
             if !ed.tree.respect_gitignore {
-                v.text("ig_lbl", "all files", tag_txt)
+                v.text("ig_lbl", "all", tag_txt)
             }
         }
-        let line_st = v.style(ui.Style { bg: .Some(t.line) })
-        v.rect("tree_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: line_st })
 
         let prompt_h: f32 = if ed.tree.prompt_kind != TreePromptKind.None { 32.0 } else { 0.0 }
-        let list_h = if body_h > 31.0 + prompt_h { body_h - 31.0 - prompt_h } else { 40.0 }
-        let row_h: f32 = 24.0
-        let max_vis = if (list_h / row_h).to_u64() < 1u64 { 1u64 } else { (list_h / row_h).to_u64() }
+        let list_h = if body_h > 48.0 + prompt_h { body_h - 48.0 - prompt_h } else { 40.0 }
+        let max_vis = if (list_h / TREE_ROW_STRIDE).to_u64() < 1u64 { 1u64 } else { (list_h / TREE_ROW_STRIDE).to_u64() }
         let max_scroll = if ed.tree.entries.len() > max_vis { ed.tree.entries.len() - max_vis } else { 0u64 }
         let start = if ed.tree.scroll > max_scroll { max_scroll } else { ed.tree.scroll }
         let end = if start + max_vis < ed.tree.entries.len() { start + max_vis } else { ed.tree.entries.len() }
 
-        let sel_bg = v.style(ui.Style {
-            bg: .Some(if ed.focus == Focus.Tree { t.selection } else { t.raised }),
-            pad: ui.Insets.xy(10.0, 3.0),
+        let row_focus_bg = v.style(ui.Style {
+            bg: .Some(t.selection),
+            radius: 5.0,
+            pad: ui.Insets.xy(8.0, 0.0),
+        })
+        let row_open_bg = v.style(ui.Style {
+            bg: .Some(t.raised),
+            radius: 5.0,
+            pad: ui.Insets.xy(8.0, 0.0),
         })
         let row_plain = v.style(ui.Style {
             hover_bg: .Some(t.raised),
-            pad: ui.Insets.xy(10.0, 3.0),
+            radius: 5.0,
+            pad: ui.Insets.xy(8.0, 0.0),
         })
         let dir_txt = v.style(ui.Style {
             color: .Some(t.accent),
-            font: ui.Font.sized(chrome_pt - 1.0, FACE_CHROME_MED),
+            font: ui.Font.sized(chrome_pt - 0.5, FACE_CHROME),
         })
         let file_txt = v.style(ui.Style {
             color: .Some(t.fg),
-            font: ui.Font.sized(chrome_pt - 1.0, FACE_CHROME),
+            font: ui.Font.sized(chrome_pt - 0.5, FACE_CHROME),
         })
         let open_txt = v.style(ui.Style {
-            color: .Some(t.mode_cmd),
-            font: ui.Font.sized(chrome_pt - 1.0, FACE_CHROME_MED),
+            color: .Some(t.fg),
+            font: ui.Font.sized(chrome_pt - 0.5, FACE_CHROME_MED),
         })
-        let chev_txt = v.style(ui.Style {
-            color: .Some(t.faint),
-            font: ui.Font.sized(chrome_pt - 2.0, FACE_CODE),
-        })
+        let dot_add = v.style(ui.Style { bg: .Some(t.git_add), radius: 3.0 })
+        let dot_mod = v.style(ui.Style { bg: .Some(t.git_mod), radius: 3.0 })
+        let dot_del = v.style(ui.Style { bg: .Some(t.git_del), radius: 3.0 })
 
-        v.col("tree_list", ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+        v.col("tree_list", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
             for idx in start..end {
                 let entry = ed.tree.entries[idx].clone()
                 let is_sel = idx == ed.tree.selected
-                let is_open = !entry.is_dir && !active_path.is_empty() && entry.path == active_path
+                let is_open = !entry.is_dir && !norm_active.is_empty() && std.path.normalize(entry.path) == norm_active
                 let indent = entry.depth.to_f32() * 14.0
+                let row_st = if is_sel && ed.focus == Focus.Tree {
+                    row_focus_bg
+                } else if is_open {
+                    row_open_bg
+                } else {
+                    row_plain
+                }
+                let git_st = if entry.is_dir {
+                    FileGitStatus.None
+                } else {
+                    editor_file_git_status(ed, entry.path)
+                }
                 v.row_ix(idx, ui.Box {
-                    h: .Fixed { pt: row_h },
+                    h: .Fixed { pt: TREE_ROW_H },
                     align: .Center,
+                    justify: .SpaceBetween,
                     gap: 6.0,
-                    style: if is_sel { sel_bg } else { row_plain },
+                    style: row_st,
                 }) { mut v =>
                     v.on_click(Msg.ClickTree { idx })
-                    if indent > 0.0 {
-                        v.rect("ind", ui.Box { w: .Fixed { pt: indent }, h: .Fixed { pt: 1.0 } })
+                    v.row("tr_l", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                        if indent > 0.0 {
+                            v.rect("ind", ui.Box { w: .Fixed { pt: indent }, h: .Fixed { pt: 1.0 } })
+                        }
+                        v.row("chv_box", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            if entry.is_dir {
+                                let chv_img = if entry.expanded { ed.icons.chev_down } else { ed.icons.chev_right }
+                                if !chv_img.is_none() {
+                                    v.image("chv", ui.Size { w: 11.0, h: 11.0 }, chv_img)
+                                }
+                            }
+                        }
+                        let icon_img = if entry.is_dir {
+                            if entry.expanded { ed.icons.folder_open } else { ed.icons.folder }
+                        } else if is_image_path(entry.path) {
+                            ed.icons.file_image
+                        } else {
+                            ed.icons.file
+                        }
+                        if !icon_img.is_none() {
+                            v.image("ico", ui.Size { w: 15.0, h: 15.0 }, icon_img)
+                        }
+                        let label = if entry.is_dir { "${entry.name}/" } else { entry.name }
+                        let name_st = if entry.is_dir {
+                            dir_txt
+                        } else if is_open {
+                            open_txt
+                        } else {
+                            file_txt
+                        }
+                        v.text("nm", label, name_st)
                     }
-                    let prefix = if entry.is_dir {
-                        if entry.expanded { "v" } else { ">" }
-                    } else {
-                        " "
+                    if git_st != FileGitStatus.None {
+                        let dot_st = match git_st {
+                            .Added => dot_add
+                            .Modified => dot_mod
+                            .Deleted => dot_del
+                            .None => dot_mod
+                        }
+                        v.rect("gdot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
                     }
-                    v.text("chv", prefix, chev_txt)
-                    let name_st = if entry.is_dir {
-                        dir_txt
-                    } else if is_open {
-                        open_txt
-                    } else {
-                        file_txt
-                    }
-                    v.text("nm", entry.name, name_st)
                 }
             }
         }
@@ -244,13 +287,14 @@ priv fn draw_image_split(ed: Editor, split_idx: u64, asset: ImageAsset, pane_w: 
         bg: .Some(t.bg),
         clip_children: true,
     })
+    let chrome_pt = chrome_font_size_for(ed.config).to_f32()
     let cap_st = v.style(ui.Style {
         color: .Some(if is_active { t.muted } else { t.faint }),
-        font: ui.Font.sized(ed.config.chrome_font_size.to_f32() - 1.0, FACE_CHROME),
+        font: ui.Font.sized(chrome_pt - 1.0, FACE_CHROME),
     })
     let err_st = v.style(ui.Style {
         color: .Some(t.danger),
-        font: ui.Font.sized(ed.config.chrome_font_size.to_f32(), FACE_CHROME),
+        font: ui.Font.sized(chrome_pt, FACE_CHROME),
     })
     v.col_ix(split_idx, ui.Box {
         w: .Fixed { pt: pane_w },
@@ -311,7 +355,7 @@ priv fn draw_text_split(ed: Editor, m: Metrics, split_idx: u64, bi: u64, pane_w:
     let sp = ed.splits[split_idx].clone()
     let buf = ed.buffers[bi].clone()
     let is_active = split_idx == ed.active_split && ed.focus == Focus.Editor
-    let code_pt = ed.config.code_font_size.to_f32()
+    let code_pt = ed.config.font_size.to_f32()
     let code_font = ui.Font.sized(code_pt, FACE_CODE)
     let cw = m.cell_w
     let lh = m.cell_h
@@ -484,23 +528,35 @@ priv fn draw_text_split(ed: Editor, m: Metrics, split_idx: u64, bi: u64, pane_w:
 }
 
 priv fn scroll_pct_label(ed: Editor) -> str {
-    let .Some(bi) = editor_active_buffer_idx(ed) else { return "" }
-    let total = ed.buffers[bi].lines.len()
-    if total <= 1u64 { return "All" }
-    let sp = ed.splits[ed.active_split].clone()
-    if sp.cursor.line == 0u64 { return "Top" }
-    if sp.cursor.line + 1u64 >= total { return "Bot" }
-    let pct = ((sp.cursor.line + 1u64) * 100u64) / total
-    "${pct}%"
+    if editor_active_buffer_idx(ed) is .Some(bi) {
+        let total = ed.buffers[bi].lines.len()
+        if total <= 1u64 { return "All" }
+        let sp = ed.splits[ed.active_split].clone()
+        if sp.cursor.line == 0u64 { return "Top" }
+        if sp.cursor.line + 1u64 >= total { return "Bot" }
+        let pct = ((sp.cursor.line + 1u64) * 100u64) / total
+        return "${pct}%"
+    }
+    if editor_active_image_idx(ed) is .Some(ii) {
+        let pct = (ed.images[ii].zoom * 100.0).to_u64()
+        return "${pct}%"
+    }
+    ""
 }
 
 priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
     let t = ed.theme
-    let pt = ed.config.chrome_font_size.to_f32() - 1.0
+    let pt = chrome_font_size_for(ed.config).to_f32() - 1.0
     let bar_st = v.style(ui.Style {
         bg: .Some(t.bg),
-        pad: ui.Insets.xy(12.0, 0.0),
+        pad: ui.Insets { left: 16.0, top: 0.0, right: 12.0, bottom: 0.0 },
     })
+    let gear_btn_st = v.style(ui.Style {
+        bg: if ed.focus == Focus.Config { .Some(t.raised) } else { .None },
+        hover_bg: .Some(t.raised),
+        radius: 4.0,
+    })
+    let gear_img = if ed.focus == Focus.Config { ed.icons.gear_active } else { ed.icons.gear }
     let mode_st = v.style(ui.Style {
         color: .Some(mode_color(t, ed.mode)),
         font: ui.Font.sized(pt, FACE_CHROME_MED),
@@ -517,6 +573,10 @@ priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
         color: .Some(t.muted),
         font: ui.Font.sized(pt, FACE_CHROME),
     })
+    let ft_st = v.style(ui.Style {
+        color: .Some(t.accent),
+        font: ui.Font.sized(pt, FACE_CHROME),
+    })
     let err_st = v.style(ui.Style {
         color: .Some(t.danger),
         font: ui.Font.sized(pt, FACE_CHROME),
@@ -524,16 +584,6 @@ priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
     let add_st = v.style(ui.Style { color: .Some(t.git_add), font: ui.Font.sized(pt, FACE_CODE) })
     let mod_st = v.style(ui.Style { color: .Some(t.git_mod), font: ui.Font.sized(pt, FACE_CODE) })
     let del_st = v.style(ui.Style { color: .Some(t.git_del), font: ui.Font.sized(pt, FACE_CODE) })
-    let cfg_btn = v.style(ui.Style {
-        pad: ui.Insets.xy(6.0, 2.0),
-        radius: 3.0,
-        hover_bg: .Some(t.raised),
-    })
-    let cfg_btn_txt = v.style(ui.Style {
-        color: .Some(t.muted),
-        hover_color: .Some(t.fg),
-        font: ui.Font.sized(pt, FACE_CHROME),
-    })
 
     let sep_st = v.style(ui.Style { bg: .Some(t.line) })
     v.rect("status_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
@@ -559,44 +609,20 @@ priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
     let ft = match editor_active_buffer_idx(ed) {
         .Some(bi) => ed.buffers[bi].filetype.clone()
         .None => match editor_active_image_idx(ed) {
-            .Some(ii) => ed.images[ii].format_label.clone()
+            .Some(ii) => lower_ascii(ed.images[ii].format_label.clone())
             .None => "plain"
-        }
-    }
-    let pos_lbl = match editor_active_buffer_idx(ed) {
-        .Some(_) => {
-            let c = ed.splits[ed.active_split].cursor
-            "${c.line + 1u64}:${c.col + 1u64}"
-        }
-        .None => match editor_active_image_idx(ed) {
-            .Some(ii) => "${ed.images[ii].width}x${ed.images[ii].height}"
-            .None => ""
         }
     }
     let pct_lbl = scroll_pct_label(ed)
     let pend = pending_label(ed)
 
-    v.row("statusline", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
-        v.row("st_left", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+    v.row("statusline", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
+        v.row("st_left", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 14.0 }) { mut v =>
             v.text("st_mode", mode_label(ed.mode), mode_st)
-            v.row("st_file", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+            v.row("st_file", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
                 v.text("st_fname", fname, file_st)
                 if is_dirty {
                     v.text("st_dirty", "+", dirty_st)
-                }
-            }
-            if ed.git_branch is .Some(br) {
-                v.row("st_git", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
-                    v.text("st_br", br, muted_st)
-                    if git_counts.added > 0u64 {
-                        v.text("st_ga", "+${git_counts.added}", add_st)
-                    }
-                    if git_counts.modified > 0u64 {
-                        v.text("st_gm", "~${git_counts.modified}", mod_st)
-                    }
-                    if git_counts.deleted > 0u64 {
-                        v.text("st_gd", "-${git_counts.deleted}", del_st)
-                    }
                 }
             }
             if !ed.status_msg.is_empty() {
@@ -607,16 +633,39 @@ priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
             if !pend.is_empty() {
                 v.text("st_pend", pend, dirty_st)
             }
-            v.text("st_ft", ft, muted_st)
-            if !pos_lbl.is_empty() {
-                v.text("st_pos", pos_lbl, muted_st)
+            if ed.git_branch is .Some(br) {
+                v.row("st_git", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("st_br", br, file_st)
+                    if git_counts.added > 0u64 || git_counts.modified > 0u64 || git_counts.deleted > 0u64 {
+                        v.row("st_gcnt", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                            if git_counts.added > 0u64 {
+                                v.text("st_ga", "+${git_counts.added}", add_st)
+                            }
+                            if git_counts.modified > 0u64 {
+                                v.text("st_gm", "~${git_counts.modified}", mod_st)
+                            }
+                            if git_counts.deleted > 0u64 {
+                                v.text("st_gd", "-${git_counts.deleted}", del_st)
+                            }
+                        }
+                    }
+                }
             }
+            v.text("st_ft", ft, ft_st)
             if !pct_lbl.is_empty() {
                 v.text("st_pct", pct_lbl, muted_st)
             }
-            v.row("st_cfg", ui.Box { w: .Hug, h: .Hug, style: cfg_btn }) { mut v =>
+            v.row("st_cfg", ui.Box {
+                w: .Fixed { pt: 24.0 },
+                h: .Fixed { pt: 24.0 },
+                align: .Center,
+                justify: .Center,
+                style: gear_btn_st,
+            }) { mut v =>
                 v.on_click(Msg.ClickConfigOpen)
-                v.text("st_cfg_lbl", "Config", cfg_btn_txt)
+                if !gear_img.is_none() {
+                    v.image("st_gear", ui.Size { w: 15.0, h: 15.0 }, gear_img)
+                }
             }
         }
     }
@@ -629,16 +678,17 @@ priv fn draw_cmdline(ed: Editor, mut v: ui.View<Msg>) {
     v.rect("cmd_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
     let bar_st = v.style(ui.Style {
         bg: .Some(t.surface),
-        pad: ui.Insets.xy(12.0, 0.0),
+        pad: ui.Insets.xy(16.0, 0.0),
     })
     let prefix = if ed.mode == Mode.Command { ":" } else { "/" }
+    let cmd_pt = ed.config.font_size.to_f32() - 1.0
     let txt_st = v.style(ui.Style {
         color: .Some(t.fg),
-        font: ui.Font.sized(ed.config.code_font_size.to_f32() - 1.0, FACE_CODE),
+        font: ui.Font.sized(cmd_pt, FACE_CODE),
     })
     let pfx_st = v.style(ui.Style {
         color: .Some(t.mode_cmd),
-        font: ui.Font.sized(ed.config.code_font_size.to_f32() - 1.0, FACE_CODE),
+        font: ui.Font.sized(cmd_pt, FACE_CODE),
     })
     v.row("cmdline", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 4.0, style: bar_st }) { mut v =>
         v.text("cmd_pfx", prefix, pfx_st)
@@ -648,7 +698,7 @@ priv fn draw_cmdline(ed: Editor, mut v: ui.View<Msg>) {
 
 priv fn draw_picker_overlay(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
     let t = ed.theme
-    let pt = ed.config.chrome_font_size.to_f32()
+    let pt = chrome_font_size_for(ed.config).to_f32()
     let scrim_st = v.style(ui.Style {
         bg: .Some(t.scrim),
         overlay: true,
@@ -738,37 +788,29 @@ priv fn draw_picker_overlay(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
 }
 
 priv fn config_row_value(cfg: Config, idx: u64) -> (str, str) {
-    if idx == 0u64 { return ("Theme", theme_id_label(cfg.theme)) }
-    if idx == 1u64 { return ("Code font", cfg.code_font.clone()) }
-    if idx == 2u64 { return ("Chrome font", cfg.chrome_font.clone()) }
-    if idx == 3u64 { return ("Code font size", "${cfg.code_font_size} px") }
-    if idx == 4u64 { return ("Chrome font size", "${cfg.chrome_font_size} px") }
-    if idx == 5u64 { return ("Respect .gitignore", if cfg.respect_gitignore { "On" } else { "Off" }) }
-    if idx == 6u64 { return ("Relative line numbers", if cfg.relative_line_numbers { "On" } else { "Off" }) }
-    if idx == 7u64 { return ("Word-boundary soft wrap", if cfg.soft_wrap { "On" } else { "Off" }) }
-    if idx == 8u64 { return ("Tab width", "${cfg.tab_width} spaces") }
-    ("Sidebar width", "${cfg.sidebar_width} px")
+    if idx == 0u64 { return ("Font size", "${cfg.font_size} px") }
+    ("Leader key", leader_key_label(cfg.leader_key))
 }
 
 priv fn draw_config_overlay(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
     let t = ed.theme
-    let pt = ed.config.chrome_font_size.to_f32()
+    let pt = chrome_font_size_for(ed.config).to_f32()
     let scrim_st = v.style(ui.Style {
         bg: .Some(t.scrim),
         overlay: true,
     })
-    let panel_w = if m.vp_w > 600.0 { 540.0 } else { m.vp_w - 40.0 }
+    let panel_w = if m.vp_w > 480.0 { 420.0 } else { m.vp_w - 40.0 }
     let panel_st = v.style(ui.Style {
         bg: .Some(t.surface),
         border: .Some(t.line),
         border_w: 1.0,
-        radius: 4.0,
+        radius: 6.0,
         clip_children: true,
     })
     let title_st = v.style(ui.Style { color: .Some(t.fg), font: ui.Font.sized(pt + 1.0, FACE_CHROME_MED) })
     let sub_st = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(pt - 2.0, FACE_CODE) })
-    let row_sel = v.style(ui.Style { bg: .Some(t.raised), radius: 3.0, pad: ui.Insets.xy(10.0, 6.0) })
-    let row_norm = v.style(ui.Style { hover_bg: .Some(t.raised), radius: 3.0, pad: ui.Insets.xy(10.0, 6.0) })
+    let row_sel = v.style(ui.Style { bg: .Some(t.raised), radius: 4.0, pad: ui.Insets.xy(10.0, 6.0) })
+    let row_norm = v.style(ui.Style { hover_bg: .Some(t.raised), radius: 4.0, pad: ui.Insets.xy(10.0, 6.0) })
     let lbl_st = v.style(ui.Style { color: .Some(t.fg), font: ui.Font.sized(pt, FACE_CHROME) })
     let val_st = v.style(ui.Style { color: .Some(t.accent), font: ui.Font.sized(pt - 1.0, FACE_CODE) })
     let step_btn = v.style(ui.Style {
@@ -776,8 +818,8 @@ priv fn draw_config_overlay(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
         hover_bg: .Some(t.selection),
         border: .Some(t.line),
         border_w: 1.0,
-        radius: 3.0,
-        pad: ui.Insets.xy(8.0, 2.0),
+        radius: 4.0,
+        pad: ui.Insets.xy(9.0, 3.0),
     })
     let step_txt = v.style(ui.Style {
         color: .Some(t.fg),
@@ -790,8 +832,8 @@ priv fn draw_config_overlay(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
         v.col("cfg_panel", ui.Box {
             w: .Fixed { pt: panel_w },
             h: .Hug,
-            pad: ui.Insets.all(18.0),
-            gap: 12.0,
+            pad: ui.Insets.all(20.0),
+            gap: 14.0,
             style: panel_st,
         }) { mut v =>
             v.on_click(Msg.Noop)
@@ -801,23 +843,25 @@ priv fn draw_config_overlay(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
             }
             let sep_st = v.style(ui.Style { bg: .Some(t.line) })
             v.rect("cfg_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
-            v.col("cfg_rows", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+            v.col("cfg_rows", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
                 for idx in 0u64..CONFIG_ITEM_COUNT {
                     let (label, val) = config_row_value(ed.config, idx)
                     v.row_ix(idx, ui.Box {
-                        h: .Fixed { pt: 34.0 },
+                        h: .Fixed { pt: 38.0 },
                         align: .Center,
                         justify: .SpaceBetween,
                         style: if idx == ed.config_selected { row_sel } else { row_norm },
                     }) { mut v =>
                         v.on_click(Msg.ConfigSelect { idx })
                         v.text("cl", label, lbl_st)
-                        v.row("cv_wrap", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        v.row("cv_wrap", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
                             v.row("cm", ui.Box { w: .Hug, h: .Hug, style: step_btn }) { mut v =>
                                 v.on_click(Msg.ConfigAdjust { idx, delta: -1 })
                                 v.text("cml", "-", step_txt)
                             }
-                            v.text("cv", val, val_st)
+                            v.row("cv_box", ui.Box { w: .Fixed { pt: 58.0 }, h: .Hug, align: .Center, justify: .Center }) { mut v =>
+                                v.text("cv", val, val_st)
+                            }
                             v.row("cp", ui.Box { w: .Hug, h: .Hug, style: step_btn }) { mut v =>
                                 v.on_click(Msg.ConfigAdjust { idx, delta: 1 })
                                 v.text("cpl", "+", step_txt)
@@ -826,7 +870,7 @@ priv fn draw_config_overlay(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
                     }
                 }
             }
-            v.text("cfg_hint", "j/k move · h/l or Enter change · Esc close (auto-saves)", hint_st)
+            v.text("cfg_hint", "j/k select · h/l adjust · Esc close", hint_st)
         }
     }
 }

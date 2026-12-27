@@ -52,7 +52,19 @@ test "vim leader vsplit and ex commands" {
 
         exec_ex_command(mut ed, "config")
         assert(ed.focus == Focus.Config)
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'l' }, ui.Mods {}, .None)
+        assert(ed.config.font_size == 16u64)
+        assert(ed.fonts_dirty)
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'j' }, ui.Mods {}, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'l' }, ui.Mods {}, .None)
+        assert(ed.config.leader_key == LeaderKey.Comma)
         handle_key(mut ed, ui.KeyIn.Escape, ui.Mods {}, .None)
         assert(ed.focus == Focus.Editor)
+
+        send_ch(mut ed, '*')
+        assert(ed.search_highlight)
+        send_ch(mut ed, ',')
+        send_ch(mut ed, 'h')
+        assert(!ed.search_highlight)
     }
 }

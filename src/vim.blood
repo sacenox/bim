@@ -168,9 +168,12 @@ priv fn handle_tree_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { st
         }
         return
     }
+    if key_matches_leader(key, ed.config.leader_key) {
+        ed.pending = .Leader
+        return
+    }
     match key {
         .Escape => { ed.focus = .Editor }
-        .Space => { ed.pending = .Leader }
         .Down => {
             if ed.tree.selected + 1u64 < ed.tree.entries.len() { ed.tree.selected += 1u64 }
             tree_ensure_selected_visible(mut ed.tree)
@@ -1025,8 +1028,18 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
         }
         return
     }
-    if key == ui.KeyIn.Space {
+    if key_matches_leader(key, ed.config.leader_key) {
         ed.pending = .Leader
+        return
+    }
+    if key == ui.KeyIn.Space {
+        if editor_active_buffer_idx(ed) is .Some(bi) {
+            let count = take_count(mut ed)
+            let sp = ed.active_split
+            let cur = ed.splits[sp].cursor
+            ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], Pos { line: cur.line, col: cur.col + count }, false)
+            sync_desired_vcol(mut ed, bi)
+        }
         return
     }
     if key == ui.KeyIn.Escape {

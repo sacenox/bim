@@ -98,6 +98,42 @@ pub fn compute_git_marks_from_blobs(head_bytes: [u8], cur_bytes: [u8], line_coun
     }
 }
 
+pub fn git_worktree_statuses(dir: str) -> Map<str, FileGitStatus> needs { std.sys.Fs } {
+    let out: Map<str, FileGitStatus> = Map.new()
+    let opt_repo: Option<git.Repo> = try git.discover(dir)
+    let .Some(repo) = opt_repo else { return out }
+    let resolved_root = std.sys.Fs.resolve(repo.root) catch { std.sys.IoError { .. } => repo.root.clone() }
+    let opts = git.status.Options.default()
+    let entries_opt: Option<Vec<git.status.Entry>> = try git.status.status(repo, opts)
+    let .Some(entries) = entries_opt else { return out }
+    for i in 0u64..entries.len() {
+        let e = entries[i].clone()
+        let st = if e.worktree == git.status.WorktreeState.Untracked
+            || e.worktree == git.status.WorktreeState.Added
+            || e.index == git.status.IndexState.Added
+        {
+            FileGitStatus.Added
+        } else if e.worktree == git.status.WorktreeState.Deleted
+            || e.index == git.status.IndexState.Deleted
+        {
+            FileGitStatus.Deleted
+        } else if e.worktree == git.status.WorktreeState.Modified
+            || e.worktree == git.status.WorktreeState.TypeChanged
+            || e.index == git.status.IndexState.Modified
+            || e.index == git.status.IndexState.TypeChanged
+        {
+            FileGitStatus.Modified
+        } else {
+            FileGitStatus.None
+        }
+        if st != FileGitStatus.None {
+            let full = std.path.normalize(std.path.join(resolved_root, e.path))
+            out.insert(full, st)
+        }
+    }
+    out
+}
+
 pub fn git_diff_buffer(b: Buffer) -> GitDiffResult needs { std.sys.Fs } {
     let line_count = b.lines.len()
     let empty = GitDiffResult {

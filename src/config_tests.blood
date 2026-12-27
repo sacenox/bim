@@ -5,8 +5,8 @@ test "config roundtrip preserves all fields" {
         theme: .Paper,
         code_font: "JetBrains Mono",
         chrome_font: "Figtree",
-        code_font_size: 16u64,
-        chrome_font_size: 15u64,
+        font_size: 16u64,
+        leader_key: .Comma,
         respect_gitignore: false,
         relative_line_numbers: false,
         soft_wrap: false,
@@ -23,9 +23,34 @@ test "config falls back to defaults on invalid toml" {
     assert(cfg == default_config())
 }
 
-test "theme step wraps around" {
-    let t = theme_id_step(.Jellybeans, 1)
-    assert(t == .Slate)
-    let back = theme_id_step(.Jellybeans, -1)
-    assert(back == .Bone)
+test "leader step wraps around and chrome font scales" {
+    assert(leader_key_step(.Space, 1) == .Comma)
+    assert(leader_key_step(.Space, -1) == .Semicolon)
+    assert(leader_key_from_name("\\") == .Backslash)
+    assert(chrome_font_size_for(Config { font_size: 15u64 }) == 14u64)
+    assert(chrome_font_size_for(Config { font_size: 11u64 }) == 11u64)
+}
+
+test "svg icons rasterize non-empty alpha" {
+    let icons = [
+        svg_gear("#888888"),
+        svg_chev_right("#888888"),
+        svg_chev_down("#888888"),
+        svg_folder("#8fbfdc"),
+        svg_folder_open("#8fbfdc"),
+        svg_file("#888888"),
+        svg_file_image("#888888"),
+    ]
+    for i in 0u64..icons.len() {
+        let raw = std.bytes.of_str(icons[i])
+        let surf_r = try svg.render(raw.view_of(), 30u64, 30u64)
+        let .Ok(surf) = surf_r else { assert(false); continue }
+        let non_zero = 0u64
+        let p = 3u64
+        while p < surf.pixels.len() {
+            if surf.pixels[p] > 0u8 { non_zero += 1u64 }
+            p += 4u64
+        }
+        assert(non_zero > 10u64)
+    }
 }

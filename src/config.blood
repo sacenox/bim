@@ -5,8 +5,8 @@ pub struct Config {
     pub theme: ThemeId = .Jellybeans,
     pub code_font: str = "JetBrainsMono Nerd Font",
     pub chrome_font: str = "Figtree",
-    pub code_font_size: u64 = 15u64,
-    pub chrome_font_size: u64 = 14u64,
+    pub font_size: u64 = 15u64,
+    pub leader_key: LeaderKey = .Space,
     pub respect_gitignore: bool = true,
     pub relative_line_numbers: bool = true,
     pub soft_wrap: bool = true,
@@ -18,42 +18,8 @@ pub fn default_config() -> Config {
     Config {}
 }
 
-pub fn code_font_presets() -> Vec<str> {
-    [
-        "JetBrainsMono Nerd Font",
-        "JetBrains Mono",
-        "DejaVu Sans Mono",
-        "Bitstream Vera Sans Mono",
-    ]
-}
-
-pub fn chrome_font_presets() -> Vec<str> {
-    [
-        "Figtree",
-        "Adwaita Sans",
-        "DejaVu Sans",
-        "JetBrainsMono Nerd Font",
-    ]
-}
-
-pub fn step_preset(current: str, presets: Vec<str>, delta: i64) -> str {
-    let n = presets.len()
-    if n == 0u64 { return current.clone() }
-    let idx: i64 = 0
-    let found = false
-    for i in 0u64..n {
-        if presets[i] == current {
-            idx = i.to_i64()
-            found = true
-        }
-    }
-    let next = if !found {
-        0u64
-    } else {
-        let m = n.to_i64()
-        (((idx + delta) % m + m) % m).to_u64()
-    }
-    presets[next].clone()
+pub fn chrome_font_size_for(cfg: Config) -> u64 {
+    if cfg.font_size > 12u64 { cfg.font_size - 1u64 } else { cfg.font_size }
 }
 
 pub fn config_path() -> str needs { std.sys.Env } {
@@ -89,11 +55,11 @@ pub fn parse_config(raw: str) -> Config {
     if val.get_str("chrome_font") is .Some(v) {
         if !v.is_empty() { cfg.chrome_font = v }
     }
-    if val.get_int("code_font_size") is .Some(v) {
-        cfg.code_font_size = clamp_u64(v, 10u64, 32u64)
+    if val.get_int("font_size") is .Some(v) {
+        cfg.font_size = clamp_u64(v, 10u64, 32u64)
     }
-    if val.get_int("chrome_font_size") is .Some(v) {
-        cfg.chrome_font_size = clamp_u64(v, 10u64, 28u64)
+    if val.get_str("leader_key") is .Some(v) {
+        cfg.leader_key = leader_key_from_name(v)
     }
     if val.get_bool("respect_gitignore") is .Some(v) {
         cfg.respect_gitignore = v
@@ -125,10 +91,10 @@ pub fn serialize_config(cfg: Config) -> str {
     out.push_str(toml.format_toml_string(cfg.code_font))
     out.push_str("\nchrome_font = ")
     out.push_str(toml.format_toml_string(cfg.chrome_font))
-    out.push_str("\ncode_font_size = ")
-    out.push_u64(cfg.code_font_size)
-    out.push_str("\nchrome_font_size = ")
-    out.push_u64(cfg.chrome_font_size)
+    out.push_str("\nfont_size = ")
+    out.push_u64(cfg.font_size)
+    out.push_str("\nleader_key = ")
+    out.push_str(toml.format_toml_string(leader_key_name(cfg.leader_key)))
     out.push_str("\nrespect_gitignore = ")
     out.push_str(bool_str(cfg.respect_gitignore))
     out.push_str("\nrelative_line_numbers = ")

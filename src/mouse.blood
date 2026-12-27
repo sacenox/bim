@@ -1,5 +1,7 @@
 namespace bim
 
+pub const TREE_ROW_H: f32 = 28.0
+pub const TREE_ROW_STRIDE: f32 = 30.0
 pub const TEXT_PAD_TOP: f32 = 12.0
 pub const TEXT_PAD_LEFT: f32 = 12.0
 pub const GIT_GUTTER_W: f32 = 3.0
@@ -7,7 +9,7 @@ pub const NUM_GUTTER_GAP: f32 = 8.0
 pub const NUM_GUTTER_COLS: u64 = 4u64
 pub const TEXT_GUTTER_GAP: f32 = 14.0
 pub const DIVIDER_GRAB_HALF: f32 = 4.0
-pub const STATUSLINE_H: f32 = 29.0
+pub const STATUSLINE_H: f32 = 31.0
 pub const CMDLINE_H: f32 = 29.0
 pub const MOUSE_MULTI_CLICK_NS: u64 = 500_000_000u64
 pub const MOUSE_AUTOSCROLL_NS: u64 = 50_000_000u64
@@ -88,7 +90,8 @@ pub fn text_gutter_x(cell_w: f32) -> f32 {
 
 pub fn workspace_body_h(ed: Editor, m: Metrics) -> f32 {
     let cmd_h: f32 = if ed.mode == Mode.Command || ed.mode == Mode.Search { CMDLINE_H } else { 0.0 }
-    if m.vp_h > STATUSLINE_H + cmd_h { m.vp_h - STATUSLINE_H - cmd_h } else { 100.0 }
+    let chrome = STATUSLINE_H + cmd_h
+    if m.vp_h > chrome + 40.0 { m.vp_h - chrome } else { 40.0 }
 }
 
 pub fn sidebar_total_w(ed: Editor) -> f32 {
@@ -173,7 +176,14 @@ pub fn pointer_cursor_for(ed: Editor, m: Metrics, ms: MouseState) -> ui.PointerC
         .Divider { .. } => .ResizeEW
         .SplitText { in_gutter, .. } => if in_gutter { .Default } else { .Text }
         .Sidebar => .Pointer
-        .StatusBar => if ms.x >= m.vp_w - 84.0 { .Pointer } else { .Default }
+        .StatusBar => {
+            let body_h = workspace_body_h(ed, m)
+            if ms.y < body_h + STATUSLINE_H && ms.x >= m.vp_w - 38.0 && ms.x <= m.vp_w - 10.0 {
+                .Pointer
+            } else {
+                .Default
+            }
+        }
         .Overlay | .SplitImage { .. } => .Default
     }
 }
@@ -553,10 +563,12 @@ pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.But
 
 priv fn apply_text_drag(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f32) {
     let body_h = workspace_body_h(ed, m)
-    let clamped_y = if y < TEXT_PAD_TOP {
-        TEXT_PAD_TOP
-    } else if y >= body_h {
-        if body_h > 1.0 { body_h - 1.0 } else { 0.0 }
+    let top_y = TEXT_PAD_TOP
+    let bot_y = body_h
+    let clamped_y = if y < top_y {
+        top_y
+    } else if y >= bot_y {
+        if bot_y > top_y + 1.0 { bot_y - 1.0 } else { top_y }
     } else {
         y
     }

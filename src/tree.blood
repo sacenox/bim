@@ -29,6 +29,7 @@ pub struct TreeState {
     pub respect_gitignore: bool = true,
     pub expanded: Set<str> = Set.new(),
     pub entries: Vec<TreeEntry> = [],
+    pub git_status: Map<str, FileGitStatus> = Map.new(),
     pub selected: u64 = 0u64,
     pub scroll: u64 = 0u64,
     pub last_rows: u64 = 24u64,
@@ -63,6 +64,28 @@ priv fn should_skip_always(name: str) -> bool {
     name == ".git" || name == "node_modules"
 }
 
+priv fn cmp_entry_name(a: (str, str, bool), b: (str, str, bool)) -> Ordering {
+    let la = lower_ascii(a.1)
+    let lb = lower_ascii(b.1)
+    let min_len = if la.len() < lb.len() { la.len() } else { lb.len() }
+    for i in 0u64..min_len {
+        let ba = la.byte(i)
+        let bb = lb.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if la.len() < lb.len() { return .Less }
+    if la.len() > lb.len() { return .Greater }
+    let n = if a.1.len() < b.1.len() { a.1.len() } else { b.1.len() }
+    for i in 0u64..n {
+        let ba = a.1.byte(i)
+        let bb = b.1.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    .Equal
+}
+
 priv fn list_dir_sorted(dir: str, respect_gitignore: bool) -> Vec<(str, str, bool)> needs { std.sys.Fs } {
     let opts = walk.Options.new([dir.clone()])
     opts.hidden = true
@@ -85,6 +108,8 @@ priv fn list_dir_sorted(dir: str, respect_gitignore: bool) -> Vec<(str, str, boo
             files.push((e.path, e.name, false))
         }
     }
+    dirs.sort_by(cmp_entry_name)
+    files.sort_by(cmp_entry_name)
     let out: Vec<(str, str, bool)> = []
     for i in 0u64..dirs.len() {
         out.push(dirs[i].clone())
@@ -148,6 +173,38 @@ pub fn tree_selected_dir(t: TreeState) -> str {
         return e.path
     }
     std.path.parent(e.path) catch { std.NotFound { .. } => t.root.clone() }
+}
+
+pub fn tree_reveal_path(mut t: TreeState, path: str) needs { std.sys.Fs } {
+    let norm_root = std.path.normalize(t.root)
+    let norm_path = std.path.normalize(path)
+    let rel = std.path.relative(norm_root, norm_path)
+    if rel.is_empty() || rel.starts_with("..") { return }
+    let cur = norm_path.clone()
+    let expanded_any = false
+    let depth = 0u64
+    while depth < 16u64 {
+        let parent_r = try std.path.parent(cur)
+        let .Ok(parent) = parent_r else { break }
+        let norm_p = std.path.normalize(parent)
+        if norm_p == norm_root || norm_p == cur || norm_p.is_empty() { break }
+        if !t.expanded.contains(norm_p) {
+            let _ = t.expanded.insert(norm_p.clone())
+            expanded_any = true
+        }
+        cur = norm_p
+        depth += 1u64
+    }
+    if expanded_any {
+        tree_refresh(mut t)
+    }
+    for i in 0u64..t.entries.len() {
+        if std.path.normalize(t.entries[i].path) == norm_path {
+            t.selected = i
+            tree_ensure_selected_visible(mut t)
+            break
+        }
+    }
 }
 
 pub fn tree_toggle_expand(mut t: TreeState, idx: u64) needs { std.sys.Fs } {

@@ -160,7 +160,7 @@ test "mouse wheel inactive split cursor clamping and divider drag" {
         )
         editor_vsplit(mut ed, .None)
         ed.active_split = 0u64
-        let m = Metrics { vp_w: 1200.0, vp_h: 150.0, cell_w: 10.0, cell_h: 20.0, chrome_h: 18.0 }
+        let m = Metrics { vp_w: 1200.0, vp_h: 220.0, cell_w: 10.0, cell_h: 20.0, chrome_h: 18.0 }
         update_split_geometry(mut ed, m)
         ed.splits[0u64].last_rows = 5u64
         ed.splits[1u64].last_rows = 5u64
@@ -189,22 +189,29 @@ test "mouse wheel inactive split cursor clamping and divider drag" {
 
         let start_sw = ed.config.sidebar_width
         let div_x = start_sw.to_f32()
-        let _ = mouse_move(mut ed, m, mut ms, div_x + 2.0, 60.0)
+        let div_y = 40.0
+        let _ = mouse_move(mut ed, m, mut ms, div_x + 2.0, div_y)
         assert(pointer_cursor_for(ed, m, ms) == ui.PointerCursor.ResizeEW)
-        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, div_x + 2.0, 60.0, 2_000_000_000u64)
-        let _ = mouse_move(mut ed, m, mut ms, div_x + 42.0, 60.0)
-        let _ = mouse_up(mut ed, m, mut ms, .Left, div_x + 42.0, 60.0)
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, div_x + 2.0, div_y, 2_000_000_000u64)
+        let _ = mouse_move(mut ed, m, mut ms, div_x + 42.0, div_y)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, div_x + 42.0, div_y)
         assert(ed.config.sidebar_width == start_sw + 40u64)
 
         let bounds = split_x_bounds(ed, m)
         let (sp1_x, _) = bounds[1u64]
         let sp_div_x = sp1_x - 0.5
         let w0_before = ed.splits[0u64].weight
-        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, sp_div_x, 60.0, 3_000_000_000u64)
-        let _ = mouse_move(mut ed, m, mut ms, sp_div_x + 100.0, 60.0)
-        let _ = mouse_up(mut ed, m, mut ms, .Left, sp_div_x + 100.0, 60.0)
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, sp_div_x, div_y, 3_000_000_000u64)
+        let _ = mouse_move(mut ed, m, mut ms, sp_div_x + 100.0, div_y)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, sp_div_x + 100.0, div_y)
         assert(ed.splits[0u64].weight > w0_before)
         assert(ed.splits[1u64].weight < w0_before)
+
+        let st_y = workspace_body_h(ed, m) + 15.0
+        let (st_route, _) = mouse_move(mut ed, m, mut ms, m.vp_w - 20.0, st_y)
+        assert(st_route == MouseRoute.ForwardToScene)
+        assert(pointer_cursor_for(ed, m, ms) == ui.PointerCursor.Pointer)
+        assert(hit_test_zone(ed, m, 200.0, st_y) == PointerZone.StatusBar)
     }
 }
 

@@ -27,6 +27,7 @@ pub struct Editor {
     pub cwd: str,
     pub config: Config,
     pub theme: Theme,
+    pub icons: IconAtlas = IconAtlas {},
     pub buffers: Vec<Buffer>,
     pub images: Vec<ImageAsset> = [],
     pub splits: Vec<Split>,
@@ -114,11 +115,35 @@ pub fn editor_resolve_path(cwd: str, raw: str) -> str {
 
 pub fn editor_refresh_git(mut ed: Editor) needs { std.sys.Fs } {
     ed.git_branch = git_branch_for(ed.cwd)
+    ed.tree.git_status = git_worktree_statuses(ed.cwd)
     for i in 0u64..ed.buffers.len() {
         let diff_res = git_diff_buffer(ed.buffers[i])
         ed.buffers[i].git_marks = diff_res.marks
         ed.buffers[i].git_counts = diff_res.counts
     }
+}
+
+pub fn editor_file_git_status(ed: Editor, path: str) -> FileGitStatus {
+    let norm = std.path.normalize(path)
+    let disk = ed.tree.git_status.lookup(norm).unwrap_or(FileGitStatus.None)
+    for i in 0u64..ed.buffers.len() {
+        if ed.buffers[i].path is .Some(bp) {
+            if std.path.normalize(bp) == norm {
+                let c = ed.buffers[i].git_counts
+                if c.added + c.modified + c.deleted > 0u64 {
+                    if disk == FileGitStatus.Added { return .Added }
+                    if c.modified == 0u64 && c.deleted == 0u64 && c.added == ed.buffers[i].lines.len() {
+                        return .Added
+                    }
+                    return .Modified
+                }
+                if ed.buffers[i].dirty {
+                    return if disk == FileGitStatus.Added { .Added } else { .Modified }
+                }
+            }
+        }
+    }
+    disk
 }
 
 pub fn editor_refresh_active_git(mut ed: Editor) needs { std.sys.Fs } {
@@ -152,6 +177,7 @@ pub fn editor_open_path(mut ed: Editor, raw_path: str, in_vsplit: bool) needs { 
         }
         ed.focus = .Editor
         ed.mode = .Normal
+        tree_reveal_path(mut ed.tree, full)
         editor_set_status(mut ed, "", false)
         return
     }
@@ -174,6 +200,7 @@ pub fn editor_open_path(mut ed: Editor, raw_path: str, in_vsplit: bool) needs { 
                 }
                 ed.focus = .Editor
                 ed.mode = .Normal
+                tree_reveal_path(mut ed.tree, full)
                 return
             }
         }
@@ -224,6 +251,7 @@ pub fn editor_open_path(mut ed: Editor, raw_path: str, in_vsplit: bool) needs { 
     }
     ed.focus = .Editor
     ed.mode = .Normal
+    tree_reveal_path(mut ed.tree, full)
     editor_set_status(mut ed, "", false)
 }
 
@@ -271,6 +299,7 @@ pub fn editor_save_active(mut ed: Editor, opt_path: Option<str>) needs { std.sys
                 ed.buffers[bi].git_marks = diff_res.marks
                 ed.buffers[bi].git_counts = diff_res.counts
                 tree_refresh(mut ed.tree)
+                ed.tree.git_status = git_worktree_statuses(ed.cwd)
                 editor_set_status(mut ed, "Wrote ${trimmed}", false)
             } else {
                 editor_set_status(mut ed, "Write failed: ${trimmed}", true)
@@ -283,6 +312,7 @@ pub fn editor_save_active(mut ed: Editor, opt_path: Option<str>) needs { std.sys
         let diff_res = git_diff_buffer(ed.buffers[bi])
         ed.buffers[bi].git_marks = diff_res.marks
         ed.buffers[bi].git_counts = diff_res.counts
+        ed.tree.git_status = git_worktree_statuses(ed.cwd)
         let name = buffer_display_name(ed.buffers[bi], ed.cwd)
         editor_set_status(mut ed, "Wrote ${name}", false)
     } else {
@@ -305,6 +335,9 @@ pub fn editor_save_all(mut ed: Editor) needs { std.sys.Fs } {
                 unnamed += 1u64
             }
         }
+    }
+    if saved > 0u64 {
+        ed.tree.git_status = git_worktree_statuses(ed.cwd)
     }
     if unnamed > 0u64 {
         editor_set_status(mut ed, "Saved ${saved}; ${unnamed} unnamed buffer skipped", true)
@@ -466,38 +499,15 @@ pub fn editor_open_picker_item(mut ed: Editor, idx: u64, in_vsplit: bool) needs 
     }
 }
 
-pub const CONFIG_ITEM_COUNT: u64 = 10u64
+pub const CONFIG_ITEM_COUNT: u64 = 2u64
 
 pub fn editor_apply_config_adjust(mut ed: Editor, idx: u64, delta: i64) needs { std.sys.Env, std.sys.Fs } {
     if idx == 0u64 {
-        ed.config.theme = theme_id_step(ed.config.theme, delta)
-        ed.theme = theme_for(ed.config.theme)
+        let next = ed.config.font_size.to_i64() + delta
+        ed.config.font_size = if next < 10 { 10u64 } else if next > 32 { 32u64 } else { next.to_u64() }
+        ed.fonts_dirty = true
     } else if idx == 1u64 {
-        ed.config.code_font = step_preset(ed.config.code_font, code_font_presets(), delta)
-        ed.fonts_dirty = true
-    } else if idx == 2u64 {
-        ed.config.chrome_font = step_preset(ed.config.chrome_font, chrome_font_presets(), delta)
-        ed.fonts_dirty = true
-    } else if idx == 3u64 {
-        let next = ed.config.code_font_size.to_i64() + delta
-        ed.config.code_font_size = if next < 10 { 10u64 } else if next > 32 { 32u64 } else { next.to_u64() }
-    } else if idx == 4u64 {
-        let next = ed.config.chrome_font_size.to_i64() + delta
-        ed.config.chrome_font_size = if next < 10 { 10u64 } else if next > 28 { 28u64 } else { next.to_u64() }
-    } else if idx == 5u64 {
-        ed.config.respect_gitignore = !ed.config.respect_gitignore
-        ed.tree.respect_gitignore = ed.config.respect_gitignore
-        tree_refresh(mut ed.tree)
-    } else if idx == 6u64 {
-        ed.config.relative_line_numbers = !ed.config.relative_line_numbers
-    } else if idx == 7u64 {
-        ed.config.soft_wrap = !ed.config.soft_wrap
-    } else if idx == 8u64 {
-        let next = ed.config.tab_width.to_i64() + delta
-        ed.config.tab_width = if next < 1 { 1u64 } else if next > 8 { 8u64 } else { next.to_u64() }
-    } else if idx == 9u64 {
-        let next = ed.config.sidebar_width.to_i64() + delta * 20
-        ed.config.sidebar_width = if next < 160 { 160u64 } else if next > 520 { 520u64 } else { next.to_u64() }
+        ed.config.leader_key = leader_key_step(ed.config.leader_key, delta)
     }
     let saved = try save_config(ed.config)
     if saved is .Err(_) {

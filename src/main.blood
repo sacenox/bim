@@ -30,11 +30,11 @@ priv fn apply_fonts(mut sh: ui.Window, cfg: Config, cwd: str) -> Metrics needs {
     let _ = sh.font(FACE_CODE, cfg.code_font, 0u8)
     let _ = sh.font(FACE_CODE_BOLD, cfg.code_font, 3u8)
     let _ = sh.font(FACE_CODE_ITALIC, cfg.code_font, 0u8)
-    let code_pt = cfg.code_font_size.to_f32()
+    let code_pt = cfg.font_size.to_f32()
     let measured = sh.measure_text("M", code_pt, 0u8, cfg.code_font)
     let cell_w = if measured > 4.0 && measured < 32.0 { measured } else { code_pt * 0.6 }
     let cell_h = (code_pt * 1.48).to_u64().to_f32()
-    let chrome_h = (cfg.chrome_font_size.to_f32() * 1.4).to_u64().to_f32()
+    let chrome_h = (chrome_font_size_for(cfg).to_f32() * 1.4).to_u64().to_f32()
     Metrics {
         vp_w: 1280.0,
         vp_h: 800.0,
@@ -138,6 +138,8 @@ pub fn main() -> u8 {
         let ed = editor_new(cwd, cfg)
         tree_refresh(mut ed.tree)
         ed.git_branch = git_branch_for(cwd)
+        ed.tree.git_status = git_worktree_statuses(cwd)
+        sync_icon_atlas(mut ed.icons, ed.theme.id, mut sh)
         if cli_files.is_empty() {
             let readme = std.path.join(cwd, "AGENTS.md")
             let has_agents = std.sys.Fs.exists(readme) catch { std.sys.IoError { .. } => false }
@@ -288,8 +290,10 @@ pub fn main() -> u8 {
                             dirty = true
                         }
                         .Commit { text, .. } => {
-                            handle_key(mut app.ed, ui.KeyIn.Space, ui.Mods {}, .Some(text.clone()))
-                            dirty = true
+                            if !text.is_empty() && app.ed.focus == Focus.Editor && app.ed.mode == Mode.Insert {
+                                handle_key(mut app.ed, ui.KeyIn.Space, ui.Mods {}, .Some(text.clone()))
+                                dirty = true
+                            }
                         }
                         .Cancel => {
                             mouse_cancel(mut mouse)
@@ -311,6 +315,11 @@ pub fn main() -> u8 {
             if app.ed.clipboard_out is .Some(clip) {
                 let _ = sh.clipboard_write(clip)
                 app.ed.clipboard_out = .None
+            }
+
+            if !app.ed.icons.uploaded || app.ed.icons.theme_id != app.ed.theme.id {
+                sync_icon_atlas(mut app.ed.icons, app.ed.theme.id, mut sh)
+                dirty = true
             }
 
             if app.ed.fonts_dirty {
