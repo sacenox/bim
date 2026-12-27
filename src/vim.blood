@@ -393,9 +393,12 @@ pub fn exec_ex_command(mut ed: Editor, raw_cmd: str) needs { std.sys.Fs } {
         editor_quit_all(mut ed, force)
     } else if base == "e" || base == "edit" {
         if arg.is_empty() {
-            editor_set_status(mut ed, "Usage: :e <path>", true)
+            let _ = editor_reload_active(mut ed, force)
         } else {
             editor_open_path(mut ed, arg, false)
+            if force {
+                let _ = editor_reload_active(mut ed, true)
+            }
         }
     } else if base == "vsp" || base == "vsplit" {
         editor_vsplit(mut ed, if arg.is_empty() { .None } else { .Some(arg) })

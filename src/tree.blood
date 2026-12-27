@@ -139,12 +139,31 @@ priv fn tree_walk_dir(t: TreeState, dir: str, depth: u64, mut out: Vec<TreeEntry
     }
 }
 
+priv fn prune_missing_expanded(mut t: TreeState) needs { std.sys.Fs } {
+    let stale: Vec<str> = []
+    let items = t.expanded.items_view()
+    for i in 0u64..items.len() {
+        let p = items[i].clone()
+        let keep = match try std.sys.Fs.stat(p) {
+            .Ok(st) => st.kind == std.sys.FileKind.Dir
+            .Err(_) => false
+        }
+        if !keep {
+            stale.push(p)
+        }
+    }
+    for i in 0u64..stale.len() {
+        let _ = t.expanded.remove(stale[i])
+    }
+}
+
 pub fn tree_refresh(mut t: TreeState) needs { std.sys.Fs } {
     let prev_path = if t.selected < t.entries.len() {
         t.entries[t.selected].path.clone()
     } else {
         ""
     }
+    prune_missing_expanded(mut t)
     let out: Vec<TreeEntry> = []
     tree_walk_dir(t, t.root.clone(), 0u64, mut out)
     t.entries = out
@@ -153,16 +172,23 @@ pub fn tree_refresh(mut t: TreeState) needs { std.sys.Fs } {
         t.scroll = 0u64
         return
     }
+    let found = false
     if !prev_path.is_empty() {
         for i in 0u64..t.entries.len() {
             if t.entries[i].path == prev_path {
                 t.selected = i
-                return
+                found = true
+                break
             }
         }
     }
-    if t.selected >= t.entries.len() {
+    if !found && t.selected >= t.entries.len() {
         t.selected = t.entries.len() - 1u64
+    }
+    let vis = if t.last_rows < 1u64 { 1u64 } else { t.last_rows }
+    let max_scroll = if t.entries.len() > vis { t.entries.len() - vis } else { 0u64 }
+    if t.scroll > max_scroll {
+        t.scroll = max_scroll
     }
 }
 

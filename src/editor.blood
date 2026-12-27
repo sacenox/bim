@@ -158,7 +158,10 @@ pub fn editor_open_path(mut ed: Editor, raw_path: str, in_vsplit: bool) needs { 
     let full = editor_resolve_path(ed.cwd, raw_path)
     if is_image_path(full) {
         let img_idx = for i in 0u64..ed.images.len() {
-            if ed.images[i].path == full { break i }
+            if ed.images[i].path == full {
+                let _ = sync_image_from_disk(mut ed, i, false)
+                break i
+            }
         } else {
             let asset = load_image_asset(full)
             ed.images.push(asset)
@@ -184,6 +187,7 @@ pub fn editor_open_path(mut ed: Editor, raw_path: str, in_vsplit: bool) needs { 
     for i in 0u64..ed.buffers.len() {
         if ed.buffers[i].path is .Some(existing) {
             if existing == full {
+                let _ = sync_buffer_from_disk(mut ed, i, false)
                 let bid = ed.buffers[i].id
                 if in_vsplit {
                     let sid = SplitId { raw: ed.next_split_id }

@@ -17,6 +17,7 @@ pub struct ImageAsset {
     pub gpu_id: ui.ImageId = ui.ImageId.none(),
     pub uploaded_frame: u64 = std.u64.MAX,
     pub error_msg: Option<str> = .None,
+    pub disk_state: DiskState = .Untracked,
 }
 
 priv fn image_format_label(f: image.Format) -> str {
@@ -43,6 +44,7 @@ pub fn load_image_asset(path: str) -> ImageAsset needs { std.sys.Fs } {
             error_msg: .Some("Cannot read image file"),
         }
     }
+    let ds = disk_state_from_bytes(path, raw.view_of())
     let ext = match try std.path.extension(path) {
         .Ok(e) => e
         .Err(_) => ""
@@ -57,6 +59,7 @@ pub fn load_image_asset(path: str) -> ImageAsset needs { std.sys.Fs } {
                 height: 0u32,
                 frames: [],
                 error_msg: .Some("Failed to rasterize SVG"),
+                disk_state: ds,
             }
         }
         return ImageAsset {
@@ -65,6 +68,7 @@ pub fn load_image_asset(path: str) -> ImageAsset needs { std.sys.Fs } {
             width: surf.width.to_u32(),
             height: surf.height.to_u32(),
             frames: [DecodedFrame { pixels: surf.pixels, delay_ms: 0u32 }],
+            disk_state: ds,
         }
     }
     let caps = image.Caps.default()
@@ -94,6 +98,7 @@ pub fn load_image_asset(path: str) -> ImageAsset needs { std.sys.Fs } {
                         width: w,
                         height: h,
                         frames,
+                        disk_state: ds,
                     }
                 }
             }
@@ -106,6 +111,7 @@ pub fn load_image_asset(path: str) -> ImageAsset needs { std.sys.Fs } {
                 width: img.w,
                 height: img.h,
                 frames: [DecodedFrame { pixels: img.pixels, delay_ms: 0u32 }],
+                disk_state: ds,
             }
         }
     }
@@ -116,6 +122,7 @@ pub fn load_image_asset(path: str) -> ImageAsset needs { std.sys.Fs } {
         height: 0u32,
         frames: [],
         error_msg: .Some("Unsupported or corrupt image format"),
+        disk_state: ds,
     }
 }
 

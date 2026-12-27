@@ -106,6 +106,39 @@ priv fn update_window_title(sh: ui.Window, ed: Editor) needs { ui.WindowHost } {
     let _ = sh.set_title("${fname} — bim")
 }
 
+priv fn open_workspace_watcher(cwd: str, respect_gitignore: bool) -> Option<watch.Watch> needs { std.sys.Fs } {
+    let wcfg = watch.Config.new()
+    wcfg.ignore = [".git", "node_modules"]
+    wcfg.gitignore = respect_gitignore
+    wcfg.coalesce_ms = 50u64
+    let wt_opt: Option<watch.Watch> = try watch.Watch.open(move wcfg)
+    match move wt_opt {
+        .Some(wt) => {
+            if wt.attach(cwd) is .Some(_) {
+                Option.Some(wt)
+            } else {
+                wt.close()
+                Option.None
+            }
+        }
+        .None => Option.None
+    }
+}
+
+priv fn close_workspace_watcher(move watcher_opt: Option<watch.Watch>) needs { std.sys.Fs } {
+    match move watcher_opt {
+        .Some(wt) => wt.close()
+        .None => ()
+    }
+}
+
+priv fn is_ignore_config_path(path: str) -> bool {
+    match try std.path.file_name(path) {
+        .Ok(name) => name == ".gitignore" || name == ".ignore"
+        .Err(_) => false
+    }
+}
+
 priv fn merge_mods(base: ui.Mods, ev_m: ui.Mods) -> ui.Mods {
     ui.Mods {
         cmd: base.cmd || ev_m.cmd,
@@ -165,19 +198,13 @@ pub fn main() -> u8 {
         }
         update_window_title(sh, ed)
 
-        let wcfg = watch.Config.new()
-        wcfg.ignore = [".git", "node_modules", "target"]
-        wcfg.gitignore = ed.config.respect_gitignore
-        let watcher_opt: Option<watch.Watch> = try watch.Watch.open(move wcfg)
-        watcher_opt = match move watcher_opt {
-            .Some(wt) => {
-                let _ = wt.attach(cwd)
-                Option.Some(wt)
-            }
-            .None => Option.None
-        }
+        let watcher_gitignore = ed.tree.respect_gitignore
+        let watcher_opt = open_workspace_watcher(cwd, watcher_gitignore)
         let watch_events: Vec<watch.Event> = []
+        let watch_overflows: Vec<watch.Overflow> = []
+        let git_meta = read_git_meta_stamp(cwd)
         let last_watch_ns = std.perf.now_ns()
+        let last_stat_ns = last_watch_ns
 
         let app = AppView { ed, m: metrics }
         let scene = ui.Scene.open<Msg>(256u64, init_w, init_h)
@@ -206,6 +233,15 @@ pub fn main() -> u8 {
                 }
                 if ev.kind == ui.engine.EV_MODS {
                     mouse.mods = ui.engine.mac_mods(ev.mods)
+                    continue
+                }
+                if ev.kind == ui.engine.EV_FOCUS {
+                    let empty_hints: Vec<str> = []
+                    if editor_sync_workspace(mut app.ed, empty_hints.view_of(), SyncOptions { refresh_tree: true, refresh_git: true }) {
+                        dirty = true
+                    }
+                    git_meta = read_git_meta_stamp(app.ed.cwd)
+                    last_stat_ns = std.perf.now_ns()
                     continue
                 }
                 if ev.kind == ui.engine.EV_BLUR {
@@ -331,34 +367,92 @@ pub fn main() -> u8 {
                 dirty = true
             }
 
+            if app.ed.tree.respect_gitignore != watcher_gitignore {
+                watcher_gitignore = app.ed.tree.respect_gitignore
+                close_workspace_watcher(move watcher_opt)
+                watcher_opt = open_workspace_watcher(app.ed.cwd, watcher_gitignore)
+            }
+
             let now_ns = std.perf.now_ns()
             if mouse_tick_autoscroll(mut app.ed, app.m, mut mouse, now_ns) {
                 dirty = true
             }
+
+            if now_ns > last_watch_ns + 100_000_000u64 {
+                last_watch_ns = now_ns
+                let reopen_watcher = false
+                let had_overflow = false
+                let hinted_paths: Vec<str> = []
+                watcher_opt = match move watcher_opt {
+                    .Some(wt) => {
+                        watch_events.clear()
+                        watch_overflows.clear()
+                        let got: Option<u64> = try wt.next_batch(mut watch_events, 0u64)
+                        let ov_n = wt.take_overflow(mut watch_overflows)
+                        if ov_n > 0u64 {
+                            let _ = wt.rescan()
+                            had_overflow = true
+                        }
+                        match got {
+                            .Some(ev_n) => {
+                                for ei in 0u64..ev_n {
+                                    let ep = watch_events[ei].path.clone()
+                                    if is_ignore_config_path(ep) {
+                                        reopen_watcher = true
+                                    }
+                                    hinted_paths.push(ep)
+                                }
+                                Option.Some(wt)
+                            }
+                            .None => {
+                                wt.close()
+                                reopen_watcher = true
+                                had_overflow = true
+                                Option.None
+                            }
+                        }
+                    }
+                    .None => Option.None
+                }
+                if reopen_watcher {
+                    close_workspace_watcher(move watcher_opt)
+                    watcher_opt = open_workspace_watcher(app.ed.cwd, watcher_gitignore)
+                }
+                if had_overflow || !hinted_paths.is_empty() {
+                    if editor_sync_workspace(
+                        mut app.ed,
+                        hinted_paths.view_of(),
+                        SyncOptions { refresh_tree: true, refresh_git: true, force_read_all: had_overflow },
+                    ) {
+                        dirty = true
+                    }
+                    git_meta = read_git_meta_stamp(app.ed.cwd)
+                }
+            }
+
+            if now_ns > last_stat_ns + 500_000_000u64 {
+                last_stat_ns = now_ns
+                let next_git_meta = read_git_meta_stamp(app.ed.cwd)
+                let git_changed = next_git_meta != git_meta
+                if git_changed {
+                    git_meta = next_git_meta
+                }
+                let fallback_tree = watcher_opt is .None
+                let empty_hints: Vec<str> = []
+                if editor_sync_workspace(
+                    mut app.ed,
+                    empty_hints.view_of(),
+                    SyncOptions { refresh_tree: fallback_tree, refresh_git: git_changed },
+                ) {
+                    dirty = true
+                }
+            }
+
             for ii in 0u64..app.ed.images.len() {
                 if step_image_animation(mut app.ed.images[ii], now_ns) {
                     dirty = true
                 }
                 sync_image_gpu(mut app.ed.images[ii], mut sh)
-            }
-
-            if now_ns > last_watch_ns + 250_000_000u64 {
-                last_watch_ns = now_ns
-                watcher_opt = match move watcher_opt {
-                    .Some(wt) => {
-                        watch_events.clear()
-                        let got: Option<u64> = try wt.next_batch(mut watch_events, 0u64)
-                        if got is .Some(ev_n) {
-                            if ev_n > 0u64 {
-                                tree_refresh(mut app.ed.tree)
-                                editor_refresh_git(mut app.ed)
-                                dirty = true
-                            }
-                        }
-                        Option.Some(wt)
-                    }
-                    .None => Option.None
-                }
             }
 
             if dirty {
@@ -370,7 +464,10 @@ pub fn main() -> u8 {
                         let n = buffer_display_name(app.ed.buffers[bi], app.ed.cwd)
                         if app.ed.buffers[bi].dirty { "${n} [+]" } else { n }
                     }
-                    .None => "bim"
+                    .None => match editor_active_image_idx(app.ed) {
+                        .Some(ii) => std.path.file_name(app.ed.images[ii].path) catch { std.NotFound { .. } => app.ed.images[ii].path.clone() }
+                        .None => "bim"
+                    }
                 }
                 if title_now != last_title {
                     last_title = title_now
