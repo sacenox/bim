@@ -1,0 +1,1310 @@
+namespace bim
+
+priv fn pop_last_char(s: str) -> str {
+    let n = char_count(s)
+    if n == 0u64 { return "" }
+    slice_chars(s, 0u64, n - 1u64)
+}
+
+priv fn take_count(mut ed: Editor) -> u64 {
+    let c = if ed.count_buf == 0u64 { 1u64 } else { ed.count_buf }
+    ed.count_buf = 0u64
+    c
+}
+
+priv fn set_yank(mut ed: Editor, text: str, kind: RegisterKind) {
+    ed.register_text = text.clone()
+    ed.register_kind = kind
+    ed.clipboard_out = .Some(text.clone())
+}
+
+priv fn handle_config_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Env, std.sys.Fs } {
+    let _ = mods
+    match key {
+        .Escape => { ed.focus = .Editor }
+        .Down => {
+            if ed.config_selected + 1u64 < CONFIG_ITEM_COUNT { ed.config_selected += 1u64 }
+        }
+        .Up => {
+            if ed.config_selected > 0u64 { ed.config_selected -= 1u64 }
+        }
+        .Left => { editor_apply_config_adjust(mut ed, ed.config_selected, -1) }
+        .Right | .Enter | .Space => { editor_apply_config_adjust(mut ed, ed.config_selected, 1) }
+        .Char { ch } => {
+            if ch == 'q' { ed.focus = .Editor }
+            else if ch == 'j' && ed.config_selected + 1u64 < CONFIG_ITEM_COUNT { ed.config_selected += 1u64 }
+            else if ch == 'k' && ed.config_selected > 0u64 { ed.config_selected -= 1u64 }
+            else if ch == 'h' { editor_apply_config_adjust(mut ed, ed.config_selected, -1) }
+            else if ch == 'l' { editor_apply_config_adjust(mut ed, ed.config_selected, 1) }
+        }
+        _ => ()
+    }
+}
+
+priv fn refresh_picker_query(mut ed: Editor) needs { std.sys.Fs } {
+    match ed.picker.kind {
+        .FindFiles => picker_update_files(mut ed.picker, ed.cwd)
+        .LiveGrep => picker_update_grep(mut ed.picker, ed.cwd)
+        .OpenBuffers => picker_update_buffers(mut ed.picker, ed.buffers.view_of(), ed.cwd)
+    }
+}
+
+priv fn handle_picker_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs } {
+    if mods.ctrl || mods.cmd {
+        match key {
+            .Char { ch } => {
+                if ch == 'j' || ch == 'n' {
+                    if ed.picker.selected + 1u64 < ed.picker.items.len() { ed.picker.selected += 1u64 }
+                } else if ch == 'k' || ch == 'p' {
+                    if ed.picker.selected > 0u64 { ed.picker.selected -= 1u64 }
+                } else if ch == 'v' {
+                    editor_open_picker_item(mut ed, ed.picker.selected, true)
+                } else if ch == 'c' {
+                    ed.focus = .Editor
+                }
+            }
+            _ => ()
+        }
+        return
+    }
+    match key {
+        .Escape => { ed.focus = .Editor }
+        .Down => {
+            if ed.picker.selected + 1u64 < ed.picker.items.len() { ed.picker.selected += 1u64 }
+        }
+        .Up => {
+            if ed.picker.selected > 0u64 { ed.picker.selected -= 1u64 }
+        }
+        .Enter => {
+            editor_open_picker_item(mut ed, ed.picker.selected, false)
+        }
+        .Backspace => {
+            ed.picker.query = pop_last_char(ed.picker.query)
+            refresh_picker_query(mut ed)
+        }
+        .Space => {
+            ed.picker.query.push(" ")
+            refresh_picker_query(mut ed)
+        }
+        .Char { ch } => {
+            if ch >= 32u32 {
+                ed.picker.query.push(encode_char(ch))
+                refresh_picker_query(mut ed)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn handle_tree_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs } {
+    if ed.tree.prompt_kind != TreePromptKind.None {
+        match key {
+            .Escape => {
+                ed.tree.prompt_kind = .None
+                ed.tree.prompt_input = ""
+                editor_set_status(mut ed, "", false)
+            }
+            .Backspace => {
+                ed.tree.prompt_input = pop_last_char(ed.tree.prompt_input)
+            }
+            .Enter => {
+                let kind = ed.tree.prompt_kind
+                let input = ed.tree.prompt_input.clone()
+                ed.tree.prompt_kind = .None
+                ed.tree.prompt_input = ""
+                match kind {
+                    .Create => {
+                        match tree_create(mut ed.tree, input) {
+                            .Ok(p) => {
+                                editor_set_status(mut ed, "Created ${p}", false)
+                            }
+                            .Err(e) => editor_set_status(mut ed, e, true)
+                        }
+                    }
+                    .Rename => {
+                        match tree_rename_selected(mut ed.tree, input) {
+                            .Ok(p) => editor_set_status(mut ed, "Renamed to ${p}", false)
+                            .Err(e) => editor_set_status(mut ed, e, true)
+                        }
+                    }
+                    .DeleteConfirm => {
+                        let ans = lower_ascii(input.trim())
+                        if ans == "y" || ans == "yes" {
+                            match tree_delete_selected(mut ed.tree) {
+                                .Ok(p) => editor_set_status(mut ed, "Deleted ${p}", false)
+                                .Err(e) => editor_set_status(mut ed, e, true)
+                            }
+                        } else {
+                            editor_set_status(mut ed, "Delete cancelled", false)
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            .Space => {
+                ed.tree.prompt_input.push(" ")
+            }
+            .Char { ch } => {
+                if !(mods.ctrl || mods.cmd) && ch >= 32u32 {
+                    ed.tree.prompt_input.push(encode_char(ch))
+                }
+            }
+            _ => ()
+        }
+        return
+    }
+    if ed.pending == PendingOp.Leader {
+        ed.pending = .None
+        if key is ui.KeyIn.Char { ch } {
+            handle_leader_key(mut ed, ch)
+        }
+        return
+    }
+    if mods.ctrl || mods.cmd {
+        if key is ui.KeyIn.Char { ch } {
+            if ch == 'l' || ch == 'w' {
+                ed.focus = .Editor
+            }
+        }
+        return
+    }
+    match key {
+        .Escape => { ed.focus = .Editor }
+        .Space => { ed.pending = .Leader }
+        .Down => {
+            if ed.tree.selected + 1u64 < ed.tree.entries.len() { ed.tree.selected += 1u64 }
+        }
+        .Up => {
+            if ed.tree.selected > 0u64 { ed.tree.selected -= 1u64 }
+        }
+        .Enter => {
+            if ed.tree.selected < ed.tree.entries.len() {
+                if ed.tree.entries[ed.tree.selected].is_dir {
+                    tree_toggle_expand(mut ed.tree, ed.tree.selected)
+                } else {
+                    let p = ed.tree.entries[ed.tree.selected].path.clone()
+                    editor_open_path(mut ed, p, false)
+                }
+            }
+        }
+        .Char { ch } => {
+            if ch == 'j' {
+                if ed.tree.selected + 1u64 < ed.tree.entries.len() { ed.tree.selected += 1u64 }
+            } else if ch == 'k' {
+                if ed.tree.selected > 0u64 { ed.tree.selected -= 1u64 }
+            } else if ch == 'l' || ch == 'o' {
+                if ed.tree.selected < ed.tree.entries.len() {
+                    if ed.tree.entries[ed.tree.selected].is_dir {
+                        tree_toggle_expand(mut ed.tree, ed.tree.selected)
+                    } else {
+                        let p = ed.tree.entries[ed.tree.selected].path.clone()
+                        editor_open_path(mut ed, p, false)
+                    }
+                }
+            } else if ch == 'h' {
+                if ed.tree.selected < ed.tree.entries.len() {
+                    let e = ed.tree.entries[ed.tree.selected].clone()
+                    if e.is_dir && e.expanded {
+                        tree_toggle_expand(mut ed.tree, ed.tree.selected)
+                    } else if e.depth > 0u64 {
+                        let parent = match try std.path.parent(e.path) {
+                            .Ok(p) => p
+                            .Err(_) => ""
+                        }
+                        for i in 0u64..ed.tree.entries.len() {
+                            if ed.tree.entries[i].path == parent {
+                                ed.tree.selected = i
+                                break
+                            }
+                        }
+                    }
+                }
+            } else if ch == 'v' {
+                if ed.tree.selected < ed.tree.entries.len() && !ed.tree.entries[ed.tree.selected].is_dir {
+                    let p = ed.tree.entries[ed.tree.selected].path.clone()
+                    editor_open_path(mut ed, p, true)
+                }
+            } else if ch == 'a' {
+                ed.tree.prompt_kind = .Create
+                ed.tree.prompt_input = ""
+            } else if ch == 'r' {
+                if ed.tree.selected < ed.tree.entries.len() {
+                    ed.tree.prompt_kind = .Rename
+                    ed.tree.prompt_input = ed.tree.entries[ed.tree.selected].name.clone()
+                }
+            } else if ch == 'd' {
+                if ed.tree.selected < ed.tree.entries.len() {
+                    ed.tree.prompt_kind = .DeleteConfirm
+                    ed.tree.prompt_input = ""
+                }
+            } else if ch == 'c' {
+                if ed.tree.selected < ed.tree.entries.len() {
+                    ed.tree.clip_op = .Copy
+                    ed.tree.clip_path = ed.tree.entries[ed.tree.selected].path.clone()
+                    editor_set_status(mut ed, "Copied ${ed.tree.entries[ed.tree.selected].name}", false)
+                }
+            } else if ch == 'x' {
+                if ed.tree.selected < ed.tree.entries.len() {
+                    ed.tree.clip_op = .Cut
+                    ed.tree.clip_path = ed.tree.entries[ed.tree.selected].path.clone()
+                    editor_set_status(mut ed, "Cut ${ed.tree.entries[ed.tree.selected].name}", false)
+                }
+            } else if ch == 'p' {
+                match tree_paste(mut ed.tree) {
+                    .Ok(p) => editor_set_status(mut ed, "Pasted ${p}", false)
+                    .Err(e) => editor_set_status(mut ed, e, true)
+                }
+            } else if ch == 'I' {
+                ed.tree.respect_gitignore = !ed.tree.respect_gitignore
+                ed.config.respect_gitignore = ed.tree.respect_gitignore
+                tree_refresh(mut ed.tree)
+                editor_set_status(mut ed, if ed.tree.respect_gitignore { "Respecting .gitignore" } else { "Showing gitignored files" }, false)
+            } else if ch == 'R' {
+                tree_refresh(mut ed.tree)
+                editor_set_status(mut ed, "Refreshed tree", false)
+            } else if ch == 'q' {
+                ed.tree.visible = false
+                ed.focus = .Editor
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn handle_leader_key(mut ed: Editor, ch: u32) needs { std.sys.Fs } {
+    if ch == 'e' {
+        if !ed.tree.visible {
+            ed.tree.visible = true
+            tree_refresh(mut ed.tree)
+            ed.focus = .Tree
+        } else if ed.focus == Focus.Tree {
+            ed.tree.visible = false
+            ed.focus = .Editor
+        } else {
+            ed.focus = .Tree
+        }
+    } else if ch == 'o' {
+        editor_open_picker(mut ed, .FindFiles, "")
+    } else if ch == 'g' {
+        editor_open_picker(mut ed, .LiveGrep, "")
+    } else if ch == 'f' {
+        let word = if editor_active_buffer_idx(ed) is .Some(bi) {
+            word_under_cursor(ed.buffers[bi], ed.splits[ed.active_split].cursor)
+        } else {
+            ""
+        }
+        editor_open_picker(mut ed, .LiveGrep, word)
+    } else if ch == 'b' {
+        editor_open_picker(mut ed, .OpenBuffers, "")
+    } else if ch == 's' {
+        editor_save_active(mut ed, .None)
+    } else if ch == 'S' {
+        editor_save_all(mut ed)
+    } else if ch == 'q' {
+        editor_quit_all(mut ed, false)
+    } else if ch == 'Q' {
+        editor_close_split_or_buffer(mut ed, false)
+    } else if ch == 'h' {
+        ed.search_highlight = false
+        editor_set_status(mut ed, "", false)
+    } else if ch == ',' {
+        ed.focus = .Config
+    }
+}
+
+priv fn handle_window_key(mut ed: Editor, key: ui.KeyIn) needs { std.sys.Fs } {
+    match key {
+        .Left => {
+            if ed.active_split > 0u64 { ed.active_split -= 1u64 }
+        }
+        .Right => {
+            if ed.active_split + 1u64 < ed.splits.len() { ed.active_split += 1u64 }
+        }
+        .Char { ch } => {
+            if ch == 'v' {
+                editor_vsplit(mut ed, .None)
+            } else if ch == 'h' {
+                if ed.active_split > 0u64 { ed.active_split -= 1u64 }
+                else if ed.tree.visible { ed.focus = .Tree }
+            } else if ch == 'l' {
+                if ed.active_split + 1u64 < ed.splits.len() { ed.active_split += 1u64 }
+            } else if ch == 'w' {
+                ed.active_split = (ed.active_split + 1u64) % ed.splits.len()
+            } else if ch == 'q' || ch == 'c' {
+                editor_close_split_or_buffer(mut ed, false)
+            } else if ch == '=' {
+                for i in 0u64..ed.splits.len() {
+                    ed.splits[i].weight = 1.0
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+pub fn exec_ex_command(mut ed: Editor, raw_cmd: str) needs { std.sys.Fs } {
+    let trimmed = raw_cmd.trim()
+    if trimmed.is_empty() { return }
+    let opt_ln: Option<u64> = try std.num.parse_u64(trimmed)
+    if opt_ln is .Some(line_num) {
+        if editor_active_buffer_idx(ed) is .Some(bi) {
+            let target = if line_num == 0u64 { 0u64 } else { line_num - 1u64 }
+            ed.splits[ed.active_split].cursor = clamp_pos(ed.buffers[bi], Pos { line: target, col: 0u64 }, false)
+            editor_ensure_cursor_visible(mut ed)
+        }
+        return
+    }
+    let split_at = trimmed.find(" ") catch { std.NotFound { .. } => trimmed.len() }
+    let cmd = ""
+    cmd.push(trimmed[0u64..split_at])
+    let arg = if split_at < trimmed.len() {
+        let rest = ""
+        rest.push(trimmed[(split_at + 1u64)..trimmed.len()])
+        rest.trim()
+    } else {
+        ""
+    }
+    let force = cmd.ends_with("!")
+    let base = if force {
+        let s = ""
+        s.push(cmd[0u64..(cmd.len() - 1u64)])
+        s
+    } else {
+        cmd
+    }
+    if base == "w" || base == "W" {
+        editor_save_active(mut ed, if arg.is_empty() { .None } else { .Some(arg) })
+    } else if base == "q" || base == "Q" {
+        editor_close_split_or_buffer(mut ed, force)
+    } else if base == "wq" || base == "x" {
+        editor_save_active(mut ed, if arg.is_empty() { .None } else { .Some(arg) })
+        if !ed.status_is_error || force {
+            editor_close_split_or_buffer(mut ed, force)
+        }
+    } else if base == "qa" || base == "qall" {
+        editor_quit_all(mut ed, force)
+    } else if base == "e" || base == "edit" {
+        if arg.is_empty() {
+            editor_set_status(mut ed, "Usage: :e <path>", true)
+        } else {
+            editor_open_path(mut ed, arg, false)
+        }
+    } else if base == "vsp" || base == "vsplit" {
+        editor_vsplit(mut ed, if arg.is_empty() { .None } else { .Some(arg) })
+    } else if base == "config" || base == "settings" {
+        ed.focus = .Config
+    } else if base == "noh" || base == "nohlsearch" {
+        ed.search_highlight = false
+    } else {
+        editor_set_status(mut ed, "Unknown command: :${trimmed}", true)
+    }
+}
+
+priv fn move_vertical_visual(mut ed: Editor, bi: u64, delta: i64, insert_mode: bool) {
+    let sp = ed.active_split
+    let cols = if ed.splits[sp].last_cols < 8u64 { 80u64 } else { ed.splits[sp].last_cols }
+    let vrows = build_visual_rows(ed.buffers[bi].lines.view_of(), cols, ed.config.soft_wrap)
+    let cur = ed.splits[sp].cursor
+    let desired = ed.splits[sp].desired_vcol
+    let next = move_visual_vertical(vrows.view_of(), cur, desired, delta, insert_mode)
+    ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], next, insert_mode)
+    editor_ensure_cursor_visible(mut ed)
+}
+
+priv fn sync_desired_vcol(mut ed: Editor, bi: u64) {
+    let sp = ed.active_split
+    let cols = if ed.splits[sp].last_cols < 8u64 { 80u64 } else { ed.splits[sp].last_cols }
+    let vrows = build_visual_rows(ed.buffers[bi].lines.view_of(), cols, ed.config.soft_wrap)
+    let (_, vc) = pos_to_visual(vrows.view_of(), ed.splits[sp].cursor)
+    ed.splits[sp].desired_vcol = vc
+}
+
+priv fn apply_motion_normal(mut ed: Editor, bi: u64, key: ui.KeyIn, count: u64) -> bool {
+    let sp = ed.active_split
+    let cur = ed.splits[sp].cursor
+    match key {
+        .Left => {
+            let col = if cur.col > count { cur.col - count } else { 0u64 }
+            ed.splits[sp].cursor = Pos { line: cur.line, col }
+            sync_desired_vcol(mut ed, bi)
+            true
+        }
+        .Right => {
+            ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], Pos { line: cur.line, col: cur.col + count }, false)
+            sync_desired_vcol(mut ed, bi)
+            true
+        }
+        .Down => {
+            move_vertical_visual(mut ed, bi, count.to_i64(), false)
+            true
+        }
+        .Up => {
+            move_vertical_visual(mut ed, bi, -count.to_i64(), false)
+            true
+        }
+        .Home => {
+            ed.splits[sp].cursor = Pos { line: cur.line, col: 0u64 }
+            sync_desired_vcol(mut ed, bi)
+            true
+        }
+        .End => {
+            let len = char_count(ed.buffers[bi].lines[cur.line])
+            ed.splits[sp].cursor = Pos { line: cur.line, col: if len == 0u64 { 0u64 } else { len - 1u64 } }
+            sync_desired_vcol(mut ed, bi)
+            true
+        }
+        .Char { ch } => {
+            if ch == 'h' {
+                let col = if cur.col > count { cur.col - count } else { 0u64 }
+                ed.splits[sp].cursor = Pos { line: cur.line, col }
+                sync_desired_vcol(mut ed, bi)
+                return true
+            }
+            if ch == 'l' {
+                ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], Pos { line: cur.line, col: cur.col + count }, false)
+                sync_desired_vcol(mut ed, bi)
+                return true
+            }
+            if ch == 'j' {
+                move_vertical_visual(mut ed, bi, count.to_i64(), false)
+                return true
+            }
+            if ch == 'k' {
+                move_vertical_visual(mut ed, bi, -count.to_i64(), false)
+                return true
+            }
+            if ch == '0' {
+                ed.splits[sp].cursor = Pos { line: cur.line, col: 0u64 }
+                sync_desired_vcol(mut ed, bi)
+                return true
+            }
+            if ch == '^' {
+                ed.splits[sp].cursor = Pos { line: cur.line, col: first_non_blank(ed.buffers[bi].lines[cur.line]) }
+                sync_desired_vcol(mut ed, bi)
+                return true
+            }
+            if ch == '$' {
+                let len = char_count(ed.buffers[bi].lines[cur.line])
+                ed.splits[sp].cursor = Pos { line: cur.line, col: if len == 0u64 { 0u64 } else { len - 1u64 } }
+                sync_desired_vcol(mut ed, bi)
+                return true
+            }
+            if ch == 'w' {
+                let p = cur
+                for _ in 0u64..count { p = word_forward(ed.buffers[bi], p) }
+                ed.splits[sp].cursor = p
+                sync_desired_vcol(mut ed, bi)
+                return true
+            }
+            if ch == 'b' {
+                let p = cur
+                for _ in 0u64..count { p = word_backward(ed.buffers[bi], p) }
+                ed.splits[sp].cursor = p
+                sync_desired_vcol(mut ed, bi)
+                return true
+            }
+            if ch == 'e' {
+                let p = cur
+                for _ in 0u64..count { p = word_end(ed.buffers[bi], p) }
+                ed.splits[sp].cursor = p
+                sync_desired_vcol(mut ed, bi)
+                return true
+            }
+            if ch == 'G' {
+                let target = if count > 1u64 {
+                    count - 1u64
+                } else {
+                    ed.buffers[bi].lines.len() - 1u64
+                }
+                let clamped = clamp_pos(ed.buffers[bi], Pos { line: target, col: 0u64 }, false)
+                ed.splits[sp].cursor = Pos { line: clamped.line, col: first_non_blank(ed.buffers[bi].lines[clamped.line]) }
+                sync_desired_vcol(mut ed, bi)
+                editor_ensure_cursor_visible(mut ed)
+                return true
+            }
+            if ch == '%' {
+                if match_bracket(ed.buffers[bi], cur) is .Some(dst) {
+                    ed.splits[sp].cursor = dst
+                    sync_desired_vcol(mut ed, bi)
+                    editor_ensure_cursor_visible(mut ed)
+                }
+                return true
+            }
+            if ch == '{' {
+                let l = cur.line
+                for _ in 0u64..count { l = paragraph_prev(ed.buffers[bi], l) }
+                ed.splits[sp].cursor = Pos { line: l, col: 0u64 }
+                sync_desired_vcol(mut ed, bi)
+                editor_ensure_cursor_visible(mut ed)
+                return true
+            }
+            if ch == '}' {
+                let l = cur.line
+                for _ in 0u64..count { l = paragraph_next(ed.buffers[bi], l) }
+                ed.splits[sp].cursor = Pos { line: l, col: 0u64 }
+                sync_desired_vcol(mut ed, bi)
+                editor_ensure_cursor_visible(mut ed)
+                return true
+            }
+            if ch == ';' || ch == ',' {
+                if ed.last_find.ch != 0u32 {
+                    let fwd = if ch == ';' { ed.last_find.forward } else { !ed.last_find.forward }
+                    if find_char_in_line(ed.buffers[bi].lines[cur.line], cur.col, CharFind { target: ed.last_find.ch, forward: fwd, till: ed.last_find.till }) is .Some(c) {
+                        ed.splits[sp].cursor = Pos { line: cur.line, col: c }
+                        sync_desired_vcol(mut ed, bi)
+                    }
+                }
+                return true
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn apply_operator_motion(mut ed: Editor, bi: u64, op: PendingOp, key: ui.KeyIn, count: u64) needs { std.sys.Fs } {
+    let sp = ed.active_split
+    let cur = ed.splits[sp].cursor
+    let is_line_repeat = match key {
+        .Char { ch } => (op == PendingOp.Delete && ch == 'd')
+            || (op == PendingOp.Change && ch == 'c')
+            || (op == PendingOp.Yank && ch == 'y')
+        _ => false
+    }
+    if is_line_repeat {
+        let l1 = cur.line + count - 1u64
+        match op {
+            .Delete => {
+                push_undo(mut ed.buffers[bi], cur)
+                let (yanked, next) = delete_lines(mut ed.buffers[bi], cur.line, l1)
+                set_yank(mut ed, yanked, .Linewise)
+                ed.splits[sp].cursor = next
+                editor_refresh_active_git(mut ed)
+            }
+            .Change => {
+                push_undo(mut ed.buffers[bi], cur)
+                let indent = leading_spaces(ed.buffers[bi].lines[cur.line])
+                let (yanked, _) = delete_lines(mut ed.buffers[bi], cur.line, l1)
+                set_yank(mut ed, yanked, .Linewise)
+                let inserted = insert_lines_before(mut ed.buffers[bi], cur.line, repeat_spaces(indent))
+                ed.splits[sp].cursor = Pos { line: inserted.line, col: indent }
+                ed.mode = .Insert
+                editor_refresh_active_git(mut ed)
+            }
+            .Yank => {
+                let yanked = extract_lines(ed.buffers[bi], cur.line, l1)
+                set_yank(mut ed, yanked, .Linewise)
+                editor_set_status(mut ed, "Yanked ${count} line(s)", false)
+            }
+            _ => ()
+        }
+        sync_desired_vcol(mut ed, bi)
+        editor_ensure_cursor_visible(mut ed)
+        return
+    }
+    let inclusive = false
+    let target = cur
+    let valid = false
+    if key is ui.KeyIn.Char { ch } {
+        if ch == 'w' {
+            let p = cur
+            for _ in 0u64..count { p = word_forward(ed.buffers[bi], p) }
+            target = p
+            valid = true
+        } else if ch == 'e' {
+            let p = cur
+            for _ in 0u64..count { p = word_end(ed.buffers[bi], p) }
+            target = p
+            inclusive = true
+            valid = true
+        } else if ch == 'b' {
+            let p = cur
+            for _ in 0u64..count { p = word_backward(ed.buffers[bi], p) }
+            target = p
+            valid = true
+        } else if ch == '$' {
+            let len = char_count(ed.buffers[bi].lines[cur.line])
+            target = Pos { line: cur.line, col: if len == 0u64 { 0u64 } else { len - 1u64 } }
+            inclusive = true
+            valid = true
+        } else if ch == '0' {
+            target = Pos { line: cur.line, col: 0u64 }
+            valid = true
+        } else if ch == 'j' {
+            let l1 = cur.line + count
+            if op == PendingOp.Delete {
+                push_undo(mut ed.buffers[bi], cur)
+                let (y, next) = delete_lines(mut ed.buffers[bi], cur.line, l1)
+                set_yank(mut ed, y, .Linewise)
+                ed.splits[sp].cursor = next
+                editor_refresh_active_git(mut ed)
+            } else if op == PendingOp.Yank {
+                set_yank(mut ed, extract_lines(ed.buffers[bi], cur.line, l1), .Linewise)
+            }
+            return
+        } else if ch == 'k' {
+            let l0 = if cur.line > count { cur.line - count } else { 0u64 }
+            if op == PendingOp.Delete {
+                push_undo(mut ed.buffers[bi], cur)
+                let (y, next) = delete_lines(mut ed.buffers[bi], l0, cur.line)
+                set_yank(mut ed, y, .Linewise)
+                ed.splits[sp].cursor = next
+                editor_refresh_active_git(mut ed)
+            } else if op == PendingOp.Yank {
+                set_yank(mut ed, extract_lines(ed.buffers[bi], l0, cur.line), .Linewise)
+            }
+            return
+        } else if ch == 'G' {
+            let last = ed.buffers[bi].lines.len() - 1u64
+            if op == PendingOp.Delete {
+                push_undo(mut ed.buffers[bi], cur)
+                let (y, next) = delete_lines(mut ed.buffers[bi], cur.line, last)
+                set_yank(mut ed, y, .Linewise)
+                ed.splits[sp].cursor = next
+                editor_refresh_active_git(mut ed)
+            } else if op == PendingOp.Yank {
+                set_yank(mut ed, extract_lines(ed.buffers[bi], cur.line, last), .Linewise)
+            }
+            return
+        }
+    }
+    if !valid { return }
+    match op {
+        .Delete => {
+            push_undo(mut ed.buffers[bi], cur)
+            let (yanked, next) = delete_range(mut ed.buffers[bi], cur, target, inclusive)
+            set_yank(mut ed, yanked, .Charwise)
+            ed.splits[sp].cursor = next
+            editor_refresh_active_git(mut ed)
+        }
+        .Change => {
+            push_undo(mut ed.buffers[bi], cur)
+            let (yanked, next) = delete_range(mut ed.buffers[bi], cur, target, inclusive)
+            set_yank(mut ed, yanked, .Charwise)
+            ed.splits[sp].cursor = next
+            ed.mode = .Insert
+            editor_refresh_active_git(mut ed)
+        }
+        .Yank => {
+            let yanked = extract_range(ed.buffers[bi], cur, target, inclusive)
+            set_yank(mut ed, yanked, .Charwise)
+        }
+        _ => ()
+    }
+    sync_desired_vcol(mut ed, bi)
+    editor_ensure_cursor_visible(mut ed)
+}
+
+priv fn run_search_jump(mut ed: Editor, bi: u64, forward: bool) {
+    if ed.search_query.is_empty() { return }
+    let matches = find_all_matches(ed.buffers[bi], ed.search_query)
+    if matches.is_empty() {
+        editor_set_status(mut ed, "Pattern not found: ${ed.search_query}", true)
+        return
+    }
+    if next_search_match(matches.view_of(), ed.splits[ed.active_split].cursor, forward) is .Some(pos) {
+        ed.splits[ed.active_split].cursor = pos
+        ed.search_highlight = true
+        sync_desired_vcol(mut ed, bi)
+        editor_ensure_cursor_visible(mut ed)
+        editor_set_status(mut ed, "/${ed.search_query} (${matches.len()} matches)", false)
+    }
+}
+
+priv fn handle_insert_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods, commit_text: Option<str>) needs { std.sys.Fs } {
+    let sp = ed.active_split
+    if commit_text is .Some(txt) {
+        if !txt.is_empty() {
+            ed.splits[sp].cursor = insert_str(mut ed.buffers[bi], ed.splits[sp].cursor, txt)
+            sync_desired_vcol(mut ed, bi)
+            editor_ensure_cursor_visible(mut ed)
+            editor_refresh_active_git(mut ed)
+        }
+        return
+    }
+    if mods.ctrl || mods.cmd {
+        if key is ui.KeyIn.Char { ch } {
+            if ch == 'c' || ch == '[' {
+                ed.mode = .Normal
+                let c = ed.splits[sp].cursor
+                ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], Pos { line: c.line, col: if c.col > 0u64 { c.col - 1u64 } else { 0u64 } }, false)
+                sync_desired_vcol(mut ed, bi)
+            }
+        }
+        return
+    }
+    match key {
+        .Escape => {
+            ed.mode = .Normal
+            let c = ed.splits[sp].cursor
+            ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], Pos { line: c.line, col: if c.col > 0u64 { c.col - 1u64 } else { 0u64 } }, false)
+            sync_desired_vcol(mut ed, bi)
+            editor_refresh_active_git(mut ed)
+        }
+        .Enter => {
+            ed.splits[sp].cursor = insert_newline_autoindent(mut ed.buffers[bi], ed.splits[sp].cursor)
+            sync_desired_vcol(mut ed, bi)
+            editor_ensure_cursor_visible(mut ed)
+            editor_refresh_active_git(mut ed)
+        }
+        .Backspace => {
+            ed.splits[sp].cursor = backspace(mut ed.buffers[bi], ed.splits[sp].cursor)
+            sync_desired_vcol(mut ed, bi)
+            editor_ensure_cursor_visible(mut ed)
+            editor_refresh_active_git(mut ed)
+        }
+        .Delete => {
+            let (_, next) = delete_char_at(mut ed.buffers[bi], ed.splits[sp].cursor)
+            ed.splits[sp].cursor = next
+            editor_refresh_active_git(mut ed)
+        }
+        .Tab => {
+            ed.splits[sp].cursor = insert_str(mut ed.buffers[bi], ed.splits[sp].cursor, repeat_spaces(ed.config.tab_width))
+            sync_desired_vcol(mut ed, bi)
+        }
+        .Space => {
+            ed.splits[sp].cursor = insert_str(mut ed.buffers[bi], ed.splits[sp].cursor, " ")
+            sync_desired_vcol(mut ed, bi)
+        }
+        .Left => {
+            let c = ed.splits[sp].cursor
+            if c.col > 0u64 { ed.splits[sp].cursor = Pos { line: c.line, col: c.col - 1u64 } }
+            sync_desired_vcol(mut ed, bi)
+        }
+        .Right => {
+            let c = ed.splits[sp].cursor
+            ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], Pos { line: c.line, col: c.col + 1u64 }, true)
+            sync_desired_vcol(mut ed, bi)
+        }
+        .Down => { move_vertical_visual(mut ed, bi, 1, true) }
+        .Up => { move_vertical_visual(mut ed, bi, -1, true) }
+        .Char { ch } => {
+            if ch >= 32u32 {
+                ed.splits[sp].cursor = insert_char(mut ed.buffers[bi], ed.splits[sp].cursor, ch)
+                sync_desired_vcol(mut ed, bi)
+                editor_ensure_cursor_visible(mut ed)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn handle_visual_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs } {
+    let sp = ed.active_split
+    if mods.ctrl || mods.cmd {
+        if key is ui.KeyIn.Char { ch } {
+            let half = if ed.splits[sp].last_rows > 2u64 { ed.splits[sp].last_rows / 2u64 } else { 10u64 }
+            if ch == 'd' { move_vertical_visual(mut ed, bi, half.to_i64(), false) }
+            else if ch == 'u' { move_vertical_visual(mut ed, bi, -half.to_i64(), false) }
+            else if ch == 'c' { ed.mode = .Normal }
+        }
+        return
+    }
+    if key == ui.KeyIn.Escape {
+        ed.mode = .Normal
+        return
+    }
+    if key is ui.KeyIn.Char { ch } {
+        if ch == 'v' && ed.mode is Mode.Visual { .. } {
+            ed.mode = .Normal
+            return
+        }
+        if ch == 'V' && ed.mode is Mode.VisualLine { .. } {
+            ed.mode = .Normal
+            return
+        }
+        if ch == 'd' || ch == 'x' || ch == 'c' || ch == 'y' || ch == '>' || ch == '<' {
+            let cur = ed.splits[sp].cursor
+            match ed.mode {
+                .Visual { anchor } => {
+                    if ch == 'y' {
+                        let y = extract_range(ed.buffers[bi], anchor, cur, true)
+                        set_yank(mut ed, y, .Charwise)
+                        ed.mode = .Normal
+                    } else if ch == 'd' || ch == 'x' || ch == 'c' {
+                        push_undo(mut ed.buffers[bi], cur)
+                        let (y, next) = delete_range(mut ed.buffers[bi], anchor, cur, true)
+                        set_yank(mut ed, y, .Charwise)
+                        ed.splits[sp].cursor = next
+                        ed.mode = if ch == 'c' { .Insert } else { .Normal }
+                        editor_refresh_active_git(mut ed)
+                    } else if ch == '>' {
+                        push_undo(mut ed.buffers[bi], cur)
+                        indent_lines(mut ed.buffers[bi], anchor.line, cur.line, ed.config.tab_width)
+                        ed.mode = .Normal
+                        editor_refresh_active_git(mut ed)
+                    } else if ch == '<' {
+                        push_undo(mut ed.buffers[bi], cur)
+                        dedent_lines(mut ed.buffers[bi], anchor.line, cur.line, ed.config.tab_width)
+                        ed.mode = .Normal
+                        editor_refresh_active_git(mut ed)
+                    }
+                }
+                .VisualLine { anchor_line } => {
+                    if ch == 'y' {
+                        let y = extract_lines(ed.buffers[bi], anchor_line, cur.line)
+                        set_yank(mut ed, y, .Linewise)
+                        ed.mode = .Normal
+                    } else if ch == 'd' || ch == 'x' || ch == 'c' {
+                        push_undo(mut ed.buffers[bi], cur)
+                        let (y, next) = delete_lines(mut ed.buffers[bi], anchor_line, cur.line)
+                        set_yank(mut ed, y, .Linewise)
+                        ed.splits[sp].cursor = next
+                        ed.mode = if ch == 'c' { .Insert } else { .Normal }
+                        editor_refresh_active_git(mut ed)
+                    } else if ch == '>' {
+                        push_undo(mut ed.buffers[bi], cur)
+                        indent_lines(mut ed.buffers[bi], anchor_line, cur.line, ed.config.tab_width)
+                        ed.mode = .Normal
+                        editor_refresh_active_git(mut ed)
+                    } else if ch == '<' {
+                        push_undo(mut ed.buffers[bi], cur)
+                        dedent_lines(mut ed.buffers[bi], anchor_line, cur.line, ed.config.tab_width)
+                        ed.mode = .Normal
+                        editor_refresh_active_git(mut ed)
+                    }
+                }
+                _ => ()
+            }
+            sync_desired_vcol(mut ed, bi)
+            editor_ensure_cursor_visible(mut ed)
+            return
+        }
+    }
+    let _ = apply_motion_normal(mut ed, bi, key, 1u64)
+}
+
+priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs } {
+    if ed.pending != PendingOp.None {
+        let pend = ed.pending
+        ed.pending = .None
+        match pend {
+            .Leader => {
+                ed.count_buf = 0u64
+                if key is ui.KeyIn.Char { ch } {
+                    handle_leader_key(mut ed, ch)
+                }
+                return
+            }
+            .Window => {
+                ed.count_buf = 0u64
+                handle_window_key(mut ed, key)
+                return
+            }
+            .Go => {
+                let count = take_count(mut ed)
+                if editor_active_buffer_idx(ed) is .Some(bi) {
+                    if key is ui.KeyIn.Char { ch } {
+                        if ch == 'g' {
+                            let target = if count > 1u64 { count - 1u64 } else { 0u64 }
+                            let p = clamp_pos(ed.buffers[bi], Pos { line: target, col: 0u64 }, false)
+                            ed.splits[ed.active_split].cursor = Pos { line: p.line, col: first_non_blank(ed.buffers[bi].lines[p.line]) }
+                            sync_desired_vcol(mut ed, bi)
+                            editor_ensure_cursor_visible(mut ed)
+                        } else if ch == 'j' {
+                            move_vertical_visual(mut ed, bi, count.to_i64(), false)
+                        } else if ch == 'k' {
+                            move_vertical_visual(mut ed, bi, -count.to_i64(), false)
+                        }
+                    }
+                }
+                return
+            }
+            .FindChar { forward, till } => {
+                let _ = take_count(mut ed)
+                if editor_active_buffer_idx(ed) is .Some(bi) {
+                    if key is ui.KeyIn.Char { ch } {
+                        ed.last_find = LastFind { ch, forward, till }
+                        let cur = ed.splits[ed.active_split].cursor
+                        if find_char_in_line(ed.buffers[bi].lines[cur.line], cur.col, CharFind { target: ch, forward, till }) is .Some(c) {
+                            ed.splits[ed.active_split].cursor = Pos { line: cur.line, col: c }
+                            sync_desired_vcol(mut ed, bi)
+                        }
+                    }
+                }
+                return
+            }
+            .ReplaceChar => {
+                let _ = take_count(mut ed)
+                if editor_active_buffer_idx(ed) is .Some(bi) {
+                    if key is ui.KeyIn.Char { ch } {
+                        if ch >= 32u32 {
+                            let cur = ed.splits[ed.active_split].cursor
+                            push_undo(mut ed.buffers[bi], cur)
+                            ed.splits[ed.active_split].cursor = replace_char_at(mut ed.buffers[bi], cur, ch)
+                            editor_refresh_active_git(mut ed)
+                        }
+                    }
+                }
+                return
+            }
+            .Indent => {
+                let count = take_count(mut ed)
+                if editor_active_buffer_idx(ed) is .Some(bi) {
+                    if key is ui.KeyIn.Char { ch } {
+                        if ch == '>' {
+                            let cur = ed.splits[ed.active_split].cursor
+                            push_undo(mut ed.buffers[bi], cur)
+                            indent_lines(mut ed.buffers[bi], cur.line, cur.line + count - 1u64, ed.config.tab_width)
+                            editor_refresh_active_git(mut ed)
+                        }
+                    }
+                }
+                return
+            }
+            .Dedent => {
+                let count = take_count(mut ed)
+                if editor_active_buffer_idx(ed) is .Some(bi) {
+                    if key is ui.KeyIn.Char { ch } {
+                        if ch == '<' {
+                            let cur = ed.splits[ed.active_split].cursor
+                            push_undo(mut ed.buffers[bi], cur)
+                            dedent_lines(mut ed.buffers[bi], cur.line, cur.line + count - 1u64, ed.config.tab_width)
+                            editor_refresh_active_git(mut ed)
+                        }
+                    }
+                }
+                return
+            }
+            .Delete | .Change | .Yank => {
+                let count = take_count(mut ed)
+                if editor_active_buffer_idx(ed) is .Some(bi) {
+                    apply_operator_motion(mut ed, bi, pend, key, count)
+                }
+                return
+            }
+            .None => ()
+        }
+    }
+    if mods.ctrl || mods.cmd {
+        if key is ui.KeyIn.Char { ch } {
+            if ch == 'w' {
+                ed.pending = .Window
+                return
+            }
+            if editor_active_buffer_idx(ed) is .Some(bi) {
+                let sp = ed.active_split
+                let half = if ed.splits[sp].last_rows > 2u64 { ed.splits[sp].last_rows / 2u64 } else { 10u64 }
+                if ch == 'd' {
+                    move_vertical_visual(mut ed, bi, half.to_i64(), false)
+                } else if ch == 'u' {
+                    move_vertical_visual(mut ed, bi, -half.to_i64(), false)
+                } else if ch == 'r' {
+                    if buffer_redo(mut ed.buffers[bi], ed.splits[sp].cursor) is .Some(pos) {
+                        ed.splits[sp].cursor = pos
+                        sync_desired_vcol(mut ed, bi)
+                        editor_ensure_cursor_visible(mut ed)
+                        editor_refresh_active_git(mut ed)
+                    }
+                }
+            }
+        }
+        return
+    }
+    if key == ui.KeyIn.Space {
+        ed.pending = .Leader
+        return
+    }
+    if key == ui.KeyIn.Escape {
+        ed.count_buf = 0u64
+        ed.pending = .None
+        editor_set_status(mut ed, "", false)
+        return
+    }
+    if key is ui.KeyIn.Char { ch } {
+        if ch == ':' {
+            ed.mode = .Command
+            ed.cmdline = ""
+            ed.count_buf = 0u64
+            return
+        }
+        if editor_active_image_idx(ed) is .Some(img_i) {
+            if ch == '+' || ch == '=' {
+                ed.images[img_i].zoom = if ed.images[img_i].zoom < 4.0 { ed.images[img_i].zoom * 1.25 } else { 4.0 }
+            } else if ch == '-' {
+                ed.images[img_i].zoom = if ed.images[img_i].zoom > 0.25 { ed.images[img_i].zoom * 0.8 } else { 0.25 }
+            } else if ch == '0' {
+                ed.images[img_i].zoom = 1.0
+            }
+            return
+        }
+        if ch >= '1' && ch <= '9' {
+            ed.count_buf = ed.count_buf * 10u64 + (ch - '0').to_u64()
+            if ed.count_buf > 9999u64 { ed.count_buf = 9999u64 }
+            return
+        }
+        if ch == '0' && ed.count_buf > 0u64 {
+            ed.count_buf = ed.count_buf * 10u64
+            if ed.count_buf > 9999u64 { ed.count_buf = 9999u64 }
+            return
+        }
+    }
+    let .Some(bi) = editor_active_buffer_idx(ed) else { return }
+    let count = take_count(mut ed)
+    if apply_motion_normal(mut ed, bi, key, count) {
+        return
+    }
+    let sp = ed.active_split
+    let cur = ed.splits[sp].cursor
+    if key is ui.KeyIn.Char { ch } {
+        if ch == 'i' {
+            push_undo(mut ed.buffers[bi], cur)
+            ed.mode = .Insert
+        } else if ch == 'I' {
+            push_undo(mut ed.buffers[bi], cur)
+            ed.splits[sp].cursor = Pos { line: cur.line, col: first_non_blank(ed.buffers[bi].lines[cur.line]) }
+            ed.mode = .Insert
+        } else if ch == 'a' {
+            push_undo(mut ed.buffers[bi], cur)
+            let len = char_count(ed.buffers[bi].lines[cur.line])
+            let col = if len == 0u64 { 0u64 } else { cur.col + 1u64 }
+            ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], Pos { line: cur.line, col }, true)
+            ed.mode = .Insert
+        } else if ch == 'A' {
+            push_undo(mut ed.buffers[bi], cur)
+            let len = char_count(ed.buffers[bi].lines[cur.line])
+            ed.splits[sp].cursor = Pos { line: cur.line, col: len }
+            ed.mode = .Insert
+        } else if ch == 'o' {
+            push_undo(mut ed.buffers[bi], cur)
+            let indent = leading_spaces(ed.buffers[bi].lines[cur.line])
+            let pos = insert_lines_after(mut ed.buffers[bi], cur.line, repeat_spaces(indent))
+            ed.splits[sp].cursor = Pos { line: pos.line, col: indent }
+            ed.mode = .Insert
+            editor_ensure_cursor_visible(mut ed)
+            editor_refresh_active_git(mut ed)
+        } else if ch == 'O' {
+            push_undo(mut ed.buffers[bi], cur)
+            let indent = leading_spaces(ed.buffers[bi].lines[cur.line])
+            let pos = insert_lines_before(mut ed.buffers[bi], cur.line, repeat_spaces(indent))
+            ed.splits[sp].cursor = Pos { line: pos.line, col: indent }
+            ed.mode = .Insert
+            editor_ensure_cursor_visible(mut ed)
+            editor_refresh_active_git(mut ed)
+        } else if ch == 'x' {
+            push_undo(mut ed.buffers[bi], cur)
+            let acc = ""
+            let p = cur
+            for _ in 0u64..count {
+                let (removed, next) = delete_char_at(mut ed.buffers[bi], p)
+                acc.push(removed)
+                p = next
+            }
+            set_yank(mut ed, acc, .Charwise)
+            ed.splits[sp].cursor = p
+            sync_desired_vcol(mut ed, bi)
+            editor_refresh_active_git(mut ed)
+        } else if ch == 'X' {
+            if cur.col > 0u64 {
+                push_undo(mut ed.buffers[bi], cur)
+                let (removed, next) = delete_char_at(mut ed.buffers[bi], Pos { line: cur.line, col: cur.col - 1u64 })
+                set_yank(mut ed, removed, .Charwise)
+                ed.splits[sp].cursor = next
+                sync_desired_vcol(mut ed, bi)
+                editor_refresh_active_git(mut ed)
+            }
+        } else if ch == 'D' {
+            push_undo(mut ed.buffers[bi], cur)
+            let len = char_count(ed.buffers[bi].lines[cur.line])
+            if len > 0u64 {
+                let (y, next) = delete_range(mut ed.buffers[bi], cur, Pos { line: cur.line, col: len - 1u64 }, true)
+                set_yank(mut ed, y, .Charwise)
+                ed.splits[sp].cursor = next
+                editor_refresh_active_git(mut ed)
+            }
+        } else if ch == 'C' {
+            push_undo(mut ed.buffers[bi], cur)
+            let len = char_count(ed.buffers[bi].lines[cur.line])
+            if len > 0u64 && cur.col < len {
+                let (y, _) = delete_range(mut ed.buffers[bi], cur, Pos { line: cur.line, col: len - 1u64 }, true)
+                set_yank(mut ed, y, .Charwise)
+            }
+            ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], cur, true)
+            ed.mode = .Insert
+            editor_refresh_active_git(mut ed)
+        } else if ch == 'Y' {
+            set_yank(mut ed, extract_lines(ed.buffers[bi], cur.line, cur.line), .Linewise)
+            editor_set_status(mut ed, "Yanked line", false)
+        } else if ch == 'd' {
+            ed.pending = .Delete
+            ed.count_buf = if count > 1u64 { count } else { 0u64 }
+        } else if ch == 'c' {
+            ed.pending = .Change
+            ed.count_buf = if count > 1u64 { count } else { 0u64 }
+        } else if ch == 'y' {
+            ed.pending = .Yank
+            ed.count_buf = if count > 1u64 { count } else { 0u64 }
+        } else if ch == 'g' {
+            ed.pending = .Go
+            ed.count_buf = if count > 1u64 { count } else { 0u64 }
+        } else if ch == 'f' {
+            ed.pending = .FindChar { forward: true, till: false }
+        } else if ch == 'F' {
+            ed.pending = .FindChar { forward: false, till: false }
+        } else if ch == 't' {
+            ed.pending = .FindChar { forward: true, till: true }
+        } else if ch == 'T' {
+            ed.pending = .FindChar { forward: false, till: true }
+        } else if ch == 'r' {
+            ed.pending = .ReplaceChar
+        } else if ch == '>' {
+            ed.pending = .Indent
+            ed.count_buf = if count > 1u64 { count } else { 0u64 }
+        } else if ch == '<' {
+            ed.pending = .Dedent
+            ed.count_buf = if count > 1u64 { count } else { 0u64 }
+        } else if ch == 'p' || ch == 'P' {
+            let text = if !ed.register_text.is_empty() { ed.register_text.clone() } else { ed.clipboard_in.clone() }
+            if !text.is_empty() {
+                push_undo(mut ed.buffers[bi], cur)
+                if ed.register_kind == RegisterKind.Linewise {
+                    ed.splits[sp].cursor = if ch == 'p' {
+                        insert_lines_after(mut ed.buffers[bi], cur.line, text)
+                    } else {
+                        insert_lines_before(mut ed.buffers[bi], cur.line, text)
+                    }
+                } else {
+                    let at = if ch == 'p' {
+                        let len = char_count(ed.buffers[bi].lines[cur.line])
+                        Pos { line: cur.line, col: if len == 0u64 { 0u64 } else { cur.col + 1u64 } }
+                    } else {
+                        cur
+                    }
+                    let end = insert_str(mut ed.buffers[bi], at, text)
+                    ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], Pos { line: end.line, col: if end.col > 0u64 { end.col - 1u64 } else { 0u64 } }, false)
+                }
+                sync_desired_vcol(mut ed, bi)
+                editor_ensure_cursor_visible(mut ed)
+                editor_refresh_active_git(mut ed)
+            }
+        } else if ch == 'u' {
+            if buffer_undo(mut ed.buffers[bi], cur) is .Some(pos) {
+                ed.splits[sp].cursor = pos
+                sync_desired_vcol(mut ed, bi)
+                editor_ensure_cursor_visible(mut ed)
+                editor_refresh_active_git(mut ed)
+            }
+        } else if ch == 'J' {
+            push_undo(mut ed.buffers[bi], cur)
+            ed.splits[sp].cursor = join_line(mut ed.buffers[bi], cur.line)
+            sync_desired_vcol(mut ed, bi)
+            editor_refresh_active_git(mut ed)
+        } else if ch == 'v' {
+            ed.mode = .Visual { anchor: cur }
+        } else if ch == 'V' {
+            ed.mode = .VisualLine { anchor_line: cur.line }
+        } else if ch == '/' {
+            ed.mode = .Search
+            ed.cmdline = ""
+        } else if ch == '*' {
+            let w = word_under_cursor(ed.buffers[bi], cur)
+            if !w.is_empty() {
+                ed.search_query = w
+                ed.search_highlight = true
+                run_search_jump(mut ed, bi, true)
+            }
+        } else if ch == 'n' {
+            run_search_jump(mut ed, bi, true)
+        } else if ch == 'N' {
+            run_search_jump(mut ed, bi, false)
+        }
+    }
+}
+
+pub fn handle_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods, commit_text: Option<str>) needs { std.sys.Env, std.sys.Fs } {
+    match ed.focus {
+        .Config => {
+            handle_config_key(mut ed, key, mods)
+            return
+        }
+        .Picker => {
+            handle_picker_key(mut ed, key, mods)
+            return
+        }
+        .Tree => {
+            handle_tree_key(mut ed, key, mods)
+            return
+        }
+        .Editor => ()
+    }
+    match ed.mode {
+        .Command => {
+            match key {
+                .Escape => {
+                    ed.mode = .Normal
+                    ed.cmdline = ""
+                }
+                .Backspace => {
+                    if ed.cmdline.is_empty() {
+                        ed.mode = .Normal
+                    } else {
+                        ed.cmdline = pop_last_char(ed.cmdline)
+                    }
+                }
+                .Enter => {
+                    let cmd = ed.cmdline.clone()
+                    ed.mode = .Normal
+                    ed.cmdline = ""
+                    exec_ex_command(mut ed, cmd)
+                }
+                .Space => { ed.cmdline.push(" ") }
+                .Char { ch } => {
+                    if !(mods.ctrl || mods.cmd) && ch >= 32u32 { ed.cmdline.push(encode_char(ch)) }
+                }
+                _ => ()
+            }
+        }
+        .Search => {
+            match key {
+                .Escape => {
+                    ed.mode = .Normal
+                    ed.cmdline = ""
+                }
+                .Backspace => {
+                    if ed.cmdline.is_empty() {
+                        ed.mode = .Normal
+                    } else {
+                        ed.cmdline = pop_last_char(ed.cmdline)
+                        ed.search_query = ed.cmdline.clone()
+                        ed.search_highlight = !ed.search_query.is_empty()
+                    }
+                }
+                .Enter => {
+                    ed.search_query = ed.cmdline.clone()
+                    ed.search_highlight = !ed.search_query.is_empty()
+                    ed.mode = .Normal
+                    ed.cmdline = ""
+                    if editor_active_buffer_idx(ed) is .Some(bi) {
+                        run_search_jump(mut ed, bi, true)
+                    }
+                }
+                .Space => {
+                    ed.cmdline.push(" ")
+                    ed.search_query = ed.cmdline.clone()
+                    ed.search_highlight = true
+                }
+                .Char { ch } => {
+                    if !(mods.ctrl || mods.cmd) && ch >= 32u32 {
+                        ed.cmdline.push(encode_char(ch))
+                        ed.search_query = ed.cmdline.clone()
+                        ed.search_highlight = true
+                    }
+                }
+                _ => ()
+            }
+        }
+        .Insert => {
+            if editor_active_buffer_idx(ed) is .Some(bi) {
+                handle_insert_key(mut ed, bi, key, mods, commit_text)
+            }
+        }
+        .Visual { .. } | .VisualLine { .. } => {
+            if editor_active_buffer_idx(ed) is .Some(bi) {
+                handle_visual_key(mut ed, bi, key, mods)
+            }
+        }
+        .Normal => {
+            handle_normal_key(mut ed, key, mods)
+        }
+    }
+}

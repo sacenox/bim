@@ -1,0 +1,240 @@
+namespace bim
+
+pub struct TreeEntry {
+    pub path: str,
+    pub name: str,
+    pub is_dir: bool,
+    pub depth: u64,
+    pub expanded: bool,
+}
+
+@derive(Copy, Eq)
+pub enum TreePromptKind {
+    None,
+    Create,
+    Rename,
+    DeleteConfirm,
+}
+
+@derive(Copy, Eq)
+pub enum TreeClipOp {
+    None,
+    Copy,
+    Cut,
+}
+
+pub struct TreeState {
+    pub root: str,
+    pub visible: bool = true,
+    pub respect_gitignore: bool = true,
+    pub expanded: Set<str> = Set.new(),
+    pub entries: Vec<TreeEntry> = [],
+    pub selected: u64 = 0u64,
+    pub scroll: u64 = 0u64,
+    pub prompt_kind: TreePromptKind = .None,
+    pub prompt_input: str = "",
+    pub clip_op: TreeClipOp = .None,
+    pub clip_path: str = "",
+}
+
+pub fn tree_new(root: str, respect_gitignore: bool) -> TreeState {
+    TreeState {
+        root: root.clone(),
+        visible: true,
+        respect_gitignore,
+    }
+}
+
+priv fn should_skip_always(name: str) -> bool {
+    name == ".git" || name == "node_modules"
+}
+
+priv fn list_dir_sorted(dir: str, respect_gitignore: bool) -> Vec<(str, str, bool)> needs { std.sys.Fs } {
+    let opts = walk.Options.new([dir.clone()])
+    opts.hidden = true
+    opts.no_ignore = !respect_gitignore
+    opts.gitignore = if respect_gitignore { walk.GitIgnorePolicy.Always } else { walk.GitIgnorePolicy.Never }
+    opts.max_depth = 1u64
+    opts.enter_git = false
+    opts.excludes = [walk.Glob.parse(".git"), walk.Glob.parse("node_modules")]
+    let w = walk.Walk.new(opts)
+    let dirs: Vec<(str, str, bool)> = []
+    let files: Vec<(str, str, bool)> = []
+    loop {
+        let .Some(e) = w.next() else { break }
+        if e.depth == 0u64 { continue }
+        if should_skip_always(e.name) { continue }
+        let is_dir = e.kind == std.sys.FileKind.Dir
+        if is_dir {
+            dirs.push((e.path, e.name, true))
+        } else {
+            files.push((e.path, e.name, false))
+        }
+    }
+    let out: Vec<(str, str, bool)> = []
+    for i in 0u64..dirs.len() {
+        out.push(dirs[i].clone())
+    }
+    for i in 0u64..files.len() {
+        out.push(files[i].clone())
+    }
+    out
+}
+
+priv fn tree_walk_dir(t: TreeState, dir: str, depth: u64, mut out: Vec<TreeEntry>) needs { std.sys.Fs } {
+    if depth > 12u64 { return }
+    let items = list_dir_sorted(dir, t.respect_gitignore)
+    for i in 0u64..items.len() {
+        let (path, name, is_dir) = items[i].clone()
+        let exp = is_dir && t.expanded.contains(path)
+        out.push(TreeEntry {
+            path: path.clone(),
+            name,
+            is_dir,
+            depth,
+            expanded: exp,
+        })
+        if exp {
+            tree_walk_dir(t, path, depth + 1u64, mut out)
+        }
+    }
+}
+
+pub fn tree_refresh(mut t: TreeState) needs { std.sys.Fs } {
+    let prev_path = if t.selected < t.entries.len() {
+        t.entries[t.selected].path.clone()
+    } else {
+        ""
+    }
+    let out: Vec<TreeEntry> = []
+    tree_walk_dir(t, t.root.clone(), 0u64, mut out)
+    t.entries = out
+    if t.entries.is_empty() {
+        t.selected = 0u64
+        t.scroll = 0u64
+        return
+    }
+    if !prev_path.is_empty() {
+        for i in 0u64..t.entries.len() {
+            if t.entries[i].path == prev_path {
+                t.selected = i
+                return
+            }
+        }
+    }
+    if t.selected >= t.entries.len() {
+        t.selected = t.entries.len() - 1u64
+    }
+}
+
+pub fn tree_selected_dir(t: TreeState) -> str {
+    if t.selected >= t.entries.len() { return t.root.clone() }
+    let e = t.entries[t.selected].clone()
+    if e.is_dir {
+        return e.path
+    }
+    std.path.parent(e.path) catch { std.NotFound { .. } => t.root.clone() }
+}
+
+pub fn tree_toggle_expand(mut t: TreeState, idx: u64) needs { std.sys.Fs } {
+    if idx >= t.entries.len() { return }
+    let e = t.entries[idx].clone()
+    if !e.is_dir { return }
+    if t.expanded.contains(e.path) {
+        let _ = t.expanded.remove(e.path)
+    } else {
+        let _ = t.expanded.insert(e.path)
+    }
+    tree_refresh(mut t)
+}
+
+pub fn tree_create(mut t: TreeState, rel_name: str) -> Result<str, str> needs { std.sys.Fs } {
+    let cleaned = rel_name.trim()
+    if cleaned.is_empty() { return .Err("Empty name") }
+    let base = tree_selected_dir(t)
+    let is_dir = cleaned.ends_with("/")
+    let trimmed = if is_dir {
+        let s = ""
+        s.push(cleaned[0u64..(cleaned.len() - 1u64)])
+        s
+    } else {
+        cleaned.clone()
+    }
+    let target = std.path.join(base, trimmed)
+    if is_dir {
+        let r = try std.sys.Fs.make_dir_all(target)
+        let .Ok(_) = r else { return .Err("Failed to create directory") }
+        let _ = t.expanded.insert(base)
+        tree_refresh(mut t)
+        return .Ok(target)
+    }
+    if (try std.path.parent(target)) is .Ok(parent) {
+        if (try std.sys.Fs.make_dir_all(parent)) is .Err(_) {
+            return .Err("Failed to create parent directory")
+        }
+    }
+    let w = try std.sys.Fs.write_atomic(target, std.bytes.of_str("").view_of())
+    let .Ok(_) = w else { return .Err("Failed to create file") }
+    let _ = t.expanded.insert(base)
+    tree_refresh(mut t)
+    .Ok(target)
+}
+
+pub fn tree_rename_selected(mut t: TreeState, new_name: str) -> Result<str, str> needs { std.sys.Fs } {
+    if t.selected >= t.entries.len() { return .Err("Nothing selected") }
+    let cleaned = new_name.trim()
+    if cleaned.is_empty() { return .Err("Empty name") }
+    let old_path = t.entries[t.selected].path.clone()
+    let parent = std.path.parent(old_path) catch { std.NotFound { .. } => t.root.clone() }
+    let dst = std.path.join(parent, cleaned)
+    let r = try std.sys.Fs.rename(old_path, dst)
+    let .Ok(_) = r else { return .Err("Rename failed") }
+    tree_refresh(mut t)
+    .Ok(dst)
+}
+
+pub fn tree_delete_selected(mut t: TreeState) -> Result<str, str> needs { std.sys.Fs } {
+    if t.selected >= t.entries.len() { return .Err("Nothing selected") }
+    let target = t.entries[t.selected].path.clone()
+    let is_dir = t.entries[t.selected].is_dir
+    let r = if is_dir {
+        try std.sys.Fs.remove_tree(target)
+    } else {
+        try std.sys.Fs.remove(target)
+    }
+    let .Ok(_) = r else { return .Err("Delete failed") }
+    tree_refresh(mut t)
+    .Ok(target)
+}
+
+pub fn tree_paste(mut t: TreeState) -> Result<str, str> needs { std.sys.Fs } {
+    if t.clip_op == TreeClipOp.None || t.clip_path.is_empty() {
+        return .Err("Tree clipboard empty")
+    }
+    let base = tree_selected_dir(t)
+    let fname = std.path.file_name(t.clip_path) catch { std.NotFound { .. } => return .Err("Invalid source path") }
+    let dst = std.path.join(base, fname)
+    if dst == t.clip_path {
+        return .Err("Source and destination match")
+    }
+    let res: Result<str, str> = match t.clip_op {
+        .Cut => {
+            let r = try std.sys.Fs.rename(t.clip_path, dst)
+            if r is .Ok(_) {
+                t.clip_op = .None
+                t.clip_path = ""
+                Result.Ok(dst)
+            } else {
+                Result.Err("Move failed")
+            }
+        }
+        .Copy => {
+            let r = try std.sys.Fs.copy_file(t.clip_path, dst)
+            if r is .Ok(_) { Result.Ok(dst) } else { Result.Err("Copy failed") }
+        }
+        .None => Result.Err("Tree clipboard empty")
+    }
+    let _ = t.expanded.insert(base)
+    tree_refresh(mut t)
+    res
+}

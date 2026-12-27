@@ -1,0 +1,168 @@
+namespace bim
+
+@derive(Eq)
+pub struct Config {
+    pub theme: ThemeId = .Jellybeans,
+    pub code_font: str = "JetBrainsMono Nerd Font",
+    pub chrome_font: str = "Figtree",
+    pub code_font_size: u64 = 15u64,
+    pub chrome_font_size: u64 = 14u64,
+    pub respect_gitignore: bool = true,
+    pub relative_line_numbers: bool = true,
+    pub soft_wrap: bool = true,
+    pub tab_width: u64 = 2u64,
+    pub sidebar_width: u64 = 260u64,
+}
+
+pub fn default_config() -> Config {
+    Config {}
+}
+
+pub fn code_font_presets() -> Vec<str> {
+    [
+        "JetBrainsMono Nerd Font",
+        "JetBrains Mono",
+        "DejaVu Sans Mono",
+        "Bitstream Vera Sans Mono",
+    ]
+}
+
+pub fn chrome_font_presets() -> Vec<str> {
+    [
+        "Figtree",
+        "Adwaita Sans",
+        "DejaVu Sans",
+        "JetBrainsMono Nerd Font",
+    ]
+}
+
+pub fn step_preset(current: str, presets: Vec<str>, delta: i64) -> str {
+    let n = presets.len()
+    if n == 0u64 { return current.clone() }
+    let idx: i64 = 0
+    let found = false
+    for i in 0u64..n {
+        if presets[i] == current {
+            idx = i.to_i64()
+            found = true
+        }
+    }
+    let next = if !found {
+        0u64
+    } else {
+        let m = n.to_i64()
+        (((idx + delta) % m + m) % m).to_u64()
+    }
+    presets[next].clone()
+}
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            return std.path.join(std.path.join(xdg, "bim"), "config.toml")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return std.path.join(std.path.join(std.path.join(home, ".config"), "bim"), "config.toml")
+        }
+    }
+    "bim.toml"
+}
+
+priv fn clamp_u64(v: i64, lo: u64, hi: u64) -> u64 {
+    if v < lo.to_i64() { return lo }
+    let u = v.to_u64()
+    if u > hi { hi } else { u }
+}
+
+pub fn parse_config(raw: str) -> Config {
+    let cfg = default_config()
+    let parsed = try toml.parse(raw)
+    let .Ok(val) = parsed else { return cfg }
+    if val.get_str("theme") is .Some(v) {
+        cfg.theme = theme_id_from_name(v)
+    }
+    if val.get_str("code_font") is .Some(v) {
+        if !v.is_empty() { cfg.code_font = v }
+    }
+    if val.get_str("chrome_font") is .Some(v) {
+        if !v.is_empty() { cfg.chrome_font = v }
+    }
+    if val.get_int("code_font_size") is .Some(v) {
+        cfg.code_font_size = clamp_u64(v, 10u64, 32u64)
+    }
+    if val.get_int("chrome_font_size") is .Some(v) {
+        cfg.chrome_font_size = clamp_u64(v, 10u64, 28u64)
+    }
+    if val.get_bool("respect_gitignore") is .Some(v) {
+        cfg.respect_gitignore = v
+    }
+    if val.get_bool("relative_line_numbers") is .Some(v) {
+        cfg.relative_line_numbers = v
+    }
+    if val.get_bool("soft_wrap") is .Some(v) {
+        cfg.soft_wrap = v
+    }
+    if val.get_int("tab_width") is .Some(v) {
+        cfg.tab_width = clamp_u64(v, 1u64, 8u64)
+    }
+    if val.get_int("sidebar_width") is .Some(v) {
+        cfg.sidebar_width = clamp_u64(v, 160u64, 520u64)
+    }
+    cfg
+}
+
+priv fn bool_str(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+pub fn serialize_config(cfg: Config) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("theme = ")
+    out.push_str(toml.format_toml_string(theme_id_name(cfg.theme)))
+    out.push_str("\ncode_font = ")
+    out.push_str(toml.format_toml_string(cfg.code_font))
+    out.push_str("\nchrome_font = ")
+    out.push_str(toml.format_toml_string(cfg.chrome_font))
+    out.push_str("\ncode_font_size = ")
+    out.push_u64(cfg.code_font_size)
+    out.push_str("\nchrome_font_size = ")
+    out.push_u64(cfg.chrome_font_size)
+    out.push_str("\nrespect_gitignore = ")
+    out.push_str(bool_str(cfg.respect_gitignore))
+    out.push_str("\nrelative_line_numbers = ")
+    out.push_str(bool_str(cfg.relative_line_numbers))
+    out.push_str("\nsoft_wrap = ")
+    out.push_str(bool_str(cfg.soft_wrap))
+    out.push_str("\ntab_width = ")
+    out.push_u64(cfg.tab_width)
+    out.push_str("\nsidebar_width = ")
+    out.push_u64(cfg.sidebar_width)
+    out.push_byte('\n')
+    match try out.to_str() {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
+    let path = config_path()
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else { return default_config() }
+    if raw.is_empty() { return default_config() }
+    parse_config(raw)
+}
+
+pub fn save_config(cfg: Config) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let path = config_path()
+    let dir = try std.path.parent(path)
+    if dir is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    let body = serialize_config(cfg)
+    let raw = std.bytes.of_str(body)
+    std.sys.Fs.write_atomic(path, raw.view_of())?
+}

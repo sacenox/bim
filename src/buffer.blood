@@ -1,0 +1,1010 @@
+namespace bim
+
+pub struct BufferSnapshot {
+    pub lines: Vec<str>,
+    pub cursor: Pos,
+}
+
+pub struct Buffer {
+    pub id: BufferId,
+    pub path: Option<str>,
+    pub lines: Vec<str>,
+    pub dirty: bool = false,
+    pub filetype: str = "plain",
+    pub undo_stack: Vec<BufferSnapshot> = [],
+    pub redo_stack: Vec<BufferSnapshot> = [],
+    pub revision: u64 = 1u64,
+    pub git_marks: Vec<GitMark> = [],
+    pub git_counts: GitCounts = GitCounts {},
+}
+
+pub fn char_count(s: str) -> u64 {
+    let n = 0u64
+    for _ in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+pub fn byte_of_char(s: str, char_idx: u64) -> u64 {
+    let cur = 0u64
+    let byte_at = 0u64
+    while byte_at < s.len() && cur < char_idx {
+        let dec = std.text.decode_char(s, byte_at)
+        let step = dec.len
+        byte_at += if step == 0u64 { 1u64 } else { step }
+        cur += 1u64
+    }
+    byte_at
+}
+
+pub fn char_of_byte(s: str, byte_target: u64) -> u64 {
+    let cur = 0u64
+    let byte_at = 0u64
+    let limit = if byte_target > s.len() { s.len() } else { byte_target }
+    while byte_at < limit {
+        let dec = std.text.decode_char(s, byte_at)
+        let step = dec.len
+        byte_at += if step == 0u64 { 1u64 } else { step }
+        cur += 1u64
+    }
+    cur
+}
+
+pub fn char_at(s: str, char_idx: u64) -> Option<u32> {
+    let b = byte_of_char(s, char_idx)
+    if b >= s.len() { return .None }
+    let dec = std.text.decode_char(s, b)
+    .Some(dec.c)
+}
+
+priv fn bytes_to_str_lossless(b: std.bytes.Bytes) -> str {
+    match try b.to_str() {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+priv fn path_ext_lower(p: str) -> str {
+    match try std.path.extension(p) {
+        .Ok(ext) => lower_ascii(ext)
+        .Err(_) => ""
+    }
+}
+
+pub fn encode_char(ch: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    if ch < 0x80u32 {
+        b.push_byte(ch.to_u8())
+    } else if ch < 0x800u32 {
+        b.push_byte((0xc0u32 | (ch >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (ch & 0x3fu32)).to_u8())
+    } else if ch < 0x10000u32 {
+        b.push_byte((0xe0u32 | (ch >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((ch >> 6u32) & 0x3fu32)).to_u8())
+        b.push_byte((0x80u32 | (ch & 0x3fu32)).to_u8())
+    } else {
+        b.push_byte((0xf0u32 | (ch >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((ch >> 12u32) & 0x3fu32)).to_u8())
+        b.push_byte((0x80u32 | ((ch >> 6u32) & 0x3fu32)).to_u8())
+        b.push_byte((0x80u32 | (ch & 0x3fu32)).to_u8())
+    }
+    bytes_to_str_lossless(b)
+}
+
+pub fn slice_chars(s: str, c0: u64, c1: u64) -> str {
+    let b0 = byte_of_char(s, c0)
+    let b1 = byte_of_char(s, c1)
+    if b1 <= b0 || b0 >= s.len() { return "" }
+    let out = ""
+    out.push(s[b0..b1])
+    out
+}
+
+pub fn split_lines_preserve(text: str) -> Vec<str> {
+    if text.is_empty() { return [""] }
+    let out: Vec<str> = []
+    let start = 0u64
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        if text.byte(i) == '\n' {
+            let end = if i > start && text.byte(i - 1u64) == '\r' { i - 1u64 } else { i }
+            let seg = ""
+            seg.push(text[start..end])
+            out.push(move seg)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        let end = if n > start && text.byte(n - 1u64) == '\r' { n - 1u64 } else { n }
+        let seg = ""
+        seg.push(text[start..end])
+        out.push(move seg)
+    }
+    if out.is_empty() {
+        out.push("")
+    }
+    out
+}
+
+pub fn lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn detect_filetype(path: Option<str>) -> str {
+    let .Some(p) = path else { return "plain" }
+    let fname = std.path.file_name(p) catch { std.NotFound { .. } => p.clone() }
+    let lf = lower_ascii(fname)
+    if lf == "makefile" || lf == "dockerfile" || lf == ".gitignore" { return "config" }
+    if lf == "commit_editmsg" { return "markdown" }
+    let le = path_ext_lower(p)
+    if le == "md" || le == "markdown" || le == "mdx" { return "markdown" }
+    if le == "blood" { return "blood" }
+    if le == "rs" { return "rust" }
+    if le == "py" { return "python" }
+    if le == "js" || le == "mjs" || le == "cjs" || le == "ts" || le == "tsx" || le == "jsx" { return "javascript" }
+    if le == "sh" || le == "bash" || le == "zsh" { return "shell" }
+    if le == "json" || le == "jsonc" { return "json" }
+    if le == "toml" || le == "yaml" || le == "yml" || le == "ini" || le == "conf" || le == "cfg" || le == "env" { return "config" }
+    if le == "c" || le == "h" || le == "cpp" || le == "cc" || le == "hpp" { return "c" }
+    if le == "sql" { return "sql" }
+    if le == "swift" { return "swift" }
+    if le == "kt" || le == "kts" { return "kotlin" }
+    if le == "diff" || le == "patch" { return "diff" }
+    if le == "go" { return "go" }
+    if le == "html" || le == "htm" || le == "xml" { return "html" }
+    if le == "css" || le == "scss" { return "css" }
+    if le == "zig" { return "zig" }
+    if le == "lua" { return "config" }
+    if le == "png" || le == "jpg" || le == "jpeg" || le == "webp" || le == "gif" || le == "bmp" || le == "svg" { return "image" }
+    "plain"
+}
+
+pub fn is_image_path(path: str) -> bool {
+    let le = path_ext_lower(path)
+    le == "png" || le == "jpg" || le == "jpeg" || le == "webp" || le == "gif" || le == "bmp" || le == "svg"
+}
+
+pub fn buffer_empty(id: BufferId) -> Buffer {
+    Buffer {
+        id,
+        path: .None,
+        lines: [""],
+        dirty: false,
+        filetype: "plain",
+    }
+}
+
+pub fn buffer_from_text(id: BufferId, path: Option<str>, text: str) -> Buffer {
+    let ft = detect_filetype(path)
+    Buffer {
+        id,
+        path: path.clone(),
+        lines: split_lines_preserve(text),
+        dirty: false,
+        filetype: ft,
+    }
+}
+
+pub fn buffer_open_file(id: BufferId, path: str) -> Buffer needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    buffer_from_text(id, .Some(path.clone()), text)
+}
+
+pub fn buffer_to_text(b: Buffer) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = b.lines.len()
+    for i in 0u64..n {
+        out.push_str(b.lines[i])
+        out.push_byte('\n')
+    }
+    bytes_to_str_lossless(out)
+}
+
+pub fn buffer_save(mut b: Buffer) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let .Some(p) = b.path.clone() else { fail std.NotFound {} }
+    let text = buffer_to_text(b)
+    let raw = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(p, raw.view_of())?
+    b.dirty = false
+}
+
+pub fn buffer_save_as(mut b: Buffer, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    b.path = .Some(path.clone())
+    b.filetype = detect_filetype(.Some(path.clone()))
+    let text = buffer_to_text(b)
+    let raw = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(path, raw.view_of())?
+    b.dirty = false
+}
+
+pub fn buffer_display_name(b: Buffer, cwd: str) -> str {
+    let .Some(p) = b.path.clone() else { return "[No Name]" }
+    let rel = std.path.relative(cwd, p)
+    if !rel.is_empty() && !rel.starts_with("..") { rel } else { p }
+}
+
+pub fn clamp_pos(b: Buffer, pos: Pos, insert_mode: bool) -> Pos {
+    if b.lines.is_empty() { return Pos {} }
+    let max_line = b.lines.len() - 1u64
+    let line = if pos.line > max_line { max_line } else { pos.line }
+    let len = char_count(b.lines[line])
+    let max_col = if insert_mode {
+        len
+    } else if len == 0u64 {
+        0u64
+    } else {
+        len - 1u64
+    }
+    let col = if pos.col > max_col { max_col } else { pos.col }
+    Pos { line, col }
+}
+
+pub fn push_undo(mut b: Buffer, cursor: Pos) {
+    if b.undo_stack.len() >= 256u64 {
+        let trimmed: Vec<BufferSnapshot> = []
+        for i in 1u64..b.undo_stack.len() {
+            trimmed.push(b.undo_stack[i].clone())
+        }
+        b.undo_stack = trimmed
+    }
+    b.undo_stack.push(BufferSnapshot {
+        lines: b.lines.clone(),
+        cursor,
+    })
+    b.redo_stack.clear()
+}
+
+pub fn buffer_undo(mut b: Buffer, cursor: Pos) -> Option<Pos> {
+    if b.undo_stack.is_empty() { return .None }
+    let snap = b.undo_stack.pop() catch { std.NotFound { .. } => return .None }
+    b.redo_stack.push(BufferSnapshot {
+        lines: b.lines.clone(),
+        cursor,
+    })
+    b.lines = snap.lines
+    b.dirty = true
+    b.revision += 1u64
+    .Some(clamp_pos(b, snap.cursor, false))
+}
+
+pub fn buffer_redo(mut b: Buffer, cursor: Pos) -> Option<Pos> {
+    if b.redo_stack.is_empty() { return .None }
+    let snap = b.redo_stack.pop() catch { std.NotFound { .. } => return .None }
+    b.undo_stack.push(BufferSnapshot {
+        lines: b.lines.clone(),
+        cursor,
+    })
+    b.lines = snap.lines
+    b.dirty = true
+    b.revision += 1u64
+    .Some(clamp_pos(b, snap.cursor, false))
+}
+
+priv fn mark_edited(mut b: Buffer) {
+    b.dirty = true
+    b.revision += 1u64
+}
+
+pub fn insert_str(mut b: Buffer, pos: Pos, text: str) -> Pos {
+    let p = clamp_pos(b, pos, true)
+    let cur = b.lines[p.line].clone()
+    let split_b = byte_of_char(cur, p.col)
+    let left = ""
+    left.push(cur[0u64..split_b])
+    let right = ""
+    right.push(cur[split_b..cur.len()])
+    let parts = split_lines_preserve(text)
+    if parts.len() == 1u64 {
+        let added_chars = char_count(parts[0u64])
+        let merged = left
+        merged.push(parts[0u64])
+        merged.push(right)
+        b.lines[p.line] = merged
+        mark_edited(mut b)
+        return Pos { line: p.line, col: p.col + added_chars }
+    }
+    let next_lines: Vec<str> = []
+    for i in 0u64..p.line {
+        next_lines.push(b.lines[i].clone())
+    }
+    let first = left
+    first.push(parts[0u64])
+    next_lines.push(first)
+    for k in 1u64..(parts.len() - 1u64) {
+        next_lines.push(parts[k].clone())
+    }
+    let last_part = parts[parts.len() - 1u64].clone()
+    let end_col = char_count(last_part)
+    let last_line = last_part
+    last_line.push(right)
+    next_lines.push(last_line)
+    for i in (p.line + 1u64)..b.lines.len() {
+        next_lines.push(b.lines[i].clone())
+    }
+    b.lines = next_lines
+    mark_edited(mut b)
+    Pos { line: p.line + parts.len() - 1u64, col: end_col }
+}
+
+pub fn insert_char(mut b: Buffer, pos: Pos, ch: u32) -> Pos {
+    insert_str(mut b, pos, encode_char(ch))
+}
+
+pub fn leading_spaces(s: str) -> u64 {
+    let n = 0u64
+    while n < s.len() && s.byte(n) == ' ' {
+        n += 1u64
+    }
+    n
+}
+
+pub fn repeat_spaces(count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(count)
+    for _ in 0u64..count {
+        b.push_byte(' ')
+    }
+    bytes_to_str_lossless(b)
+}
+
+pub fn insert_newline_autoindent(mut b: Buffer, pos: Pos) -> Pos {
+    let p = clamp_pos(b, pos, true)
+    let cur = b.lines[p.line].clone()
+    let indent = leading_spaces(cur)
+    let use_indent = if indent > p.col { p.col } else { indent }
+    let split_b = byte_of_char(cur, p.col)
+    let left = ""
+    left.push(cur[0u64..split_b])
+    let right = repeat_spaces(use_indent)
+    right.push(cur[split_b..cur.len()])
+    let next_lines: Vec<str> = []
+    for i in 0u64..p.line {
+        next_lines.push(b.lines[i].clone())
+    }
+    next_lines.push(left)
+    next_lines.push(right)
+    for i in (p.line + 1u64)..b.lines.len() {
+        next_lines.push(b.lines[i].clone())
+    }
+    b.lines = next_lines
+    mark_edited(mut b)
+    Pos { line: p.line + 1u64, col: use_indent }
+}
+
+pub fn backspace(mut b: Buffer, pos: Pos) -> Pos {
+    let p = clamp_pos(b, pos, true)
+    if p.col > 0u64 {
+        let cur = b.lines[p.line].clone()
+        let b0 = byte_of_char(cur, p.col - 1u64)
+        let b1 = byte_of_char(cur, p.col)
+        let out = ""
+        out.push(cur[0u64..b0])
+        out.push(cur[b1..cur.len()])
+        b.lines[p.line] = out
+        mark_edited(mut b)
+        return Pos { line: p.line, col: p.col - 1u64 }
+    }
+    if p.line == 0u64 { return p }
+    let prev = b.lines[p.line - 1u64].clone()
+    let join_col = char_count(prev)
+    let merged = prev
+    merged.push(b.lines[p.line])
+    let next_lines: Vec<str> = []
+    for i in 0u64..(p.line - 1u64) {
+        next_lines.push(b.lines[i].clone())
+    }
+    next_lines.push(merged)
+    for i in (p.line + 1u64)..b.lines.len() {
+        next_lines.push(b.lines[i].clone())
+    }
+    b.lines = next_lines
+    mark_edited(mut b)
+    Pos { line: p.line - 1u64, col: join_col }
+}
+
+pub fn delete_char_at(mut b: Buffer, pos: Pos) -> (str, Pos) {
+    let p = clamp_pos(b, pos, false)
+    let cur = b.lines[p.line].clone()
+    let len = char_count(cur)
+    if len == 0u64 { return ("", p) }
+    let b0 = byte_of_char(cur, p.col)
+    let b1 = byte_of_char(cur, p.col + 1u64)
+    let removed = ""
+    removed.push(cur[b0..b1])
+    let out = ""
+    out.push(cur[0u64..b0])
+    out.push(cur[b1..cur.len()])
+    b.lines[p.line] = out
+    mark_edited(mut b)
+    (removed, clamp_pos(b, p, false))
+}
+
+pub fn replace_char_at(mut b: Buffer, pos: Pos, ch: u32) -> Pos {
+    let p = clamp_pos(b, pos, false)
+    let cur = b.lines[p.line].clone()
+    let len = char_count(cur)
+    if len == 0u64 { return p }
+    let b0 = byte_of_char(cur, p.col)
+    let b1 = byte_of_char(cur, p.col + 1u64)
+    let out = ""
+    out.push(cur[0u64..b0])
+    out.push(encode_char(ch))
+    out.push(cur[b1..cur.len()])
+    b.lines[p.line] = out
+    mark_edited(mut b)
+    p
+}
+
+pub fn delete_lines(mut b: Buffer, l0: u64, l1: u64) -> (str, Pos) {
+    let n = b.lines.len()
+    if n == 0u64 { return ("", Pos {}) }
+    let start = if l0 >= n { n - 1u64 } else { l0 }
+    let end = if l1 >= n { n - 1u64 } else { l1 }
+    let lo = if start <= end { start } else { end }
+    let hi = if start <= end { end } else { start }
+    let yanked = std.bytes.Bytes.new()
+    for i in lo..=hi {
+        yanked.push_str(b.lines[i])
+        if i < hi { yanked.push_byte('\n') }
+    }
+    let next_lines: Vec<str> = []
+    for i in 0u64..n {
+        if i < lo || i > hi {
+            next_lines.push(b.lines[i].clone())
+        }
+    }
+    if next_lines.is_empty() {
+        next_lines.push("")
+    }
+    b.lines = next_lines
+    mark_edited(mut b)
+    let target_line = if lo >= b.lines.len() { b.lines.len() - 1u64 } else { lo }
+    let text = bytes_to_str_lossless(yanked)
+    (text, Pos { line: target_line, col: first_non_blank(b.lines[target_line]) })
+}
+
+pub fn extract_lines(b: Buffer, l0: u64, l1: u64) -> str {
+    let n = b.lines.len()
+    if n == 0u64 { return "" }
+    let lo = if l0 <= l1 { l0 } else { l1 }
+    let hi0 = if l0 <= l1 { l1 } else { l0 }
+    let hi = if hi0 >= n { n - 1u64 } else { hi0 }
+    let out = std.bytes.Bytes.new()
+    for i in lo..=hi {
+        out.push_str(b.lines[i])
+        if i < hi { out.push_byte('\n') }
+    }
+    bytes_to_str_lossless(out)
+}
+
+pub fn order_pos(a: Pos, b: Pos) -> (Pos, Pos) {
+    if a.line < b.line || (a.line == b.line && a.col <= b.col) {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+pub fn extract_range(b: Buffer, a: Pos, c: Pos, inclusive: bool) -> str {
+    let (p0, p1) = order_pos(a, c)
+    if p0.line == p1.line {
+        let line = b.lines[p0.line].clone()
+        let end_c = if inclusive { p1.col + 1u64 } else { p1.col }
+        return slice_chars(line, p0.col, end_c)
+    }
+    let out = std.bytes.Bytes.new()
+    let first = b.lines[p0.line].clone()
+    let b0 = byte_of_char(first, p0.col)
+    out.push_str(first[b0..first.len()])
+    out.push_byte('\n')
+    for i in (p0.line + 1u64)..p1.line {
+        out.push_str(b.lines[i])
+        out.push_byte('\n')
+    }
+    let last = b.lines[p1.line].clone()
+    let end_c = if inclusive { p1.col + 1u64 } else { p1.col }
+    let b1 = byte_of_char(last, end_c)
+    out.push_str(last[0u64..b1])
+    bytes_to_str_lossless(out)
+}
+
+pub fn delete_range(mut b: Buffer, a: Pos, c: Pos, inclusive: bool) -> (str, Pos) {
+    let (p0, p1) = order_pos(a, c)
+    let yanked = extract_range(b, p0, p1, inclusive)
+    if p0.line == p1.line {
+        let cur = b.lines[p0.line].clone()
+        let b0 = byte_of_char(cur, p0.col)
+        let end_c = if inclusive { p1.col + 1u64 } else { p1.col }
+        let b1 = byte_of_char(cur, end_c)
+        let merged = ""
+        merged.push(cur[0u64..b0])
+        merged.push(cur[b1..cur.len()])
+        b.lines[p0.line] = merged
+        mark_edited(mut b)
+        return (yanked, clamp_pos(b, p0, false))
+    }
+    let first = b.lines[p0.line].clone()
+    let last = b.lines[p1.line].clone()
+    let b0 = byte_of_char(first, p0.col)
+    let end_c = if inclusive { p1.col + 1u64 } else { p1.col }
+    let b1 = byte_of_char(last, end_c)
+    let merged = ""
+    merged.push(first[0u64..b0])
+    merged.push(last[b1..last.len()])
+    let next_lines: Vec<str> = []
+    for i in 0u64..p0.line {
+        next_lines.push(b.lines[i].clone())
+    }
+    next_lines.push(merged)
+    for i in (p1.line + 1u64)..b.lines.len() {
+        next_lines.push(b.lines[i].clone())
+    }
+    if next_lines.is_empty() { next_lines.push("") }
+    b.lines = next_lines
+    mark_edited(mut b)
+    (yanked, clamp_pos(b, p0, false))
+}
+
+pub fn insert_lines_after(mut b: Buffer, line: u64, text: str) -> Pos {
+    let parts = split_lines_preserve(text)
+    let next_lines: Vec<str> = []
+    let at = if line >= b.lines.len() { b.lines.len() - 1u64 } else { line }
+    for i in 0u64..=at {
+        next_lines.push(b.lines[i].clone())
+    }
+    for k in 0u64..parts.len() {
+        next_lines.push(parts[k].clone())
+    }
+    for i in (at + 1u64)..b.lines.len() {
+        next_lines.push(b.lines[i].clone())
+    }
+    b.lines = next_lines
+    mark_edited(mut b)
+    Pos { line: at + 1u64, col: first_non_blank(b.lines[at + 1u64]) }
+}
+
+pub fn insert_lines_before(mut b: Buffer, line: u64, text: str) -> Pos {
+    let parts = split_lines_preserve(text)
+    let next_lines: Vec<str> = []
+    let at = if line >= b.lines.len() { b.lines.len() - 1u64 } else { line }
+    for i in 0u64..at {
+        next_lines.push(b.lines[i].clone())
+    }
+    for k in 0u64..parts.len() {
+        next_lines.push(parts[k].clone())
+    }
+    for i in at..b.lines.len() {
+        next_lines.push(b.lines[i].clone())
+    }
+    b.lines = next_lines
+    mark_edited(mut b)
+    Pos { line: at, col: first_non_blank(b.lines[at]) }
+}
+
+pub fn indent_lines(mut b: Buffer, l0: u64, l1: u64, tab_w: u64) {
+    let n = b.lines.len()
+    if n == 0u64 { return }
+    let lo = if l0 <= l1 { l0 } else { l1 }
+    let hi0 = if l0 <= l1 { l1 } else { l0 }
+    let hi = if hi0 >= n { n - 1u64 } else { hi0 }
+    let pad = repeat_spaces(tab_w)
+    for i in lo..=hi {
+        if !b.lines[i].is_empty() {
+            let s = pad.clone()
+            s.push(b.lines[i])
+            b.lines[i] = s
+        }
+    }
+    mark_edited(mut b)
+}
+
+pub fn dedent_lines(mut b: Buffer, l0: u64, l1: u64, tab_w: u64) {
+    let n = b.lines.len()
+    if n == 0u64 { return }
+    let lo = if l0 <= l1 { l0 } else { l1 }
+    let hi0 = if l0 <= l1 { l1 } else { l0 }
+    let hi = if hi0 >= n { n - 1u64 } else { hi0 }
+    for i in lo..=hi {
+        let cur = b.lines[i].clone()
+        let cut = 0u64
+        while cut < tab_w && cut < cur.len() && cur.byte(cut) == ' ' {
+            cut += 1u64
+        }
+        if cut > 0u64 {
+            let trimmed = ""
+            trimmed.push(cur[cut..cur.len()])
+            b.lines[i] = trimmed
+        }
+    }
+    mark_edited(mut b)
+}
+
+pub fn join_line(mut b: Buffer, line: u64) -> Pos {
+    if line + 1u64 >= b.lines.len() { return Pos { line, col: 0u64 } }
+    let cur = b.lines[line].clone()
+    let next = b.lines[line + 1u64].trim()
+    let join_col = char_count(cur)
+    let merged = cur
+    if !merged.is_empty() && !next.is_empty() {
+        merged.push(" ")
+    }
+    merged.push(next)
+    let next_lines: Vec<str> = []
+    for i in 0u64..line {
+        next_lines.push(b.lines[i].clone())
+    }
+    next_lines.push(merged)
+    for i in (line + 2u64)..b.lines.len() {
+        next_lines.push(b.lines[i].clone())
+    }
+    b.lines = next_lines
+    mark_edited(mut b)
+    clamp_pos(b, Pos { line, col: join_col }, false)
+}
+
+pub fn first_non_blank(line: str) -> u64 {
+    let col = 0u64
+    for ch in line.chars() {
+        if ch != ' ' && ch != '\t' {
+            return col
+        }
+        col += 1u64
+    }
+    0u64
+}
+
+pub fn is_word_char(ch: u32) -> bool {
+    (ch >= 'a' && ch <= 'z')
+        || (ch >= 'A' && ch <= 'Z')
+        || (ch >= '0' && ch <= '9')
+        || ch == '_'
+}
+
+priv fn char_class(ch: u32) -> u8 {
+    if ch == ' ' || ch == '\t' { return 0u8 }
+    if is_word_char(ch) { return 1u8 }
+    2u8
+}
+
+pub fn word_forward(b: Buffer, pos: Pos) -> Pos {
+    let line = pos.line
+    let col = pos.col
+    let cur = b.lines[line].clone()
+    let len = char_count(cur)
+    if col < len {
+        let cls = match char_at(cur, col) {
+            .Some(ch) => char_class(ch)
+            .None => 0u8
+        }
+        while col < len {
+            let c = match char_at(cur, col) {
+                .Some(ch) => char_class(ch)
+                .None => 0u8
+            }
+            if c != cls { break }
+            col += 1u64
+        }
+        while col < len {
+            let c = match char_at(cur, col) {
+                .Some(ch) => char_class(ch)
+                .None => 0u8
+            }
+            if c != 0u8 { return Pos { line, col } }
+            col += 1u64
+        }
+    }
+    if line + 1u64 < b.lines.len() {
+        let nl = line + 1u64
+        return Pos { line: nl, col: first_non_blank(b.lines[nl]) }
+    }
+    clamp_pos(b, Pos { line, col: len }, false)
+}
+
+pub fn word_backward(b: Buffer, pos: Pos) -> Pos {
+    let line = pos.line
+    let col = pos.col
+    if col == 0u64 {
+        if line == 0u64 { return Pos {} }
+        line -= 1u64
+        let prev = b.lines[line].clone()
+        let len = char_count(prev)
+        if len == 0u64 { return Pos { line, col: 0u64 } }
+        col = len - 1u64
+    } else {
+        col -= 1u64
+    }
+    let cur = b.lines[line].clone()
+    while col > 0u64 {
+        let c = match char_at(cur, col) {
+            .Some(ch) => char_class(ch)
+            .None => 0u8
+        }
+        if c != 0u8 { break }
+        col -= 1u64
+    }
+    let cls = match char_at(cur, col) {
+        .Some(ch) => char_class(ch)
+        .None => 0u8
+    }
+    while col > 0u64 {
+        let c = match char_at(cur, col - 1u64) {
+            .Some(ch) => char_class(ch)
+            .None => 0u8
+        }
+        if c != cls { break }
+        col -= 1u64
+    }
+    Pos { line, col }
+}
+
+pub fn word_end(b: Buffer, pos: Pos) -> Pos {
+    let line = pos.line
+    let col = pos.col
+    let cur = b.lines[line].clone()
+    let len = char_count(cur)
+    if col + 1u64 >= len {
+        if line + 1u64 >= b.lines.len() {
+            return clamp_pos(b, Pos { line, col: len }, false)
+        }
+        line += 1u64
+        cur = b.lines[line].clone()
+        len = char_count(cur)
+        col = 0u64
+    } else {
+        col += 1u64
+    }
+    while col < len {
+        let c = match char_at(cur, col) {
+            .Some(ch) => char_class(ch)
+            .None => 0u8
+        }
+        if c != 0u8 { break }
+        col += 1u64
+    }
+    if col >= len { return clamp_pos(b, Pos { line, col: len }, false) }
+    let cls = match char_at(cur, col) {
+        .Some(ch) => char_class(ch)
+        .None => 0u8
+    }
+    while col + 1u64 < len {
+        let c = match char_at(cur, col + 1u64) {
+            .Some(ch) => char_class(ch)
+            .None => 0u8
+        }
+        if c != cls { break }
+        col += 1u64
+    }
+    Pos { line, col }
+}
+
+pub fn word_under_cursor(b: Buffer, pos: Pos) -> str {
+    let p = clamp_pos(b, pos, false)
+    let cur = b.lines[p.line].clone()
+    let len = char_count(cur)
+    if len == 0u64 { return "" }
+    let .Some(ch) = char_at(cur, p.col) else { return "" }
+    if !is_word_char(ch) { return "" }
+    let c0 = p.col
+    while c0 > 0u64 {
+        let .Some(prev) = char_at(cur, c0 - 1u64) else { break }
+        if !is_word_char(prev) { break }
+        c0 -= 1u64
+    }
+    let c1 = p.col + 1u64
+    while c1 < len {
+        let .Some(nxt) = char_at(cur, c1) else { break }
+        if !is_word_char(nxt) { break }
+        c1 += 1u64
+    }
+    slice_chars(cur, c0, c1)
+}
+
+@derive(Copy, Eq)
+pub struct CharFind {
+    pub target: u32,
+    pub forward: bool,
+    pub till: bool,
+}
+
+pub fn find_char_in_line(line: str, col: u64, spec: CharFind) -> Option<u64> {
+    let target = spec.target
+    let forward = spec.forward
+    let till = spec.till
+    let len = char_count(line)
+    if len == 0u64 { return .None }
+    if forward {
+        let c = col + 1u64
+        while c < len {
+            if char_at(line, c) is .Some(ch) {
+                if ch == target {
+                    return .Some(if till && c > 0u64 { c - 1u64 } else { c })
+                }
+            }
+            c += 1u64
+        }
+        return .None
+    }
+    if col == 0u64 { return .None }
+    let c = col - 1u64
+    loop {
+        if char_at(line, c) is .Some(ch) {
+            if ch == target {
+                return .Some(if till { c + 1u64 } else { c })
+            }
+        }
+        if c == 0u64 { break }
+        c -= 1u64
+    }
+    .None
+}
+
+pub fn match_bracket(b: Buffer, pos: Pos) -> Option<Pos> {
+    let p = clamp_pos(b, pos, false)
+    let .Some(ch) = char_at(b.lines[p.line], p.col) else { return .None }
+    let open: u32 = 0u32
+    let close: u32 = 0u32
+    let forward = true
+    if ch == '(' {
+        open = '('
+        close = ')'
+        forward = true
+    } else if ch == ')' {
+        open = ')'
+        close = '('
+        forward = false
+    } else if ch == '[' {
+        open = '['
+        close = ']'
+        forward = true
+    } else if ch == ']' {
+        open = ']'
+        close = '['
+        forward = false
+    } else if ch == '{' {
+        open = '{'
+        close = '}'
+        forward = true
+    } else if ch == '}' {
+        open = '}'
+        close = '{'
+        forward = false
+    } else {
+        return .None
+    }
+    let depth = 0u64
+    if forward {
+        let l = p.line
+        let c = p.col
+        while l < b.lines.len() {
+            let line = b.lines[l].clone()
+            let len = char_count(line)
+            while c < len {
+                if char_at(line, c) is .Some(k) {
+                    if k == open { depth += 1u64 }
+                    else if k == close {
+                        depth -= 1u64
+                        if depth == 0u64 { return .Some(Pos { line: l, col: c }) }
+                    }
+                }
+                c += 1u64
+            }
+            l += 1u64
+            c = 0u64
+        }
+        return .None
+    }
+    let l = p.line
+    let c = p.col
+    loop {
+        let line = b.lines[l].clone()
+        loop {
+            if char_at(line, c) is .Some(k) {
+                if k == open { depth += 1u64 }
+                else if k == close {
+                    depth -= 1u64
+                    if depth == 0u64 { return .Some(Pos { line: l, col: c }) }
+                }
+            }
+            if c == 0u64 { break }
+            c -= 1u64
+        }
+        if l == 0u64 { break }
+        l -= 1u64
+        let prev_len = char_count(b.lines[l])
+        c = if prev_len == 0u64 { 0u64 } else { prev_len - 1u64 }
+    }
+    .None
+}
+
+pub fn paragraph_prev(b: Buffer, line: u64) -> u64 {
+    if line == 0u64 { return 0u64 }
+    let l = line - 1u64
+    while l > 0u64 && b.lines[l].trim().is_empty() {
+        l -= 1u64
+    }
+    while l > 0u64 && !b.lines[l].trim().is_empty() {
+        l -= 1u64
+    }
+    l
+}
+
+pub fn paragraph_next(b: Buffer, line: u64) -> u64 {
+    let n = b.lines.len()
+    if line + 1u64 >= n { return n - 1u64 }
+    let l = line + 1u64
+    while l + 1u64 < n && b.lines[l].trim().is_empty() {
+        l += 1u64
+    }
+    while l + 1u64 < n && !b.lines[l].trim().is_empty() {
+        l += 1u64
+    }
+    l
+}
+
+pub fn is_smart_case_sensitive(needle: str) -> bool {
+    for i in 0u64..needle.len() {
+        let b = needle.byte(i)
+        if b >= 'A' && b <= 'Z' { return true }
+    }
+    false
+}
+
+pub fn find_all_matches(b: Buffer, needle: str) -> Vec<SearchMatch> {
+    let out: Vec<SearchMatch> = []
+    if needle.is_empty() { return out }
+    let sensitive = is_smart_case_sensitive(needle)
+    let pat = if sensitive { needle.clone() } else { lower_ascii(needle) }
+    let pat_chars = char_count(pat)
+    for li in 0u64..b.lines.len() {
+        let line = b.lines[li].clone()
+        let hay = if sensitive { line.clone() } else { lower_ascii(line) }
+        let at = 0u64
+        while at + pat.len() <= hay.len() {
+            let found = try hay.find_from(pat, at)
+            let .Ok(byte_pos) = found else { break }
+            let col = char_of_byte(hay, byte_pos)
+            out.push(SearchMatch {
+                line: li,
+                start_col: col,
+                end_col: col + pat_chars,
+            })
+            at = byte_pos + if pat.len() == 0u64 { 1u64 } else { pat.len() }
+        }
+    }
+    out
+}
+
+pub fn next_search_match(matches: [SearchMatch], cursor: Pos, forward: bool) -> Option<Pos> {
+    if matches.len() == 0u64 { return .None }
+    if forward {
+        for i in 0u64..matches.len() {
+            let m = matches[i]
+            if m.line > cursor.line || (m.line == cursor.line && m.start_col > cursor.col) {
+                return .Some(Pos { line: m.line, col: m.start_col })
+            }
+        }
+        let first = matches[0u64]
+        return .Some(Pos { line: first.line, col: first.start_col })
+    }
+    let i = matches.len()
+    while i > 0u64 {
+        i -= 1u64
+        let m = matches[i]
+        if m.line < cursor.line || (m.line == cursor.line && m.start_col < cursor.col) {
+            return .Some(Pos { line: m.line, col: m.start_col })
+        }
+    }
+    let last = matches[matches.len() - 1u64]
+    .Some(Pos { line: last.line, col: last.start_col })
+}

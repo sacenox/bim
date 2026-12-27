@@ -1,0 +1,191 @@
+namespace bim
+
+@derive(Copy, Eq)
+pub enum PickerKind {
+    FindFiles,
+    LiveGrep,
+    OpenBuffers,
+}
+
+pub struct PickerItem {
+    pub label: str,
+    pub detail: str,
+    pub path: str,
+    pub line: u64 = 0u64,
+    pub buffer_id: Option<BufferId> = .None,
+    pub score: i64 = 0,
+    pub positions: Vec<u64> = [],
+}
+
+pub struct PickerState {
+    pub kind: PickerKind = .FindFiles,
+    pub query: str = "",
+    pub items: Vec<PickerItem> = [],
+    pub selected: u64 = 0u64,
+    pub scroll: u64 = 0u64,
+    pub all_files: Vec<str> = [],
+}
+
+pub fn picker_collect_files(root: str, respect_gitignore: bool) -> Vec<str> needs { std.sys.Fs } {
+    let opts = walk.Options.new([root.clone()])
+    opts.hidden = true
+    opts.no_ignore = !respect_gitignore
+    opts.gitignore = if respect_gitignore { walk.GitIgnorePolicy.Always } else { walk.GitIgnorePolicy.Never }
+    opts.max_depth = 64u64
+    opts.enter_git = false
+    opts.excludes = [walk.Glob.parse(".git"), walk.Glob.parse("node_modules")]
+    let w = walk.Walk.new(opts)
+    let files: Vec<str> = []
+    loop {
+        let .Some(e) = w.next() else { break }
+        if e.kind == std.sys.FileKind.File {
+            if !e.rel.starts_with(".git/") && !e.rel.contains("/.git/") && !e.rel.contains("node_modules/") {
+                files.push(e.path)
+            }
+        }
+        if files.len() >= 10000u64 { break }
+    }
+    files
+}
+
+priv fn sort_picker_items(mut items: Vec<PickerItem>) {
+    let n = items.len()
+    if n <= 1u64 { return }
+    let i = 1u64
+    while i < n {
+        let cur = items[i].clone()
+        let j = i
+        while j > 0u64 && items[j - 1u64].score < cur.score {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = cur
+        i += 1u64
+    }
+}
+
+pub fn picker_update_files(mut p: PickerState, root: str) {
+    let out: Vec<PickerItem> = []
+    let matcher = fuzzy.Matcher.new(.Smart)
+    for i in 0u64..p.all_files.len() {
+        let full = p.all_files[i].clone()
+        let rel = std.path.relative(root, full)
+        let display = if !rel.is_empty() && !rel.starts_with("..") { rel } else { full.clone() }
+        if p.query.is_empty() {
+            out.push(PickerItem {
+                label: display,
+                detail: "",
+                path: full,
+                score: 0,
+            })
+            if out.len() >= 200u64 { break }
+        } else {
+            if matcher.match_indices(p.query, display) is .Some(m) {
+                out.push(PickerItem {
+                    label: display,
+                    detail: "",
+                    path: full,
+                    score: m.score,
+                    positions: m.positions,
+                })
+            }
+        }
+    }
+    if !p.query.is_empty() {
+        sort_picker_items(mut out)
+        if out.len() > 200u64 {
+            let capped: Vec<PickerItem> = []
+            for k in 0u64..200u64 { capped.push(out[k].clone()) }
+            out = capped
+        }
+    }
+    p.items = out
+    p.selected = 0u64
+    p.scroll = 0u64
+}
+
+pub fn picker_update_grep(mut p: PickerState, root: str) needs { std.sys.Fs } {
+    let out: Vec<PickerItem> = []
+    if p.query.is_empty() {
+        p.items = out
+        p.selected = 0u64
+        p.scroll = 0u64
+        return
+    }
+    let sensitive = is_smart_case_sensitive(p.query)
+    let pat = if sensitive { p.query.clone() } else { lower_ascii(p.query) }
+    for fi in 0u64..p.all_files.len() {
+        if out.len() >= 150u64 { break }
+        let full = p.all_files[fi].clone()
+        if is_image_path(full) { continue }
+        let raw_r = try std.sys.Fs.read_regular_bounded(full, 524288u64)
+        let .Ok(raw) = raw_r else { continue }
+        let txt_r = try raw.to_str()
+        let .Ok(txt) = txt_r else { continue }
+        let rel = std.path.relative(root, full)
+        let display = if !rel.is_empty() && !rel.starts_with("..") { rel } else { full.clone() }
+        let lines = split_lines_preserve(txt)
+        for li in 0u64..lines.len() {
+            if out.len() >= 150u64 { break }
+            let ln = lines[li].clone()
+            let hay = if sensitive { ln.clone() } else { lower_ascii(ln) }
+            if (try hay.find(pat)) is .Ok(_) {
+                let snippet = ln.trim()
+                let clipped = if snippet.len() > 96u64 {
+                    let end = snippet.floor_char_boundary(96u64)
+                    let s = ""
+                    s.push(snippet[0u64..end])
+                    s
+                } else {
+                    snippet
+                }
+                out.push(PickerItem {
+                    label: "${display}:${li + 1u64}",
+                    detail: clipped,
+                    path: full.clone(),
+                    line: li,
+                    score: 100,
+                })
+            }
+        }
+    }
+    p.items = out
+    p.selected = 0u64
+    p.scroll = 0u64
+}
+
+pub fn picker_update_buffers(mut p: PickerState, buffers: [Buffer], cwd: str) {
+    let out: Vec<PickerItem> = []
+    let matcher = fuzzy.Matcher.new(.Smart)
+    for i in 0u64..buffers.len() {
+        let name = buffer_display_name(buffers[i], cwd)
+        let detail = if buffers[i].dirty { "[+] ${buffers[i].filetype}" } else { buffers[i].filetype.clone() }
+        let path = buffers[i].path.clone().unwrap_or("")
+        if p.query.is_empty() {
+            out.push(PickerItem {
+                label: name,
+                detail,
+                path,
+                buffer_id: .Some(buffers[i].id),
+                score: 0,
+            })
+        } else {
+            if matcher.match_indices(p.query, name) is .Some(m) {
+                out.push(PickerItem {
+                    label: name,
+                    detail,
+                    path,
+                    buffer_id: .Some(buffers[i].id),
+                    score: m.score,
+                    positions: m.positions,
+                })
+            }
+        }
+    }
+    if !p.query.is_empty() {
+        sort_picker_items(mut out)
+    }
+    p.items = out
+    p.selected = 0u64
+    p.scroll = 0u64
+}

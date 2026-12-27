@@ -1,0 +1,582 @@
+namespace bim
+
+@derive(Copy, Eq)
+pub enum SplitContent {
+    Text { pub buffer_id: BufferId },
+    Image { pub image_idx: u64 },
+}
+
+pub struct Split {
+    pub id: SplitId,
+    pub content: SplitContent,
+    pub cursor: Pos = Pos {},
+    pub desired_vcol: u64 = 0u64,
+    pub scroll_vrow: u64 = 0u64,
+    pub weight: f32 = 1.0,
+    pub last_cols: u64 = 80u64,
+    pub last_rows: u64 = 30u64,
+}
+
+pub struct HighlightCacheEntry {
+    pub buffer_id: BufferId,
+    pub revision: u64,
+    pub spans: Vec<Vec<HighlightSpan>>,
+}
+
+pub struct Editor {
+    pub cwd: str,
+    pub config: Config,
+    pub theme: Theme,
+    pub buffers: Vec<Buffer>,
+    pub images: Vec<ImageAsset> = [],
+    pub splits: Vec<Split>,
+    pub active_split: u64 = 0u64,
+    pub next_buffer_id: u64 = 2u64,
+    pub next_split_id: u64 = 2u64,
+    pub mode: Mode = .Normal,
+    pub focus: Focus = .Editor,
+    pub pending: PendingOp = .None,
+    pub count_buf: u64 = 0u64,
+    pub last_find: LastFind = LastFind {},
+    pub register_text: str = "",
+    pub register_kind: RegisterKind = .Charwise,
+    pub clipboard_out: Option<str> = .None,
+    pub clipboard_in: str = "",
+    pub search_query: str = "",
+    pub search_highlight: bool = false,
+    pub cmdline: str = "",
+    pub status_msg: str = "",
+    pub status_is_error: bool = false,
+    pub git_branch: Option<str> = .None,
+    pub tree: TreeState,
+    pub picker: PickerState = PickerState {},
+    pub config_selected: u64 = 0u64,
+    pub fonts_dirty: bool = false,
+    pub should_quit: bool = false,
+    pub hl_cache: Vec<HighlightCacheEntry> = [],
+}
+
+pub fn editor_new(cwd: str, config: Config) -> Editor {
+    let b0 = buffer_empty(BufferId { raw: 1u64 })
+    let s0 = Split {
+        id: SplitId { raw: 1u64 },
+        content: .Text { buffer_id: b0.id },
+    }
+    let th = theme_for(config.theme)
+    let tr = tree_new(cwd, config.respect_gitignore)
+    Editor {
+        cwd: cwd.clone(),
+        config: config.clone(),
+        theme: th,
+        buffers: [b0],
+        splits: [s0],
+        tree: tr,
+    }
+}
+
+pub fn editor_find_buffer_idx(ed: Editor, id: BufferId) -> Option<u64> {
+    for i in 0u64..ed.buffers.len() {
+        if ed.buffers[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn editor_active_buffer_idx(ed: Editor) -> Option<u64> {
+    if ed.active_split >= ed.splits.len() { return .None }
+    match ed.splits[ed.active_split].content {
+        .Text { buffer_id } => editor_find_buffer_idx(ed, buffer_id)
+        .Image { .. } => .None
+    }
+}
+
+pub fn editor_active_image_idx(ed: Editor) -> Option<u64> {
+    if ed.active_split >= ed.splits.len() { return .None }
+    match ed.splits[ed.active_split].content {
+        .Text { .. } => .None
+        .Image { image_idx } => if image_idx < ed.images.len() { .Some(image_idx) } else { .None }
+    }
+}
+
+pub fn editor_set_status(mut ed: Editor, msg: str, is_error: bool) {
+    ed.status_msg = msg.clone()
+    ed.status_is_error = is_error
+}
+
+pub fn editor_resolve_path(cwd: str, raw: str) -> str {
+    if std.path.is_abs(raw) {
+        std.path.normalize(raw)
+    } else {
+        std.path.normalize(std.path.join(cwd, raw))
+    }
+}
+
+pub fn editor_refresh_git(mut ed: Editor) needs { std.sys.Fs } {
+    ed.git_branch = git_branch_for(ed.cwd)
+    for i in 0u64..ed.buffers.len() {
+        let diff_res = git_diff_buffer(ed.buffers[i])
+        ed.buffers[i].git_marks = diff_res.marks
+        ed.buffers[i].git_counts = diff_res.counts
+    }
+}
+
+pub fn editor_refresh_active_git(mut ed: Editor) needs { std.sys.Fs } {
+    if editor_active_buffer_idx(ed) is .Some(bi) {
+        let diff_res = git_diff_buffer(ed.buffers[bi])
+        ed.buffers[bi].git_marks = diff_res.marks
+        ed.buffers[bi].git_counts = diff_res.counts
+    }
+}
+
+pub fn editor_open_path(mut ed: Editor, raw_path: str, in_vsplit: bool) needs { std.sys.Fs } {
+    let full = editor_resolve_path(ed.cwd, raw_path)
+    if is_image_path(full) {
+        let img_idx = for i in 0u64..ed.images.len() {
+            if ed.images[i].path == full { break i }
+        } else {
+            let asset = load_image_asset(full)
+            ed.images.push(asset)
+            ed.images.len() - 1u64
+        }
+        if in_vsplit {
+            let sid = SplitId { raw: ed.next_split_id }
+            ed.next_split_id += 1u64
+            ed.splits.push(Split {
+                id: sid,
+                content: .Image { image_idx: img_idx },
+            })
+            ed.active_split = ed.splits.len() - 1u64
+        } else {
+            ed.splits[ed.active_split].content = .Image { image_idx: img_idx }
+        }
+        ed.focus = .Editor
+        ed.mode = .Normal
+        editor_set_status(mut ed, "", false)
+        return
+    }
+    for i in 0u64..ed.buffers.len() {
+        if ed.buffers[i].path is .Some(existing) {
+            if existing == full {
+                let bid = ed.buffers[i].id
+                if in_vsplit {
+                    let sid = SplitId { raw: ed.next_split_id }
+                    ed.next_split_id += 1u64
+                    ed.splits.push(Split {
+                        id: sid,
+                        content: .Text { buffer_id: bid },
+                    })
+                    ed.active_split = ed.splits.len() - 1u64
+                } else {
+                    ed.splits[ed.active_split].content = .Text { buffer_id: bid }
+                    ed.splits[ed.active_split].cursor = Pos {}
+                    ed.splits[ed.active_split].scroll_vrow = 0u64
+                }
+                ed.focus = .Editor
+                ed.mode = .Normal
+                return
+            }
+        }
+    }
+    let bid = BufferId { raw: ed.next_buffer_id }
+    ed.next_buffer_id += 1u64
+    let opened: Option<Buffer> = try buffer_open_file(bid, full)
+    let buf = match opened {
+        .Some(b) => b
+        .None => {
+            let exists = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
+            if exists {
+                editor_set_status(mut ed, "Cannot decode UTF-8 file: ${raw_path}", true)
+                return
+            }
+            buffer_from_text(bid, .Some(full.clone()), "")
+        }
+    }
+    let diff_res = git_diff_buffer(buf)
+    buf.git_marks = diff_res.marks
+    buf.git_counts = diff_res.counts
+    let replace_scratch = ed.buffers.len() == 1u64
+        && ed.buffers[0u64].path is .None
+        && !ed.buffers[0u64].dirty
+        && ed.buffers[0u64].lines.len() == 1u64
+        && ed.buffers[0u64].lines[0u64].is_empty()
+        && !in_vsplit
+    if replace_scratch {
+        ed.buffers[0u64] = buf
+        ed.splits[ed.active_split].content = .Text { buffer_id: bid }
+        ed.splits[ed.active_split].cursor = Pos {}
+        ed.splits[ed.active_split].scroll_vrow = 0u64
+    } else {
+        ed.buffers.push(buf)
+        if in_vsplit {
+            let sid = SplitId { raw: ed.next_split_id }
+            ed.next_split_id += 1u64
+            ed.splits.push(Split {
+                id: sid,
+                content: .Text { buffer_id: bid },
+            })
+            ed.active_split = ed.splits.len() - 1u64
+        } else {
+            ed.splits[ed.active_split].content = .Text { buffer_id: bid }
+            ed.splits[ed.active_split].cursor = Pos {}
+            ed.splits[ed.active_split].scroll_vrow = 0u64
+        }
+    }
+    ed.focus = .Editor
+    ed.mode = .Normal
+    editor_set_status(mut ed, "", false)
+}
+
+pub fn editor_vsplit(mut ed: Editor, opt_path: Option<str>) needs { std.sys.Fs } {
+    if opt_path is .Some(p) {
+        if !p.trim().is_empty() {
+            editor_open_path(mut ed, p.trim(), true)
+            return
+        }
+    }
+    let cur = ed.splits[ed.active_split].content
+    let cur_cursor = ed.splits[ed.active_split].cursor
+    let cur_scroll = ed.splits[ed.active_split].scroll_vrow
+    let sid = SplitId { raw: ed.next_split_id }
+    ed.next_split_id += 1u64
+    ed.splits.push(Split {
+        id: sid,
+        content: cur,
+        cursor: cur_cursor,
+        scroll_vrow: cur_scroll,
+    })
+    ed.active_split = ed.splits.len() - 1u64
+    ed.focus = .Editor
+}
+
+pub fn editor_has_dirty_buffers(ed: Editor) -> bool {
+    for i in 0u64..ed.buffers.len() {
+        if ed.buffers[i].dirty { return true }
+    }
+    false
+}
+
+pub fn editor_save_active(mut ed: Editor, opt_path: Option<str>) needs { std.sys.Fs } {
+    let .Some(bi) = editor_active_buffer_idx(ed) else {
+        editor_set_status(mut ed, "Active pane holds an image", false)
+        return
+    }
+    if opt_path is .Some(p) {
+        let trimmed = p.trim()
+        if !trimmed.is_empty() {
+            let full = editor_resolve_path(ed.cwd, trimmed)
+            let r = try buffer_save_as(mut ed.buffers[bi], full)
+            if r is .Ok(_) {
+                let diff_res = git_diff_buffer(ed.buffers[bi])
+                ed.buffers[bi].git_marks = diff_res.marks
+                ed.buffers[bi].git_counts = diff_res.counts
+                tree_refresh(mut ed.tree)
+                editor_set_status(mut ed, "Wrote ${trimmed}", false)
+            } else {
+                editor_set_status(mut ed, "Write failed: ${trimmed}", true)
+            }
+            return
+        }
+    }
+    let r: Option<()> = try buffer_save(mut ed.buffers[bi])
+    if r is .Some(_) {
+        let diff_res = git_diff_buffer(ed.buffers[bi])
+        ed.buffers[bi].git_marks = diff_res.marks
+        ed.buffers[bi].git_counts = diff_res.counts
+        let name = buffer_display_name(ed.buffers[bi], ed.cwd)
+        editor_set_status(mut ed, "Wrote ${name}", false)
+    } else {
+        editor_set_status(mut ed, "No file name — run :w <path>", true)
+    }
+}
+
+pub fn editor_save_all(mut ed: Editor) needs { std.sys.Fs } {
+    let saved = 0u64
+    let unnamed = 0u64
+    for i in 0u64..ed.buffers.len() {
+        if ed.buffers[i].dirty {
+            let r: Option<()> = try buffer_save(mut ed.buffers[i])
+            if r is .Some(_) {
+                saved += 1u64
+                let diff_res = git_diff_buffer(ed.buffers[i])
+                ed.buffers[i].git_marks = diff_res.marks
+                ed.buffers[i].git_counts = diff_res.counts
+            } else {
+                unnamed += 1u64
+            }
+        }
+    }
+    if unnamed > 0u64 {
+        editor_set_status(mut ed, "Saved ${saved}; ${unnamed} unnamed buffer skipped", true)
+    } else {
+        editor_set_status(mut ed, "Saved ${saved} buffer(s)", false)
+    }
+}
+
+pub fn editor_close_split_or_buffer(mut ed: Editor, force: bool) {
+    if ed.splits.len() > 1u64 {
+        let next: Vec<Split> = []
+        for i in 0u64..ed.splits.len() {
+            if i != ed.active_split {
+                next.push(ed.splits[i].clone())
+            }
+        }
+        ed.splits = next
+        if ed.active_split >= ed.splits.len() {
+            ed.active_split = ed.splits.len() - 1u64
+        }
+        return
+    }
+    if editor_active_buffer_idx(ed) is .Some(bi) {
+        if ed.buffers[bi].dirty && !force {
+            editor_set_status(mut ed, "Unsaved changes — save with :w or force with :q!", true)
+            return
+        }
+        if ed.buffers.len() > 1u64 {
+            let next_bufs: Vec<Buffer> = []
+            for i in 0u64..ed.buffers.len() {
+                if i != bi { next_bufs.push(ed.buffers[i].clone()) }
+            }
+            ed.buffers = next_bufs
+            let replacement = ed.buffers[0u64].id
+            ed.splits[0u64].content = .Text { buffer_id: replacement }
+            ed.splits[0u64].cursor = Pos {}
+            ed.splits[0u64].scroll_vrow = 0u64
+            return
+        }
+    }
+    ed.should_quit = true
+}
+
+pub fn editor_quit_all(mut ed: Editor, force: bool) {
+    if !force && editor_has_dirty_buffers(ed) {
+        editor_set_status(mut ed, "Unsaved buffers remain — run :qa! to force quit", true)
+        return
+    }
+    ed.should_quit = true
+}
+
+pub fn editor_ensure_cursor_visible(mut ed: Editor) {
+    let .Some(bi) = editor_active_buffer_idx(ed) else { return }
+    let sp_idx = ed.active_split
+    let cols = if ed.splits[sp_idx].last_cols < 8u64 { 80u64 } else { ed.splits[sp_idx].last_cols }
+    let vis_rows = if ed.splits[sp_idx].last_rows < 2u64 { 24u64 } else { ed.splits[sp_idx].last_rows }
+    let vrows = build_visual_rows(ed.buffers[bi].lines.view_of(), cols, ed.config.soft_wrap)
+    let (vr, _) = pos_to_visual(vrows.view_of(), ed.splits[sp_idx].cursor)
+    let top = ed.splits[sp_idx].scroll_vrow
+    if vr < top {
+        ed.splits[sp_idx].scroll_vrow = vr
+    } else if vr >= top + vis_rows {
+        ed.splits[sp_idx].scroll_vrow = vr - vis_rows + 1u64
+    }
+}
+
+pub fn editor_ensure_highlights(mut ed: Editor) {
+    for bi in 0u64..ed.buffers.len() {
+        let bid = ed.buffers[bi].id
+        let rev = ed.buffers[bi].revision
+        let found_idx: Option<u64> = .None
+        for ci in 0u64..ed.hl_cache.len() {
+            if ed.hl_cache[ci].buffer_id == bid {
+                found_idx = .Some(ci)
+                break
+            }
+        }
+        match found_idx {
+            .Some(ci) => {
+                if ed.hl_cache[ci].revision != rev {
+                    ed.hl_cache[ci].spans = highlight_buffer(ed.buffers[bi].lines.view_of(), ed.buffers[bi].filetype)
+                    ed.hl_cache[ci].revision = rev
+                }
+            }
+            .None => {
+                let spans = highlight_buffer(ed.buffers[bi].lines.view_of(), ed.buffers[bi].filetype)
+                ed.hl_cache.push(HighlightCacheEntry {
+                    buffer_id: bid,
+                    revision: rev,
+                    spans,
+                })
+            }
+        }
+    }
+}
+
+pub fn editor_spans_for_line(ed: Editor, bid: BufferId, line: u64) -> Vec<HighlightSpan> {
+    for ci in 0u64..ed.hl_cache.len() {
+        if ed.hl_cache[ci].buffer_id == bid {
+            if line < ed.hl_cache[ci].spans.len() {
+                return ed.hl_cache[ci].spans[line].clone()
+            }
+        }
+    }
+    []
+}
+
+pub fn editor_open_picker(mut ed: Editor, kind: PickerKind, initial_query: str) needs { std.sys.Fs } {
+    ed.picker.kind = kind
+    ed.picker.query = initial_query.clone()
+    ed.picker.selected = 0u64
+    ed.picker.scroll = 0u64
+    match kind {
+        .FindFiles => {
+            ed.picker.all_files = picker_collect_files(ed.cwd, ed.config.respect_gitignore)
+            picker_update_files(mut ed.picker, ed.cwd)
+        }
+        .LiveGrep => {
+            ed.picker.all_files = picker_collect_files(ed.cwd, ed.config.respect_gitignore)
+            picker_update_grep(mut ed.picker, ed.cwd)
+        }
+        .OpenBuffers => {
+            picker_update_buffers(mut ed.picker, ed.buffers.view_of(), ed.cwd)
+        }
+    }
+    ed.focus = .Picker
+    ed.mode = .Normal
+    ed.pending = .None
+}
+
+pub fn editor_open_picker_item(mut ed: Editor, idx: u64, in_vsplit: bool) needs { std.sys.Fs } {
+    if idx >= ed.picker.items.len() { return }
+    let item = ed.picker.items[idx].clone()
+    match item.buffer_id {
+        .Some(bid) => {
+            if in_vsplit {
+                let sid = SplitId { raw: ed.next_split_id }
+                ed.next_split_id += 1u64
+                ed.splits.push(Split {
+                    id: sid,
+                    content: .Text { buffer_id: bid },
+                })
+                ed.active_split = ed.splits.len() - 1u64
+            } else {
+                ed.splits[ed.active_split].content = .Text { buffer_id: bid }
+            }
+            ed.focus = .Editor
+            ed.mode = .Normal
+        }
+        .None => {
+            editor_open_path(mut ed, item.path, in_vsplit)
+            if item.line > 0u64 {
+                if editor_active_buffer_idx(ed) is .Some(bi) {
+                    ed.splits[ed.active_split].cursor = clamp_pos(ed.buffers[bi], Pos { line: item.line, col: 0u64 }, false)
+                    editor_ensure_cursor_visible(mut ed)
+                }
+            }
+        }
+    }
+}
+
+pub const CONFIG_ITEM_COUNT: u64 = 10u64
+
+pub fn editor_apply_config_adjust(mut ed: Editor, idx: u64, delta: i64) needs { std.sys.Env, std.sys.Fs } {
+    if idx == 0u64 {
+        ed.config.theme = theme_id_step(ed.config.theme, delta)
+        ed.theme = theme_for(ed.config.theme)
+    } else if idx == 1u64 {
+        ed.config.code_font = step_preset(ed.config.code_font, code_font_presets(), delta)
+        ed.fonts_dirty = true
+    } else if idx == 2u64 {
+        ed.config.chrome_font = step_preset(ed.config.chrome_font, chrome_font_presets(), delta)
+        ed.fonts_dirty = true
+    } else if idx == 3u64 {
+        let next = ed.config.code_font_size.to_i64() + delta
+        ed.config.code_font_size = if next < 10 { 10u64 } else if next > 32 { 32u64 } else { next.to_u64() }
+    } else if idx == 4u64 {
+        let next = ed.config.chrome_font_size.to_i64() + delta
+        ed.config.chrome_font_size = if next < 10 { 10u64 } else if next > 28 { 28u64 } else { next.to_u64() }
+    } else if idx == 5u64 {
+        ed.config.respect_gitignore = !ed.config.respect_gitignore
+        ed.tree.respect_gitignore = ed.config.respect_gitignore
+        tree_refresh(mut ed.tree)
+    } else if idx == 6u64 {
+        ed.config.relative_line_numbers = !ed.config.relative_line_numbers
+    } else if idx == 7u64 {
+        ed.config.soft_wrap = !ed.config.soft_wrap
+    } else if idx == 8u64 {
+        let next = ed.config.tab_width.to_i64() + delta
+        ed.config.tab_width = if next < 1 { 1u64 } else if next > 8 { 8u64 } else { next.to_u64() }
+    } else if idx == 9u64 {
+        let next = ed.config.sidebar_width.to_i64() + delta * 20
+        ed.config.sidebar_width = if next < 160 { 160u64 } else if next > 520 { 520u64 } else { next.to_u64() }
+    }
+    let saved = try save_config(ed.config)
+    if saved is .Err(_) {
+        editor_set_status(mut ed, "Failed to save config.toml", true)
+    } else {
+        editor_set_status(mut ed, "Saved config.toml", false)
+    }
+}
+
+pub fn editor_apply_ui_msg(mut ed: Editor, msg: Msg) needs { std.sys.Env, std.sys.Fs } {
+    match msg {
+        .Noop => ()
+        .ClickTree { idx } => {
+            if idx < ed.tree.entries.len() {
+                ed.tree.selected = idx
+                ed.focus = .Tree
+                if ed.tree.entries[idx].is_dir {
+                    tree_toggle_expand(mut ed.tree, idx)
+                } else {
+                    let p = ed.tree.entries[idx].path.clone()
+                    editor_open_path(mut ed, p, false)
+                }
+            }
+        }
+        .ClickSplit { id } => {
+            for i in 0u64..ed.splits.len() {
+                if ed.splits[i].id == id {
+                    ed.active_split = i
+                    ed.focus = .Editor
+                    break
+                }
+            }
+        }
+        .ClickPickerItem { idx } => {
+            editor_open_picker_item(mut ed, idx, false)
+        }
+        .ClickConfigOpen => {
+            if ed.focus == Focus.Config {
+                ed.focus = .Editor
+            } else {
+                ed.focus = .Config
+                ed.mode = .Normal
+                ed.pending = .None
+            }
+        }
+        .CloseOverlay => {
+            ed.focus = .Editor
+            ed.mode = .Normal
+            ed.pending = .None
+        }
+        .ConfigSelect { idx } => {
+            if idx < CONFIG_ITEM_COUNT {
+                ed.config_selected = idx
+            }
+        }
+        .ConfigAdjust { idx, delta } => {
+            if idx < CONFIG_ITEM_COUNT {
+                ed.config_selected = idx
+                editor_apply_config_adjust(mut ed, idx, delta)
+            }
+        }
+        .ToggleSidebar => {
+            ed.tree.visible = !ed.tree.visible
+            if !ed.tree.visible && ed.focus == Focus.Tree {
+                ed.focus = .Editor
+            }
+        }
+        .DragSidebar { dx } => {
+            let next = ed.config.sidebar_width.to_i64() + dx.to_i64()
+            ed.config.sidebar_width = if next < 160 { 160u64 } else if next > 520 { 520u64 } else { next.to_u64() }
+        }
+        .DragSplit { idx, dx } => {
+            if idx + 1u64 < ed.splits.len() {
+                let step = dx / 300.0
+                let a = ed.splits[idx].weight + step
+                let b = ed.splits[idx + 1u64].weight - step
+                if a >= 0.2 && b >= 0.2 {
+                    ed.splits[idx].weight = a
+                    ed.splits[idx + 1u64].weight = b
+                }
+            }
+        }
+    }
+}

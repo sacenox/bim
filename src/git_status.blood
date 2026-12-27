@@ -1,0 +1,134 @@
+namespace bim
+
+pub struct GitDiffResult {
+    pub marks: Vec<GitMark>,
+    pub counts: GitCounts,
+}
+
+pub fn git_branch_for(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let opt_repo: Option<git.Repo> = try git.discover(dir)
+    let .Some(repo) = opt_repo else { return .None }
+    let opt_br: Option<Option<str>> = try git.refs.head_branch(repo)
+    if opt_br is .Some(inner) {
+        if inner is .Some(name) {
+            return .Some(name)
+        }
+    }
+    let opt_head: Option<Option<git.Oid>> = try git.refs.resolve_head(repo)
+    if opt_head is .Some(inner_oid) {
+        if inner_oid is .Some(oid) {
+            let hex = oid.to_hex()
+            if hex.len() >= 7u64 {
+                let short = ""
+                short.push(hex[0u64..7u64])
+                return .Some(short)
+            }
+            return .Some(hex)
+        }
+    }
+    .None
+}
+
+pub fn compute_git_marks_from_blobs(head_bytes: [u8], cur_bytes: [u8], line_count: u64) -> GitDiffResult {
+    let marks = Vec.filled<GitMark>(line_count, GitMark.None)
+    let edits = diff.diff_lines(head_bytes, cur_bytes)
+    let added = 0u64
+    let modified = 0u64
+    let deleted = 0u64
+    let i = 0u64
+    let n = edits.len()
+    while i < n {
+        let e = edits[i]
+        match e.op {
+            .Equal => {
+                i += 1u64
+            }
+            .Delete => {
+                if i + 1u64 < n && edits[i + 1u64].op == diff.EditOp.Insert {
+                    let ins = edits[i + 1u64]
+                    let rep = if e.a_len < ins.b_len { e.a_len } else { ins.b_len }
+                    for k in 0u64..rep {
+                        let ln = ins.b_start + k
+                        if ln < line_count {
+                            marks[ln] = .Modified
+                        }
+                    }
+                    modified += rep
+                    if ins.b_len > rep {
+                        for k in rep..ins.b_len {
+                            let ln = ins.b_start + k
+                            if ln < line_count {
+                                marks[ln] = .Added
+                            }
+                        }
+                        added += ins.b_len - rep
+                    }
+                    if e.a_len > rep {
+                        deleted += e.a_len - rep
+                    }
+                    i += 2u64
+                } else {
+                    deleted += e.a_len
+                    let at = if e.b_start >= line_count && line_count > 0u64 {
+                        line_count - 1u64
+                    } else {
+                        e.b_start
+                    }
+                    if at < line_count && marks[at] == GitMark.None {
+                        marks[at] = .Deleted
+                    }
+                    i += 1u64
+                }
+            }
+            .Insert => {
+                for k in 0u64..e.b_len {
+                    let ln = e.b_start + k
+                    if ln < line_count {
+                        marks[ln] = .Added
+                    }
+                }
+                added += e.b_len
+                i += 1u64
+            }
+        }
+    }
+    GitDiffResult {
+        marks,
+        counts: GitCounts { added, modified, deleted },
+    }
+}
+
+pub fn git_diff_buffer(b: Buffer) -> GitDiffResult needs { std.sys.Fs } {
+    let line_count = b.lines.len()
+    let empty = GitDiffResult {
+        marks: Vec.filled<GitMark>(line_count, GitMark.None),
+        counts: GitCounts {},
+    }
+    let .Some(file_path) = b.path.clone() else { return empty }
+    let parent = std.path.parent(file_path) catch { std.NotFound { .. } => "." }
+    let opt_repo: Option<git.Repo> = try git.discover(parent)
+    let .Some(repo) = opt_repo else { return empty }
+    let opt_head_outer: Option<Option<git.Oid>> = try git.refs.resolve_head(repo)
+    let .Some(opt_head) = opt_head_outer else { return empty }
+    let .Some(head_oid) = opt_head else { return empty }
+    let opt_store: Option<git.object.Store> = try git.object.Store.open(repo)
+    let .Some(store) = opt_store else { return empty }
+    let opt_tree: Option<git.Oid> = try store.peel_to_tree(head_oid)
+    let .Some(tree_oid) = opt_tree else { return empty }
+    let resolved_file = std.sys.Fs.resolve(file_path) catch { std.sys.IoError { .. } => file_path.clone() }
+    let resolved_root = std.sys.Fs.resolve(repo.root) catch { std.sys.IoError { .. } => repo.root.clone() }
+    let rel = std.path.relative(resolved_root, resolved_file)
+    if rel.is_empty() || rel.starts_with("..") { return empty }
+    let opt_entry: Option<git.object.TreeEntry> = try store.read_tree_path(tree_oid, rel)
+    let .Some(entry) = opt_entry else {
+        return GitDiffResult {
+            marks: Vec.filled<GitMark>(line_count, GitMark.Added),
+            counts: GitCounts { added: line_count, modified: 0u64, deleted: 0u64 },
+        }
+    }
+    let opt_blob: Option<Vec<u8>> = try store.read_blob(entry.oid)
+    let .Some(head_blob) = opt_blob else { return empty }
+    let cur_text = buffer_to_text(b)
+    let cur_bytes = std.bytes.of_str(cur_text)
+    compute_git_marks_from_blobs(head_blob.view_of(), cur_bytes.view_of(), line_count)
+}

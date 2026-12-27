@@ -1,0 +1,24 @@
+namespace bim
+
+test "soft wrap breaks at word boundaries and moves visually" {
+    let lines: Vec<str> = ["alpha beta gamma delta", "short"]
+    let rows = build_visual_rows(lines.view_of(), 11u64, true)
+    assert(rows.len() == 3u64)
+    assert(rows[0u64].line == 0u64)
+    assert(rows[0u64].start_col == 0u64)
+    assert(rows[0u64].end_col == 11u64)
+    assert(rows[0u64].is_first)
+    assert(rows[1u64].line == 0u64)
+    assert(rows[1u64].start_col == 11u64)
+    assert(rows[1u64].end_col == 22u64)
+    assert(!rows[1u64].is_first)
+    assert(rows[2u64].line == 1u64)
+
+    let p0 = Pos { line: 0u64, col: 3u64 }
+    let p1 = move_visual_vertical(rows.view_of(), p0, 3u64, 1, false)
+    assert(p1 == Pos { line: 0u64, col: 14u64 })
+    let p2 = move_visual_vertical(rows.view_of(), p1, 3u64, 1, false)
+    assert(p2 == Pos { line: 1u64, col: 3u64 })
+    let p3 = move_visual_vertical(rows.view_of(), p2, 3u64, -1, false)
+    assert(p3 == Pos { line: 0u64, col: 14u64 })
+}

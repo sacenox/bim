@@ -1,0 +1,58 @@
+namespace bim
+
+priv fn send_ch(mut ed: Editor, ch: u32) needs { std.sys.Env, std.sys.Fs } {
+    handle_key(mut ed, ui.KeyIn.Char { ch }, ui.Mods {}, .None)
+}
+
+test "vim normal insert delete yank paste and undo" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ed = editor_new("/work", default_config())
+        ed.buffers[0u64] = buffer_from_text(BufferId { raw: 1u64 }, .None, "alpha beta\ngamma delta")
+
+        send_ch(mut ed, 'i')
+        assert(ed.mode == Mode.Insert)
+        send_ch(mut ed, 'X')
+        handle_key(mut ed, ui.KeyIn.Escape, ui.Mods {}, .None)
+        assert(ed.mode == Mode.Normal)
+        assert(ed.buffers[0u64].lines[0u64] == "Xalpha beta")
+
+        send_ch(mut ed, 'u')
+        assert(ed.buffers[0u64].lines[0u64] == "alpha beta")
+
+        send_ch(mut ed, 'd')
+        send_ch(mut ed, 'd')
+        assert(ed.buffers[0u64].lines.len() == 1u64)
+        assert(ed.buffers[0u64].lines[0u64] == "gamma delta")
+
+        send_ch(mut ed, 'p')
+        assert(ed.buffers[0u64].lines.len() == 2u64)
+        assert(ed.buffers[0u64].lines[1u64] == "alpha beta")
+    }
+}
+
+test "vim leader vsplit and ex commands" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ed = editor_new("/work", default_config())
+        ed.buffers[0u64] = buffer_from_text(BufferId { raw: 1u64 }, .Some("/work/a.md"), "one two\nthree two")
+
+        send_ch(mut ed, '*')
+        assert(ed.search_query == "one")
+        assert(ed.search_highlight)
+
+        handle_key(mut ed, ui.KeyIn.Space, ui.Mods {}, .None)
+        send_ch(mut ed, 'h')
+        assert(!ed.search_highlight)
+
+        exec_ex_command(mut ed, "vsp")
+        assert(ed.splits.len() == 2u64)
+
+        handle_key(mut ed, ui.KeyIn.Space, ui.Mods {}, .None)
+        send_ch(mut ed, 'Q')
+        assert(ed.splits.len() == 1u64)
+
+        exec_ex_command(mut ed, "config")
+        assert(ed.focus == Focus.Config)
+        handle_key(mut ed, ui.KeyIn.Escape, ui.Mods {}, .None)
+        assert(ed.focus == Focus.Editor)
+    }
+}

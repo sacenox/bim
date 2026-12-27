@@ -1,0 +1,31 @@
+namespace bim
+
+test "config roundtrip preserves all fields" {
+    let cfg = Config {
+        theme: .Paper,
+        code_font: "JetBrains Mono",
+        chrome_font: "Figtree",
+        code_font_size: 16u64,
+        chrome_font_size: 15u64,
+        respect_gitignore: false,
+        relative_line_numbers: false,
+        soft_wrap: false,
+        tab_width: 4u64,
+        sidebar_width: 300u64,
+    }
+    let raw = serialize_config(cfg)
+    let back = parse_config(raw)
+    assert(back == cfg)
+}
+
+test "config falls back to defaults on invalid toml" {
+    let cfg = parse_config("not valid = = [toml")
+    assert(cfg == default_config())
+}
+
+test "theme step wraps around" {
+    let t = theme_id_step(.Jellybeans, 1)
+    assert(t == .Slate)
+    let back = theme_id_step(.Jellybeans, -1)
+    assert(back == .Bone)
+}

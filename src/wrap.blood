@@ -1,0 +1,126 @@
+namespace bim
+
+@derive(Copy, Eq, Show)
+pub struct VisualRow {
+    pub line: u64,
+    pub start_col: u64,
+    pub end_col: u64,
+    pub is_first: bool,
+}
+
+priv fn is_wrap_break(ch: u32) -> bool {
+    ch == ' ' || ch == '\t' || ch == '-' || ch == '/' || ch == ',' || ch == ';'
+}
+
+pub fn wrap_line_into(line_idx: u64, line: str, max_cols: u64, enabled: bool, mut out: Vec<VisualRow>) {
+    let total = char_count(line)
+    if !enabled || max_cols == 0u64 || total <= max_cols {
+        out.push(VisualRow {
+            line: line_idx,
+            start_col: 0u64,
+            end_col: total,
+            is_first: true,
+        })
+        return
+    }
+    let start = 0u64
+    let first = true
+    while start < total {
+        let rem = total - start
+        if rem <= max_cols {
+            out.push(VisualRow {
+                line: line_idx,
+                start_col: start,
+                end_col: total,
+                is_first: first,
+            })
+            return
+        }
+        let hard_end = start + max_cols
+        let best_break = 0u64
+        let c = start
+        while c < hard_end {
+            if char_at(line, c) is .Some(ch) {
+                if is_wrap_break(ch) {
+                    best_break = c + 1u64
+                }
+            }
+            c += 1u64
+        }
+        let end = if best_break > start { best_break } else { hard_end }
+        out.push(VisualRow {
+            line: line_idx,
+            start_col: start,
+            end_col: end,
+            is_first: first,
+        })
+        start = end
+        first = false
+    }
+}
+
+pub fn build_visual_rows(lines: [str], max_cols: u64, enabled: bool) -> Vec<VisualRow> {
+    let out: Vec<VisualRow> = []
+    for i in 0u64..lines.len() {
+        wrap_line_into(i, lines[i], max_cols, enabled, mut out)
+    }
+    if out.is_empty() {
+        out.push(VisualRow {
+            line: 0u64,
+            start_col: 0u64,
+            end_col: 0u64,
+            is_first: true,
+        })
+    }
+    out
+}
+
+pub fn pos_to_visual(rows: [VisualRow], pos: Pos) -> (u64, u64) {
+    let fallback_row = 0u64
+    let fallback_col = 0u64
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        if r.line == pos.line {
+            fallback_row = i
+            let span = if r.end_col > r.start_col { r.end_col - r.start_col } else { 0u64 }
+            fallback_col = if pos.col >= r.start_col {
+                let d = pos.col - r.start_col
+                if d > span { span } else { d }
+            } else {
+                0u64
+            }
+            let is_last_of_line = (i + 1u64 >= rows.len()) || (rows[i + 1u64].line != pos.line)
+            if pos.col >= r.start_col && (pos.col < r.end_col || (is_last_of_line && pos.col <= r.end_col)) {
+                return (i, pos.col - r.start_col)
+            }
+        } else if r.line > pos.line {
+            break
+        }
+    }
+    (fallback_row, fallback_col)
+}
+
+pub fn move_visual_vertical(rows: [VisualRow], pos: Pos, desired_vcol: u64, delta: i64, insert_mode: bool) -> Pos {
+    if rows.len() == 0u64 { return pos }
+    let (vrow, _) = pos_to_visual(rows, pos)
+    let next_i = vrow.to_i64() + delta
+    let target_idx = if next_i < 0 {
+        0u64
+    } else if next_i.to_u64() >= rows.len() {
+        rows.len() - 1u64
+    } else {
+        next_i.to_u64()
+    }
+    let r = rows[target_idx]
+    let span = if r.end_col > r.start_col { r.end_col - r.start_col } else { 0u64 }
+    let is_last_of_line = (target_idx + 1u64 >= rows.len()) || (rows[target_idx + 1u64].line != r.line)
+    let max_off = if span == 0u64 {
+        0u64
+    } else if insert_mode && is_last_of_line {
+        span
+    } else {
+        span - 1u64
+    }
+    let off = if desired_vcol > max_off { max_off } else { desired_vcol }
+    Pos { line: r.line, col: r.start_col + off }
+}

@@ -1,0 +1,896 @@
+namespace bim
+
+@derive(Copy)
+pub struct Metrics {
+    pub vp_w: f32 = 1280.0,
+    pub vp_h: f32 = 800.0,
+    pub cell_w: f32 = 9.0,
+    pub cell_h: f32 = 22.0,
+    pub chrome_h: f32 = 20.0,
+}
+
+pub struct AppView {
+    pub ed: Editor,
+    pub m: Metrics,
+}
+
+priv fn mode_label(m: Mode) -> str {
+    match m {
+        .Normal => "Normal"
+        .Insert => "Insert"
+        .Visual { .. } => "Visual"
+        .VisualLine { .. } => "V-Line"
+        .Command => "Command"
+        .Search => "Search"
+    }
+}
+
+priv fn mode_color(t: Theme, m: Mode) -> ui.Color {
+    match m {
+        .Normal => t.mode_normal
+        .Insert => t.mode_insert
+        .Visual { .. } | .VisualLine { .. } => t.mode_visual
+        .Command | .Search => t.mode_cmd
+    }
+}
+
+priv fn pending_label(ed: Editor) -> str {
+    let base = match ed.pending {
+        .None => ""
+        .Delete => "d"
+        .Change => "c"
+        .Yank => "y"
+        .Leader => "Space"
+        .Window => "Ctrl-w"
+        .Go => "g"
+        .FindChar { forward, till } => if forward { if till { "t" } else { "f" } } else { if till { "T" } else { "F" } }
+        .ReplaceChar => "r"
+        .Indent => ">"
+        .Dedent => "<"
+    }
+    if ed.count_buf > 0u64 {
+        "${ed.count_buf}${base}"
+    } else {
+        base
+    }
+}
+
+priv fn right_align_num(n: u64, width: u64) -> str {
+    let s = std.text.show(n)
+    if s.len() >= width { return s }
+    let pad = repeat_spaces(width - s.len())
+    pad.push(s)
+    pad
+}
+
+priv fn split_widths(ed: Editor, total_w: f32) -> Vec<f32> {
+    let n = ed.splits.len()
+    let out: Vec<f32> = []
+    if n == 0u64 { return out }
+    let dividers = if n > 1u64 { (n - 1u64).to_f32() } else { 0.0 }
+    let avail = if total_w > dividers + 40.0 { total_w - dividers } else { 40.0 }
+    let sum: f32 = 0.0
+    for i in 0u64..n {
+        sum += if ed.splits[i].weight > 0.1 { ed.splits[i].weight } else { 0.1 }
+    }
+    let used: f32 = 0.0
+    for i in 0u64..n {
+        if i + 1u64 == n {
+            let rem = avail - used
+            out.push(if rem > 40.0 { rem } else { 40.0 })
+        } else {
+            let w = avail * (ed.splits[i].weight / sum)
+            let snapped = w.to_u64().to_f32()
+            out.push(snapped)
+            used += snapped
+        }
+    }
+    out
+}
+
+pub fn update_split_geometry(mut ed: Editor, m: Metrics) {
+    let sidebar_w = if ed.tree.visible { ed.config.sidebar_width.to_f32() + 1.0 } else { 0.0 }
+    let editor_w = if m.vp_w > sidebar_w + 80.0 { m.vp_w - sidebar_w } else { 80.0 }
+    let status_h: f32 = 28.0
+    let cmd_h: f32 = if ed.mode == Mode.Command || ed.mode == Mode.Search { 28.0 } else { 0.0 }
+    let body_h = if m.vp_h > status_h + cmd_h + 24.0 { m.vp_h - status_h - cmd_h - 24.0 } else { 24.0 }
+    let vis_rows = (body_h / m.cell_h).to_u64()
+    let rows_clamped = if vis_rows < 1u64 { 1u64 } else { vis_rows }
+    let widths = split_widths(ed, editor_w)
+    let gutter_px = 12.0 + 3.0 + 8.0 + 4.0 * m.cell_w + 14.0 + 16.0
+    for i in 0u64..ed.splits.len() {
+        let sw = if i < widths.len() { widths[i] } else { editor_w }
+        let text_w = if sw > gutter_px + m.cell_w * 8.0 { sw - gutter_px } else { m.cell_w * 8.0 }
+        ed.splits[i].last_cols = (text_w / m.cell_w).to_u64()
+        ed.splits[i].last_rows = rows_clamped
+    }
+}
+
+priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
+    let t = ed.theme
+    let sw = ed.config.sidebar_width.to_f32()
+    let chrome_pt = ed.config.chrome_font_size.to_f32()
+    let side_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        clip_children: true,
+    })
+    let hdr_st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 6.0),
+    })
+    let hdr_txt = v.style(ui.Style {
+        color: .Some(if ed.focus == Focus.Tree { t.fg } else { t.muted }),
+        font: ui.Font.sized(chrome_pt - 1.0, FACE_CHROME_MED),
+    })
+    let tag_txt = v.style(ui.Style {
+        color: .Some(t.faint),
+        font: ui.Font.sized(chrome_pt - 2.0, FACE_CHROME),
+    })
+    let root_name = std.path.file_name(ed.tree.root) catch { std.NotFound { .. } => ed.tree.root.clone() }
+    let active_path = match editor_active_buffer_idx(ed) {
+        .Some(bi) => ed.buffers[bi].path.clone().unwrap_or("")
+        .None => match editor_active_image_idx(ed) {
+            .Some(ii) => ed.images[ii].path.clone()
+            .None => ""
+        }
+    }
+    v.col("sidebar", ui.Box { w: .Fixed { pt: sw }, h: .Fill, style: side_st }) { mut v =>
+        v.row("tree_hdr", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, justify: .SpaceBetween, style: hdr_st }) { mut v =>
+            v.text("root_lbl", root_name, hdr_txt)
+            if !ed.tree.respect_gitignore {
+                v.text("ig_lbl", "all files", tag_txt)
+            }
+        }
+        let line_st = v.style(ui.Style { bg: .Some(t.line) })
+        v.rect("tree_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: line_st })
+
+        let prompt_h: f32 = if ed.tree.prompt_kind != TreePromptKind.None { 32.0 } else { 0.0 }
+        let list_h = if body_h > 31.0 + prompt_h { body_h - 31.0 - prompt_h } else { 40.0 }
+        let row_h: f32 = 24.0
+        let max_vis = (list_h / row_h).to_u64()
+        let start = if ed.tree.selected >= ed.tree.scroll + max_vis && max_vis > 0u64 {
+            ed.tree.selected - max_vis + 1u64
+        } else if ed.tree.selected < ed.tree.scroll {
+            ed.tree.selected
+        } else {
+            ed.tree.scroll
+        }
+        let end = if start + max_vis < ed.tree.entries.len() { start + max_vis } else { ed.tree.entries.len() }
+
+        let sel_bg = v.style(ui.Style {
+            bg: .Some(if ed.focus == Focus.Tree { t.selection } else { t.raised }),
+            pad: ui.Insets.xy(10.0, 3.0),
+        })
+        let row_plain = v.style(ui.Style {
+            hover_bg: .Some(t.raised),
+            pad: ui.Insets.xy(10.0, 3.0),
+        })
+        let dir_txt = v.style(ui.Style {
+            color: .Some(t.accent),
+            font: ui.Font.sized(chrome_pt - 1.0, FACE_CHROME_MED),
+        })
+        let file_txt = v.style(ui.Style {
+            color: .Some(t.fg),
+            font: ui.Font.sized(chrome_pt - 1.0, FACE_CHROME),
+        })
+        let open_txt = v.style(ui.Style {
+            color: .Some(t.mode_cmd),
+            font: ui.Font.sized(chrome_pt - 1.0, FACE_CHROME_MED),
+        })
+        let chev_txt = v.style(ui.Style {
+            color: .Some(t.faint),
+            font: ui.Font.sized(chrome_pt - 2.0, FACE_CODE),
+        })
+
+        v.col("tree_list", ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+            for idx in start..end {
+                let entry = ed.tree.entries[idx].clone()
+                let is_sel = idx == ed.tree.selected
+                let is_open = !entry.is_dir && !active_path.is_empty() && entry.path == active_path
+                let indent = entry.depth.to_f32() * 14.0
+                v.row_ix(idx, ui.Box {
+                    h: .Fixed { pt: row_h },
+                    align: .Center,
+                    gap: 6.0,
+                    style: if is_sel { sel_bg } else { row_plain },
+                }) { mut v =>
+                    v.on_click(Msg.ClickTree { idx })
+                    if indent > 0.0 {
+                        v.rect("ind", ui.Box { w: .Fixed { pt: indent }, h: .Fixed { pt: 1.0 } })
+                    }
+                    let prefix = if entry.is_dir {
+                        if entry.expanded { "v" } else { ">" }
+                    } else {
+                        " "
+                    }
+                    v.text("chv", prefix, chev_txt)
+                    let name_st = if entry.is_dir {
+                        dir_txt
+                    } else if is_open {
+                        open_txt
+                    } else {
+                        file_txt
+                    }
+                    v.text("nm", entry.name, name_st)
+                }
+            }
+        }
+
+        if ed.tree.prompt_kind != TreePromptKind.None {
+            let p_st = v.style(ui.Style {
+                bg: .Some(t.raised),
+                border: .Some(t.line),
+                border_w: 1.0,
+                pad: ui.Insets.xy(10.0, 6.0),
+            })
+            let p_lbl = match ed.tree.prompt_kind {
+                .Create => "New: ${ed.tree.prompt_input}_"
+                .Rename => "Rename: ${ed.tree.prompt_input}_"
+                .DeleteConfirm => "Delete (y/n)? ${ed.tree.prompt_input}_"
+                .None => ""
+            }
+            let p_txt = v.style(ui.Style {
+                color: .Some(t.fg),
+                font: ui.Font.sized(chrome_pt - 1.0, FACE_CODE),
+            })
+            v.row("tree_prompt", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, style: p_st }) { mut v =>
+                v.text("ptxt", p_lbl, p_txt)
+            }
+        }
+    }
+}
+
+priv fn draw_image_split(ed: Editor, split_idx: u64, asset: ImageAsset, pane_w: f32, pane_h: f32, mut v: ui.View<Msg>) {
+    let t = ed.theme
+    let is_active = split_idx == ed.active_split && ed.focus == Focus.Editor
+    let pane_st = v.style(ui.Style {
+        bg: .Some(t.bg),
+        clip_children: true,
+    })
+    let cap_st = v.style(ui.Style {
+        color: .Some(if is_active { t.muted } else { t.faint }),
+        font: ui.Font.sized(ed.config.chrome_font_size.to_f32() - 1.0, FACE_CHROME),
+    })
+    let err_st = v.style(ui.Style {
+        color: .Some(t.danger),
+        font: ui.Font.sized(ed.config.chrome_font_size.to_f32(), FACE_CHROME),
+    })
+    let sid = ed.splits[split_idx].id
+    v.col_ix(split_idx, ui.Box {
+        w: .Fixed { pt: pane_w },
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+        gap: 12.0,
+        style: pane_st,
+    }) { mut v =>
+        v.on_click(Msg.ClickSplit { id: sid })
+        if asset.error_msg is .Some(msg) {
+            v.text("img_err", msg, err_st)
+        } else if !asset.gpu_id.is_none() && asset.width > 0u32 && asset.height > 0u32 {
+            let max_w = if pane_w > 64.0 { pane_w - 64.0 } else { 64.0 }
+            let max_h = if pane_h > 96.0 { pane_h - 96.0 } else { 64.0 }
+            let iw = asset.width.to_f32()
+            let ih = asset.height.to_f32()
+            let sx = max_w / iw
+            let sy = max_h / ih
+            let fit = if sx < sy { sx } else { sy }
+            let base_scale = if fit < 1.0 { fit } else { 1.0 }
+            let scale = base_scale * asset.zoom
+            let dw = iw * scale
+            let dh = ih * scale
+            v.image("img_view", ui.Size { w: dw, h: dh }, asset.gpu_id)
+            let pct = (asset.zoom * 100.0).to_u64()
+            v.text("img_meta", "${asset.width}x${asset.height} · ${asset.format_label} · ${pct}%", cap_st)
+        } else {
+            v.text("img_loading", "Loading image...", cap_st)
+        }
+    }
+}
+
+priv fn visual_selection_on_row(ed: Editor, split_idx: u64, row: VisualRow) -> Option<(u64, u64)> {
+    if split_idx != ed.active_split { return .None }
+    let cur = ed.splits[split_idx].cursor
+    match ed.mode {
+        .Visual { anchor } => {
+            let (p0, p1) = order_pos(anchor, cur)
+            if row.line < p0.line || row.line > p1.line { return .None }
+            let s0 = if row.line == p0.line { p0.col } else { 0u64 }
+            let s1 = if row.line == p1.line { p1.col + 1u64 } else { row.end_col }
+            let c0 = if s0 > row.start_col { s0 } else { row.start_col }
+            let c1 = if s1 < row.end_col { s1 } else { row.end_col }
+            if c1 > c0 { .Some((c0, c1)) } else { .None }
+        }
+        .VisualLine { anchor_line } => {
+            let lo = if anchor_line <= cur.line { anchor_line } else { cur.line }
+            let hi = if anchor_line <= cur.line { cur.line } else { anchor_line }
+            if row.line < lo || row.line > hi { return .None }
+            .Some((row.start_col, row.end_col))
+        }
+        _ => .None
+    }
+}
+
+priv fn draw_text_split(ed: Editor, m: Metrics, split_idx: u64, bi: u64, pane_w: f32, pane_h: f32, mut v: ui.View<Msg>) {
+    let t = ed.theme
+    let sp = ed.splits[split_idx].clone()
+    let buf = ed.buffers[bi].clone()
+    let is_active = split_idx == ed.active_split && ed.focus == Focus.Editor
+    let code_pt = ed.config.code_font_size.to_f32()
+    let code_font = ui.Font.sized(code_pt, FACE_CODE)
+    let cw = m.cell_w
+    let lh = m.cell_h
+    let pad_top: f32 = 12.0
+    let pad_left: f32 = 12.0
+    let git_x: f32 = pad_left
+    let git_w: f32 = 3.0
+    let num_x: f32 = git_x + git_w + 8.0
+    let num_cols: u64 = 4u64
+    let text_x: f32 = num_x + num_cols.to_f32() * cw + 14.0
+    let avail_cols = if sp.last_cols < 8u64 { 80u64 } else { sp.last_cols }
+    let vrows = build_visual_rows(buf.lines.view_of(), avail_cols, ed.config.soft_wrap)
+    let matches = if ed.search_highlight && !ed.search_query.is_empty() {
+        find_all_matches(buf, ed.search_query)
+    } else {
+        []
+    }
+    let pane_st = v.style(ui.Style {
+        bg: .Some(t.bg),
+        clip_children: true,
+    })
+    v.stack_ix(split_idx, ui.Box { w: .Fixed { pt: pane_w }, h: .Fill, style: pane_st }) { mut v =>
+        v.on_click(Msg.ClickSplit { id: sp.id })
+        let top = sp.scroll_vrow
+        let max_rows = ((pane_h - pad_top) / lh).to_u64() + 1u64
+        let end_vr = if top + max_rows < vrows.len() { top + max_rows } else { vrows.len() }
+        for vi in top..end_vr {
+            let r = vrows[vi]
+            let y = pad_top + (vi - top).to_f32() * lh
+            if is_active && r.line == sp.cursor.line {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(0.0, y, pane_w, lh),
+                    fill: t.current_line,
+                })
+            }
+            if r.is_first && r.line < buf.git_marks.len() {
+                match buf.git_marks[r.line] {
+                    .Added => {
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect.new(git_x, y + 2.0, git_w, lh - 4.0),
+                            fill: t.git_add,
+                            radius: 1.0,
+                        })
+                    }
+                    .Modified => {
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect.new(git_x, y + 2.0, git_w, lh - 4.0),
+                            fill: t.git_mod,
+                            radius: 1.0,
+                        })
+                    }
+                    .Deleted => {
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect.new(git_x, y + lh - 4.0, git_w + 3.0, 2.0),
+                            fill: t.git_del,
+                        })
+                    }
+                    .None => ()
+                }
+            }
+            if r.is_first {
+                let is_cur_line = r.line == sp.cursor.line
+                let num_val = if !ed.config.relative_line_numbers || is_cur_line {
+                    r.line + 1u64
+                } else if r.line > sp.cursor.line {
+                    r.line - sp.cursor.line
+                } else {
+                    sp.cursor.line - r.line
+                }
+                let num_str = right_align_num(num_val, num_cols)
+                let num_color = if is_cur_line && is_active { t.accent } else { t.faint }
+                let _ = v.paint_text(num_str, ui.PaintText {
+                    at: ui.Rect.new(num_x, y, num_cols.to_f32() * cw + 4.0, lh),
+                    color: num_color,
+                    font: code_font,
+                })
+            }
+            if visual_selection_on_row(ed, split_idx, r) is .Some((sc0, sc1)) {
+                let sx = text_x + (sc0 - r.start_col).to_f32() * cw
+                let sw = (sc1 - sc0).to_f32() * cw
+                let draw_w = if sw < cw { cw } else { sw }
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(sx, y, draw_w, lh),
+                    fill: t.selection,
+                })
+            }
+            if !matches.is_empty() {
+                for mi in 0u64..matches.len() {
+                    let sm = matches[mi]
+                    if sm.line == r.line {
+                        let c0 = if sm.start_col > r.start_col { sm.start_col } else { r.start_col }
+                        let c1 = if sm.end_col < r.end_col { sm.end_col } else { r.end_col }
+                        if c1 > c0 {
+                            let mx = text_x + (c0 - r.start_col).to_f32() * cw
+                            let mw = (c1 - c0).to_f32() * cw
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect.new(mx, y + 1.0, mw, lh - 2.0),
+                                fill: t.search_bg,
+                                radius: 2.0,
+                            })
+                        }
+                    }
+                }
+            }
+            let line_str = buf.lines[r.line].clone()
+            let row_b0 = byte_of_char(line_str, r.start_col)
+            let row_b1 = byte_of_char(line_str, r.end_col)
+            if row_b1 > row_b0 {
+                let spans = editor_spans_for_line(ed, buf.id, r.line)
+                if spans.is_empty() {
+                    let chunk = ""
+                    chunk.push(line_str[row_b0..row_b1])
+                    let _ = v.paint_text(chunk, ui.PaintText {
+                        at: ui.Rect.new(text_x, y, pane_w - text_x, lh),
+                        color: t.fg,
+                        font: code_font,
+                    })
+                } else {
+                    for si in 0u64..spans.len() {
+                        let hs = spans[si]
+                        let sb0 = if hs.start > row_b0 { hs.start } else { row_b0 }
+                        let sb1 = if hs.end < row_b1 { hs.end } else { row_b1 }
+                        if sb1 > sb0 && sb1 <= line_str.len() {
+                            let c_off = char_of_byte(line_str, sb0) - r.start_col
+                            let c_len = char_of_byte(line_str, sb1) - char_of_byte(line_str, sb0)
+                            let seg = ""
+                            seg.push(line_str[sb0..sb1])
+                            let _ = v.paint_text(seg, ui.PaintText {
+                                at: ui.Rect.new(text_x + c_off.to_f32() * cw, y, (c_len + 1u64).to_f32() * cw + 8.0, lh),
+                                color: syntax_color(t, hs.role),
+                                font: code_font,
+                            })
+                        }
+                    }
+                }
+            }
+            let is_last_of_line = (vi + 1u64 >= vrows.len()) || (vrows[vi + 1u64].line != r.line)
+            let cursor_on_row = r.line == sp.cursor.line
+                && sp.cursor.col >= r.start_col
+                && (sp.cursor.col < r.end_col || (is_last_of_line && sp.cursor.col <= r.end_col))
+            if cursor_on_row {
+                let cx = text_x + (sp.cursor.col - r.start_col).to_f32() * cw
+                if is_active && ed.mode == Mode.Insert {
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(cx, y + 1.0, 2.0, lh - 2.0),
+                        fill: t.mode_insert,
+                    })
+                } else if is_active {
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(cx, y + 1.0, cw, lh - 2.0),
+                        fill: t.cursor,
+                    })
+                    if char_at(line_str, sp.cursor.col) is .Some(ch) {
+                        let _ = v.paint_text(encode_char(ch), ui.PaintText {
+                            at: ui.Rect.new(cx, y, cw + 4.0, lh),
+                            color: t.cursor_fg,
+                            font: code_font,
+                        })
+                    }
+                } else {
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(cx, y + 1.0, cw, lh - 2.0),
+                        fill: ui.Color.clear(),
+                        border_w: 1.0,
+                        border_color: t.faint,
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn scroll_pct_label(ed: Editor) -> str {
+    let .Some(bi) = editor_active_buffer_idx(ed) else { return "" }
+    let total = ed.buffers[bi].lines.len()
+    if total <= 1u64 { return "All" }
+    let sp = ed.splits[ed.active_split].clone()
+    if sp.cursor.line == 0u64 { return "Top" }
+    if sp.cursor.line + 1u64 >= total { return "Bot" }
+    let pct = ((sp.cursor.line + 1u64) * 100u64) / total
+    "${pct}%"
+}
+
+priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
+    let t = ed.theme
+    let pt = ed.config.chrome_font_size.to_f32() - 1.0
+    let bar_st = v.style(ui.Style {
+        bg: .Some(t.bg),
+        pad: ui.Insets.xy(12.0, 0.0),
+    })
+    let mode_st = v.style(ui.Style {
+        color: .Some(mode_color(t, ed.mode)),
+        font: ui.Font.sized(pt, FACE_CHROME_MED),
+    })
+    let file_st = v.style(ui.Style {
+        color: .Some(t.fg),
+        font: ui.Font.sized(pt, FACE_CHROME),
+    })
+    let dirty_st = v.style(ui.Style {
+        color: .Some(t.mode_cmd),
+        font: ui.Font.sized(pt, FACE_CHROME_MED),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(t.muted),
+        font: ui.Font.sized(pt, FACE_CHROME),
+    })
+    let err_st = v.style(ui.Style {
+        color: .Some(t.danger),
+        font: ui.Font.sized(pt, FACE_CHROME),
+    })
+    let add_st = v.style(ui.Style { color: .Some(t.git_add), font: ui.Font.sized(pt, FACE_CODE) })
+    let mod_st = v.style(ui.Style { color: .Some(t.git_mod), font: ui.Font.sized(pt, FACE_CODE) })
+    let del_st = v.style(ui.Style { color: .Some(t.git_del), font: ui.Font.sized(pt, FACE_CODE) })
+    let cfg_btn = v.style(ui.Style {
+        pad: ui.Insets.xy(6.0, 2.0),
+        radius: 3.0,
+        hover_bg: .Some(t.raised),
+    })
+    let cfg_btn_txt = v.style(ui.Style {
+        color: .Some(t.muted),
+        hover_color: .Some(t.fg),
+        font: ui.Font.sized(pt, FACE_CHROME),
+    })
+
+    let sep_st = v.style(ui.Style { bg: .Some(t.line) })
+    v.rect("status_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
+
+    let fname = match editor_active_buffer_idx(ed) {
+        .Some(bi) => buffer_display_name(ed.buffers[bi], ed.cwd)
+        .None => match editor_active_image_idx(ed) {
+            .Some(ii) => {
+                let rel = std.path.relative(ed.cwd, ed.images[ii].path)
+                if !rel.is_empty() && !rel.starts_with("..") { rel } else { ed.images[ii].path.clone() }
+            }
+            .None => "[No Name]"
+        }
+    }
+    let is_dirty = match editor_active_buffer_idx(ed) {
+        .Some(bi) => ed.buffers[bi].dirty
+        .None => false
+    }
+    let git_counts = match editor_active_buffer_idx(ed) {
+        .Some(bi) => ed.buffers[bi].git_counts
+        .None => GitCounts {}
+    }
+    let ft = match editor_active_buffer_idx(ed) {
+        .Some(bi) => ed.buffers[bi].filetype.clone()
+        .None => match editor_active_image_idx(ed) {
+            .Some(ii) => ed.images[ii].format_label.clone()
+            .None => "plain"
+        }
+    }
+    let pos_lbl = match editor_active_buffer_idx(ed) {
+        .Some(_) => {
+            let c = ed.splits[ed.active_split].cursor
+            "${c.line + 1u64}:${c.col + 1u64}"
+        }
+        .None => match editor_active_image_idx(ed) {
+            .Some(ii) => "${ed.images[ii].width}x${ed.images[ii].height}"
+            .None => ""
+        }
+    }
+    let pct_lbl = scroll_pct_label(ed)
+    let pend = pending_label(ed)
+
+    v.row("statusline", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
+        v.row("st_left", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+            v.text("st_mode", mode_label(ed.mode), mode_st)
+            v.row("st_file", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+                v.text("st_fname", fname, file_st)
+                if is_dirty {
+                    v.text("st_dirty", "+", dirty_st)
+                }
+            }
+            if ed.git_branch is .Some(br) {
+                v.row("st_git", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                    v.text("st_br", br, muted_st)
+                    if git_counts.added > 0u64 {
+                        v.text("st_ga", "+${git_counts.added}", add_st)
+                    }
+                    if git_counts.modified > 0u64 {
+                        v.text("st_gm", "~${git_counts.modified}", mod_st)
+                    }
+                    if git_counts.deleted > 0u64 {
+                        v.text("st_gd", "-${git_counts.deleted}", del_st)
+                    }
+                }
+            }
+            if !ed.status_msg.is_empty() {
+                v.text("st_msg", ed.status_msg, if ed.status_is_error { err_st } else { muted_st })
+            }
+        }
+        v.row("st_right", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 14.0 }) { mut v =>
+            if !pend.is_empty() {
+                v.text("st_pend", pend, dirty_st)
+            }
+            v.text("st_ft", ft, muted_st)
+            if !pos_lbl.is_empty() {
+                v.text("st_pos", pos_lbl, muted_st)
+            }
+            if !pct_lbl.is_empty() {
+                v.text("st_pct", pct_lbl, muted_st)
+            }
+            v.row("st_cfg", ui.Box { w: .Hug, h: .Hug, style: cfg_btn }) { mut v =>
+                v.on_click(Msg.ClickConfigOpen)
+                v.text("st_cfg_lbl", "Config", cfg_btn_txt)
+            }
+        }
+    }
+}
+
+priv fn draw_cmdline(ed: Editor, mut v: ui.View<Msg>) {
+    if ed.mode != Mode.Command && ed.mode != Mode.Search { return }
+    let t = ed.theme
+    let sep_st = v.style(ui.Style { bg: .Some(t.line) })
+    v.rect("cmd_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        pad: ui.Insets.xy(12.0, 0.0),
+    })
+    let prefix = if ed.mode == Mode.Command { ":" } else { "/" }
+    let txt_st = v.style(ui.Style {
+        color: .Some(t.fg),
+        font: ui.Font.sized(ed.config.code_font_size.to_f32() - 1.0, FACE_CODE),
+    })
+    let pfx_st = v.style(ui.Style {
+        color: .Some(t.mode_cmd),
+        font: ui.Font.sized(ed.config.code_font_size.to_f32() - 1.0, FACE_CODE),
+    })
+    v.row("cmdline", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 4.0, style: bar_st }) { mut v =>
+        v.text("cmd_pfx", prefix, pfx_st)
+        v.text("cmd_txt", "${ed.cmdline}_", txt_st)
+    }
+}
+
+priv fn draw_picker_overlay(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
+    let t = ed.theme
+    let pt = ed.config.chrome_font_size.to_f32()
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(t.scrim),
+        overlay: true,
+    })
+    let panel_w = if m.vp_w > 680.0 { 640.0 } else { m.vp_w - 40.0 }
+    let panel_h = if m.vp_h > 480.0 { 420.0 } else { m.vp_h - 60.0 }
+    let panel_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        border: .Some(t.line),
+        border_w: 1.0,
+        radius: 4.0,
+        clip_children: true,
+    })
+    let title = match ed.picker.kind {
+        .FindFiles => "Find Files"
+        .LiveGrep => "Live Grep"
+        .OpenBuffers => "Open Buffers"
+    }
+    let title_st = v.style(ui.Style { color: .Some(t.fg), font: ui.Font.sized(pt, FACE_CHROME_MED) })
+    let count_st = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(pt - 1.0, FACE_CODE) })
+    let query_box = v.style(ui.Style {
+        bg: .Some(t.bg),
+        border: .Some(t.line),
+        border_w: 1.0,
+        radius: 3.0,
+        pad: ui.Insets.xy(10.0, 7.0),
+    })
+    let prompt_st = v.style(ui.Style { color: .Some(t.accent), font: ui.Font.sized(pt, FACE_CODE) })
+    let query_st = v.style(ui.Style { color: .Some(t.fg), font: ui.Font.sized(pt, FACE_CODE) })
+    let row_sel = v.style(ui.Style { bg: .Some(t.raised), radius: 2.0, pad: ui.Insets.xy(10.0, 5.0) })
+    let row_norm = v.style(ui.Style { hover_bg: .Some(t.raised), radius: 2.0, pad: ui.Insets.xy(10.0, 5.0) })
+    let item_fg = v.style(ui.Style { color: .Some(t.fg), font: ui.Font.sized(pt - 1.0, FACE_CODE) })
+    let item_muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(pt - 2.0, FACE_CHROME) })
+    let hint_st = v.style(ui.Style { color: .Some(t.faint), font: ui.Font.sized(pt - 2.0, FACE_CHROME) })
+
+    v.col("picker_scrim", ui.Box { h: .Fill, align: .Center, justify: .Center, style: scrim_st }) { mut v =>
+        v.on_click(Msg.CloseOverlay)
+        v.col("picker_panel", ui.Box {
+            w: .Fixed { pt: panel_w },
+            h: .Fixed { pt: panel_h },
+            pad: ui.Insets.all(14.0),
+            gap: 10.0,
+            style: panel_st,
+        }) { mut v =>
+            v.on_click(Msg.Noop)
+            v.row("pk_hdr", ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("pk_title", title, title_st)
+                v.text("pk_cnt", "${ed.picker.items.len()}", count_st)
+            }
+            v.row("pk_query", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, style: query_box }) { mut v =>
+                v.text("pk_p", ">", prompt_st)
+                v.text("pk_q", "${ed.picker.query}_", query_st)
+            }
+            let max_items: u64 = 10u64
+            let start = if ed.picker.selected >= max_items { ed.picker.selected - max_items + 1u64 } else { 0u64 }
+            let end = if start + max_items < ed.picker.items.len() { start + max_items } else { ed.picker.items.len() }
+            v.col("pk_list", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+                if ed.picker.items.is_empty() {
+                    let empty_msg = if ed.picker.kind == PickerKind.LiveGrep && ed.picker.query.is_empty() {
+                        "Type to search across project files"
+                    } else {
+                        "No matches"
+                    }
+                    v.text("pk_empty", empty_msg, item_muted)
+                } else {
+                    for idx in start..end {
+                        let it = ed.picker.items[idx].clone()
+                        v.row_ix(idx, ui.Box {
+                            h: .Fixed { pt: 28.0 },
+                            align: .Center,
+                            justify: .SpaceBetween,
+                            gap: 12.0,
+                            style: if idx == ed.picker.selected { row_sel } else { row_norm },
+                        }) { mut v =>
+                            v.on_click(Msg.ClickPickerItem { idx })
+                            v.text("pk_lbl", it.label, item_fg)
+                            if !it.detail.is_empty() {
+                                v.text("pk_det", it.detail, item_muted)
+                            }
+                        }
+                    }
+                }
+            }
+            v.text("pk_hint", "Enter open · Ctrl-v vertical split · Esc close", hint_st)
+        }
+    }
+}
+
+priv fn config_row_value(cfg: Config, idx: u64) -> (str, str) {
+    if idx == 0u64 { return ("Theme", theme_id_label(cfg.theme)) }
+    if idx == 1u64 { return ("Code font", cfg.code_font.clone()) }
+    if idx == 2u64 { return ("Chrome font", cfg.chrome_font.clone()) }
+    if idx == 3u64 { return ("Code font size", "${cfg.code_font_size} px") }
+    if idx == 4u64 { return ("Chrome font size", "${cfg.chrome_font_size} px") }
+    if idx == 5u64 { return ("Respect .gitignore", if cfg.respect_gitignore { "On" } else { "Off" }) }
+    if idx == 6u64 { return ("Relative line numbers", if cfg.relative_line_numbers { "On" } else { "Off" }) }
+    if idx == 7u64 { return ("Word-boundary soft wrap", if cfg.soft_wrap { "On" } else { "Off" }) }
+    if idx == 8u64 { return ("Tab width", "${cfg.tab_width} spaces") }
+    ("Sidebar width", "${cfg.sidebar_width} px")
+}
+
+priv fn draw_config_overlay(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
+    let t = ed.theme
+    let pt = ed.config.chrome_font_size.to_f32()
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(t.scrim),
+        overlay: true,
+    })
+    let panel_w = if m.vp_w > 600.0 { 540.0 } else { m.vp_w - 40.0 }
+    let panel_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        border: .Some(t.line),
+        border_w: 1.0,
+        radius: 4.0,
+        clip_children: true,
+    })
+    let title_st = v.style(ui.Style { color: .Some(t.fg), font: ui.Font.sized(pt + 1.0, FACE_CHROME_MED) })
+    let sub_st = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(pt - 2.0, FACE_CODE) })
+    let row_sel = v.style(ui.Style { bg: .Some(t.raised), radius: 3.0, pad: ui.Insets.xy(10.0, 6.0) })
+    let row_norm = v.style(ui.Style { hover_bg: .Some(t.raised), radius: 3.0, pad: ui.Insets.xy(10.0, 6.0) })
+    let lbl_st = v.style(ui.Style { color: .Some(t.fg), font: ui.Font.sized(pt, FACE_CHROME) })
+    let val_st = v.style(ui.Style { color: .Some(t.accent), font: ui.Font.sized(pt - 1.0, FACE_CODE) })
+    let step_btn = v.style(ui.Style {
+        bg: .Some(t.bg),
+        hover_bg: .Some(t.selection),
+        border: .Some(t.line),
+        border_w: 1.0,
+        radius: 3.0,
+        pad: ui.Insets.xy(8.0, 2.0),
+    })
+    let step_txt = v.style(ui.Style {
+        color: .Some(t.fg),
+        font: ui.Font.sized(pt - 1.0, FACE_CODE),
+    })
+    let hint_st = v.style(ui.Style { color: .Some(t.faint), font: ui.Font.sized(pt - 2.0, FACE_CHROME) })
+
+    v.col("cfg_scrim", ui.Box { h: .Fill, align: .Center, justify: .Center, style: scrim_st }) { mut v =>
+        v.on_click(Msg.CloseOverlay)
+        v.col("cfg_panel", ui.Box {
+            w: .Fixed { pt: panel_w },
+            h: .Hug,
+            pad: ui.Insets.all(18.0),
+            gap: 12.0,
+            style: panel_st,
+        }) { mut v =>
+            v.on_click(Msg.Noop)
+            v.row("cfg_hdr", ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("cfg_title", "Settings", title_st)
+                v.text("cfg_sub", "config.toml", sub_st)
+            }
+            let sep_st = v.style(ui.Style { bg: .Some(t.line) })
+            v.rect("cfg_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
+            v.col("cfg_rows", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+                for idx in 0u64..CONFIG_ITEM_COUNT {
+                    let (label, val) = config_row_value(ed.config, idx)
+                    v.row_ix(idx, ui.Box {
+                        h: .Fixed { pt: 34.0 },
+                        align: .Center,
+                        justify: .SpaceBetween,
+                        style: if idx == ed.config_selected { row_sel } else { row_norm },
+                    }) { mut v =>
+                        v.on_click(Msg.ConfigSelect { idx })
+                        v.text("cl", label, lbl_st)
+                        v.row("cv_wrap", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                            v.row("cm", ui.Box { w: .Hug, h: .Hug, style: step_btn }) { mut v =>
+                                v.on_click(Msg.ConfigAdjust { idx, delta: -1 })
+                                v.text("cml", "-", step_txt)
+                            }
+                            v.text("cv", val, val_st)
+                            v.row("cp", ui.Box { w: .Hug, h: .Hug, style: step_btn }) { mut v =>
+                                v.on_click(Msg.ConfigAdjust { idx, delta: 1 })
+                                v.text("cpl", "+", step_txt)
+                            }
+                        }
+                    }
+                }
+            }
+            v.text("cfg_hint", "j/k move · h/l or Enter change · Esc close (auto-saves)", hint_st)
+        }
+    }
+}
+
+pub fn draw_bim(app: AppView, mut v: ui.View<Msg>) {
+    let ed = app.ed
+    let m = app.m
+    let t = ed.theme
+    let root_st = v.style(ui.Style { bg: .Some(t.bg) })
+    let div_st = v.style(ui.Style { bg: .Some(t.line), hover_bg: .Some(t.accent) })
+    let status_h: f32 = 29.0
+    let cmd_h: f32 = if ed.mode == Mode.Command || ed.mode == Mode.Search { 29.0 } else { 0.0 }
+    let body_h = if m.vp_h > status_h + cmd_h { m.vp_h - status_h - cmd_h } else { 100.0 }
+    let sidebar_w = if ed.tree.visible { ed.config.sidebar_width.to_f32() + 1.0 } else { 0.0 }
+    let editor_w = if m.vp_w > sidebar_w + 80.0 { m.vp_w - sidebar_w } else { 80.0 }
+    let widths = split_widths(ed, editor_w)
+
+    v.stack("app_root", ui.Box { h: .Fill, style: root_st }) { mut v =>
+        v.col("shell", ui.Box { h: .Fill }) { mut v =>
+            v.row("workspace", ui.Box { h: .Fill }) { mut v =>
+                if ed.tree.visible {
+                    draw_sidebar(ed, m, body_h, mut v)
+                    v.rect("side_div", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
+                    v.on_drag { de =>
+                        if de.dx != 0.0 { .Some(Msg.DragSidebar { dx: de.dx }) } else { .None }
+                    }
+                }
+                v.row("splits", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    for si in 0u64..ed.splits.len() {
+                        if si > 0u64 {
+                            let div_idx = si - 1u64
+                            v.rect("sp_div_${div_idx}", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
+                            v.on_drag { de =>
+                                if de.dx != 0.0 { .Some(Msg.DragSplit { idx: div_idx, dx: de.dx }) } else { .None }
+                            }
+                        }
+                        let sw = if si < widths.len() { widths[si] } else { editor_w }
+                        match ed.splits[si].content {
+                            .Text { buffer_id } => {
+                                if editor_find_buffer_idx(ed, buffer_id) is .Some(bi) {
+                                    draw_text_split(ed, m, si, bi, sw, body_h, mut v)
+                                }
+                            }
+                            .Image { image_idx } => {
+                                if image_idx < ed.images.len() {
+                                    draw_image_split(ed, si, ed.images[image_idx], sw, body_h, mut v)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            draw_statusline(ed, mut v)
+            draw_cmdline(ed, mut v)
+        }
+        if ed.focus == Focus.Picker {
+            draw_picker_overlay(ed, m, mut v)
+        } else if ed.focus == Focus.Config {
+            draw_config_overlay(ed, m, mut v)
+        }
+    }
+}

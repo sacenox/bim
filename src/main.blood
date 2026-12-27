@@ -1,0 +1,319 @@
+namespace bim
+
+priv fn resolve_chrome_font_spec(name: str, cwd: str) -> str needs { std.sys.Fs } {
+    if name == "Figtree" {
+        let local_font = std.path.join(cwd, "assets/fonts/Figtree.ttf")
+        let has_local = std.sys.Fs.exists(local_font) catch { std.sys.IoError { .. } => false }
+        if has_local { return local_font }
+    }
+    name.clone()
+}
+
+priv fn apply_fonts(mut sh: ui.Window, cfg: Config, cwd: str) -> Metrics needs { ui.WindowHost, std.sys.Fs } {
+    let chrome_spec = resolve_chrome_font_spec(cfg.chrome_font, cwd)
+    let _ = sh.font(FACE_CHROME, chrome_spec, 0u8)
+    let _ = sh.font(FACE_CHROME_MED, chrome_spec, 2u8)
+    let _ = sh.font(FACE_CODE, cfg.code_font, 0u8)
+    let _ = sh.font(FACE_CODE_BOLD, cfg.code_font, 3u8)
+    let _ = sh.font(FACE_CODE_ITALIC, cfg.code_font, 0u8)
+    let code_pt = cfg.code_font_size.to_f32()
+    let measured = sh.measure_text("M", code_pt, 0u8, cfg.code_font)
+    let cell_w = if measured > 4.0 && measured < 32.0 { measured } else { code_pt * 0.6 }
+    let cell_h = (code_pt * 1.48).to_u64().to_f32()
+    let chrome_h = (cfg.chrome_font_size.to_f32() * 1.4).to_u64().to_f32()
+    Metrics {
+        vp_w: 1280.0,
+        vp_h: 800.0,
+        cell_w,
+        cell_h,
+        chrome_h,
+    }
+}
+
+priv fn on_bim(mut app: AppView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let _ = app
+    let _ = msg
+    cmds
+}
+
+priv fn on_bim_live(mut app: AppView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Fs } {
+    editor_apply_ui_msg(mut app.ed, msg)
+    cmds
+}
+
+priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool) needs { std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    let dir_override: Option<str> = .None
+    let files: Vec<str> = []
+    let open_config = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--headless-render" || a == "--frames" || a == "--width" || a == "--height" {
+            i += 2u64
+            continue
+        }
+        if a == "--config" {
+            open_config = true
+            i += 1u64
+            continue
+        }
+        if a.starts_with("--") {
+            i += 1u64
+            continue
+        }
+        let st_r = try std.sys.Fs.stat(a)
+        if st_r is .Ok(st) {
+            if st.kind == std.sys.FileKind.Dir {
+                let res = std.sys.Fs.resolve(a) catch { std.sys.IoError { .. } => a.clone() }
+                dir_override = .Some(res)
+            } else {
+                files.push(a)
+            }
+        } else {
+            files.push(a)
+        }
+        i += 1u64
+    }
+    (dir_override, files, open_config)
+}
+
+priv fn update_window_title(sh: ui.Window, ed: Editor) needs { ui.WindowHost } {
+    let fname = match editor_active_buffer_idx(ed) {
+        .Some(bi) => {
+            let n = buffer_display_name(ed.buffers[bi], ed.cwd)
+            if ed.buffers[bi].dirty { "${n} [+]" } else { n }
+        }
+        .None => match editor_active_image_idx(ed) {
+            .Some(ii) => std.path.file_name(ed.images[ii].path) catch { std.NotFound { .. } => ed.images[ii].path.clone() }
+            .None => "bim"
+        }
+    }
+    let _ = sh.set_title("${fname} — bim")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost } {
+        let init_w: f32 = 1280.0
+        let init_h: f32 = 800.0
+        let sh = ui.Window.open(init_w, init_h, "bim", .Dark, .Standard)
+        if !sh.is_open() { return 2u8 }
+        let _ = sh.set_min_size(640.0, 420.0)
+
+        let cfg = load_config()
+        let cwd0 = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
+        let (dir_override, cli_files, open_config) = parse_cli_targets()
+        let cwd = match dir_override {
+            .Some(d) => d
+            .None => cwd0
+        }
+
+        let metrics = apply_fonts(mut sh, cfg, cwd)
+        metrics.vp_w = init_w
+        metrics.vp_h = init_h
+
+        let ed = editor_new(cwd, cfg)
+        tree_refresh(mut ed.tree)
+        ed.git_branch = git_branch_for(cwd)
+        if cli_files.is_empty() {
+            let readme = std.path.join(cwd, "AGENTS.md")
+            let has_agents = std.sys.Fs.exists(readme) catch { std.sys.IoError { .. } => false }
+            if has_agents {
+                editor_open_path(mut ed, readme, false)
+            }
+        } else {
+            for fi in 0u64..cli_files.len() {
+                editor_open_path(mut ed, cli_files[fi], fi == 1u64 && cli_files.len() == 2u64)
+            }
+            if cli_files.len() > 2u64 {
+                editor_open_path(mut ed, cli_files[0u64], false)
+            }
+        }
+        if open_config {
+            ed.focus = .Config
+        }
+
+        update_split_geometry(mut ed, metrics)
+        editor_ensure_highlights(mut ed)
+        for ii in 0u64..ed.images.len() {
+            sync_image_gpu(mut ed.images[ii], mut sh)
+        }
+        update_window_title(sh, ed)
+
+        let wcfg = watch.Config.new()
+        wcfg.ignore = [".git", "node_modules", "target"]
+        wcfg.gitignore = ed.config.respect_gitignore
+        let watcher_opt: Option<watch.Watch> = try watch.Watch.open(move wcfg)
+        watcher_opt = match move watcher_opt {
+            .Some(wt) => {
+                let _ = wt.attach(cwd)
+                Option.Some(wt)
+            }
+            .None => Option.None
+        }
+        let watch_events: Vec<watch.Event> = []
+        let last_watch_ns = std.perf.now_ns()
+
+        let app = AppView { ed, m: metrics }
+        let scene = ui.Scene.open<Msg>(256u64, init_w, init_h)
+        let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        let pointer_x: f32 = 0.0
+        let pointer_y: f32 = 0.0
+        let last_title = ""
+
+        let init_kind = scene.step_host_with(app, mut sh, draw_bim)
+        if !(init_kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut scene, init_kind, scene.wants_frame())
+        }
+
+        let running = true
+        while running && !app.ed.should_quit {
+            let count = {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+                sh.poll(16u64, mut into)
+            }
+            let dirty = false
+            for i in 0u64..count {
+                let ev = ev_buf.get(i)
+                if ev.kind == ui.engine.EV_QUIT {
+                    running = false
+                    break
+                }
+                if sh.event_input(ev, pointer_x, pointer_y) is .Some(inp) {
+                    match inp {
+                        .Resize { width, height } => {
+                            if width > 0.0 && height > 0.0 {
+                                app.m.vp_w = width
+                                app.m.vp_h = height
+                                update_split_geometry(mut app.ed, app.m)
+                                scene.input_with(mut app, inp, draw_bim, on_bim)
+                                dirty = true
+                            }
+                        }
+                        .Move { x, y } => {
+                            pointer_x = x
+                            pointer_y = y
+                            scene.input_with(mut app, inp, draw_bim, on_bim_live)
+                            dirty = true
+                        }
+                        .Down { x, y } => {
+                            pointer_x = x
+                            pointer_y = y
+                            scene.input_with(mut app, inp, draw_bim, on_bim_live)
+                            dirty = true
+                        }
+                        .Up { x, y } => {
+                            pointer_x = x
+                            pointer_y = y
+                            scene.input_with(mut app, inp, draw_bim, on_bim_live)
+                            dirty = true
+                        }
+                        .Wheel { x, dy, .. } => {
+                            let step: i64 = if dy > 0.0 { 3 } else if dy < 0.0 { -3 } else { 0 }
+                            if step != 0 {
+                                if app.ed.tree.visible && x < app.ed.config.sidebar_width.to_f32() {
+                                    let ns = app.ed.tree.scroll.to_i64() + step
+                                    app.ed.tree.scroll = if ns < 0 { 0u64 } else { ns.to_u64() }
+                                } else {
+                                    let sp = app.ed.active_split
+                                    let ns = app.ed.splits[sp].scroll_vrow.to_i64() + step
+                                    app.ed.splits[sp].scroll_vrow = if ns < 0 { 0u64 } else { ns.to_u64() }
+                                }
+                                dirty = true
+                            }
+                        }
+                        .Key { key, mods } => {
+                            if key is ui.KeyIn.Char { ch } {
+                                if ch == 'p' || ch == 'P' {
+                                    if sh.clipboard_read() is .Some(clip) {
+                                        app.ed.clipboard_in = clip
+                                    }
+                                }
+                            }
+                            handle_key(mut app.ed, key, mods, .None)
+                            dirty = true
+                        }
+                        .Commit { text, .. } => {
+                            handle_key(mut app.ed, ui.KeyIn.Space, ui.Mods {}, .Some(text.clone()))
+                            dirty = true
+                        }
+                        .Tick { .. } => {
+                            scene.input_with(mut app, inp, draw_bim, on_bim)
+                        }
+                        _ => ()
+                    }
+                }
+            }
+
+            if app.ed.clipboard_out is .Some(clip) {
+                let _ = sh.clipboard_write(clip)
+                app.ed.clipboard_out = .None
+            }
+
+            if app.ed.fonts_dirty {
+                let updated = apply_fonts(mut sh, app.ed.config, app.ed.cwd)
+                app.m.cell_w = updated.cell_w
+                app.m.cell_h = updated.cell_h
+                app.m.chrome_h = updated.chrome_h
+                app.ed.fonts_dirty = false
+                dirty = true
+            }
+
+            let now_ns = std.perf.now_ns()
+            for ii in 0u64..app.ed.images.len() {
+                if step_image_animation(mut app.ed.images[ii], now_ns) {
+                    dirty = true
+                }
+                sync_image_gpu(mut app.ed.images[ii], mut sh)
+            }
+
+            if now_ns > last_watch_ns + 250_000_000u64 {
+                last_watch_ns = now_ns
+                watcher_opt = match move watcher_opt {
+                    .Some(wt) => {
+                        watch_events.clear()
+                        let got: Option<u64> = try wt.next_batch(mut watch_events, 0u64)
+                        if got is .Some(ev_n) {
+                            if ev_n > 0u64 {
+                                tree_refresh(mut app.ed.tree)
+                                editor_refresh_git(mut app.ed)
+                                dirty = true
+                            }
+                        }
+                        Option.Some(wt)
+                    }
+                    .None => Option.None
+                }
+            }
+
+            if dirty {
+                update_split_geometry(mut app.ed, app.m)
+                editor_ensure_highlights(mut app.ed)
+                scene.invalidate()
+                let title_now = match editor_active_buffer_idx(app.ed) {
+                    .Some(bi) => {
+                        let n = buffer_display_name(app.ed.buffers[bi], app.ed.cwd)
+                        if app.ed.buffers[bi].dirty { "${n} [+]" } else { n }
+                    }
+                    .None => "bim"
+                }
+                if title_now != last_title {
+                    last_title = title_now
+                    update_window_title(sh, app.ed)
+                }
+            }
+
+            let kind = scene.step_host_with(app, mut sh, draw_bim)
+            if !(kind is ui.engine.FrameKind.Idle) {
+                let _ = sh.present(mut scene, kind, scene.wants_frame())
+            }
+        }
+
+        match move watcher_opt {
+            .Some(wt) => wt.close()
+            .None => ()
+        }
+        sh.close()
+        0u8
+    }
+}

@@ -1,0 +1,32 @@
+namespace bim
+
+test "highlight markdown headings code and fenced blocks" {
+    let lines: Vec<str> = [
+        "# Title",
+        "- item with `code` and **bold**",
+        "```blood",
+        "pub fn main() {}",
+        "```",
+    ]
+    let spans = highlight_buffer(lines.view_of(), "markdown")
+    assert(spans.len() == 5u64)
+    assert(spans[0u64][0u64].role == .Heading)
+    assert(spans[1u64][0u64].role == .Operator)
+    assert(spans[2u64][0u64].role == .Comment)
+    let saw_kw = false
+    for i in 0u64..spans[3u64].len() {
+        if spans[3u64][i].role == .Keyword { saw_kw = true }
+    }
+    assert(saw_kw)
+    assert(spans[4u64][0u64].role == .Comment)
+}
+
+test "highlight go and blood code" {
+    let go_lines: Vec<str> = ["func main() { return 42 }"]
+    let g = highlight_buffer(go_lines.view_of(), "go")
+    assert(g[0u64][0u64].role == .Keyword)
+
+    let b_lines: Vec<str> = ["let x = \"hello\""]
+    let b = highlight_buffer(b_lines.view_of(), "blood")
+    assert(b[0u64][0u64].role == .Keyword)
+}
