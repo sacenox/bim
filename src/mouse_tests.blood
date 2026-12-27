@@ -1,0 +1,241 @@
+namespace bim
+
+priv fn test_metrics() -> Metrics {
+    Metrics {
+        vp_w: 1200.0,
+        vp_h: 400.0,
+        cell_w: 10.0,
+        cell_h: 20.0,
+        chrome_h: 18.0,
+    }
+}
+
+priv fn cell_xy(ed: Editor, m: Metrics, split_idx: u64, vrow_off: u64, vcol: u64) -> (f32, f32) {
+    let bounds = split_x_bounds(ed, m)
+    let (sx, _) = bounds[split_idx]
+    let x = sx + text_gutter_x(m.cell_w) + vcol.to_f32() * m.cell_w + 2.0
+    let y = TEXT_PAD_TOP + vrow_off.to_f32() * m.cell_h + 4.0
+    (x, y)
+}
+
+test "mouse click gutter eol eof and soft wrap" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ed = editor_new("/work", default_config())
+        ed.tree.visible = false
+        ed.buffers[0u64] = buffer_from_text(
+            BufferId { raw: 1u64 },
+            .None,
+            "alpha   (beta gamma) :: delta\nsecond line\nthird line\nfourth line\nfifth line",
+        )
+        let m = test_metrics()
+        update_split_geometry(mut ed, m)
+        let ms = MouseState {}
+
+        let bounds = split_x_bounds(ed, m)
+        let (sx, _) = bounds[0u64]
+        ed.splits[0u64].cursor = Pos { line: 0u64, col: 5u64 }
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, sx + 10.0, TEXT_PAD_TOP + 4.0, 100u64)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, sx + 10.0, TEXT_PAD_TOP + 4.0)
+        assert(ed.splits[0u64].cursor == Pos { line: 0u64, col: 0u64 })
+
+        let (ex, ey) = cell_xy(ed, m, 0u64, 1u64, 40u64)
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, ex, ey, 1_000_000_000u64)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, ex, ey)
+        assert(ed.mode == Mode.Normal)
+        assert(ed.splits[0u64].cursor == Pos { line: 1u64, col: 10u64 })
+
+        ed.mode = .Insert
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, ex, ey, 2_000_000_000u64)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, ex, ey)
+        assert(ed.mode == Mode.Insert)
+        assert(ed.splits[0u64].cursor == Pos { line: 1u64, col: 11u64 })
+
+        ed.mode = .Normal
+        let (fx, fy) = cell_xy(ed, m, 0u64, 12u64, 2u64)
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, fx, fy, 3_000_000_000u64)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, fx, fy)
+        assert(ed.splits[0u64].cursor == Pos { line: 4u64, col: 2u64 })
+    }
+}
+
+test "mouse drag visual and insert return" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ed = editor_new("/work", default_config())
+        ed.tree.visible = false
+        ed.buffers[0u64] = buffer_from_text(BufferId { raw: 1u64 }, .None, "alpha beta gamma\nsecond line")
+        let m = test_metrics()
+        update_split_geometry(mut ed, m)
+        let ms = MouseState {}
+
+        let (x0, y0) = cell_xy(ed, m, 0u64, 0u64, 0u64)
+        let (x1, y1) = cell_xy(ed, m, 0u64, 0u64, 4u64)
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, x0, y0, 100u64)
+        let _ = mouse_move(mut ed, m, mut ms, x1, y1)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, x1, y1)
+        assert(ed.mode == Mode.Visual { anchor: Pos { line: 0u64, col: 0u64 } })
+        assert(ed.splits[0u64].cursor == Pos { line: 0u64, col: 4u64 })
+
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'y' }, ui.Mods {}, .None)
+        assert(ed.mode == Mode.Normal)
+        assert(ed.register_text == "alpha")
+
+        ed.mode = .Insert
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, x0, y0, 2_000_000_000u64)
+        let _ = mouse_move(mut ed, m, mut ms, x1, y1)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, x1, y1)
+        assert(ed.mode == Mode.Visual { anchor: Pos { line: 0u64, col: 0u64 } })
+        handle_key(mut ed, ui.KeyIn.Escape, ui.Mods {}, .None)
+        assert(ed.mode == Mode.Insert)
+    }
+}
+
+test "mouse double click word bracket punct triple click and shift extend" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ed = editor_new("/work", default_config())
+        ed.tree.visible = false
+        ed.buffers[0u64] = buffer_from_text(
+            BufferId { raw: 1u64 },
+            .None,
+            "alpha   (beta gamma) :: delta\nsecond line",
+        )
+        let m = test_metrics()
+        update_split_geometry(mut ed, m)
+        let ms = MouseState {}
+
+        let (wx, wy) = cell_xy(ed, m, 0u64, 0u64, 2u64)
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, wx, wy, 1_000_000_000u64)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, wx, wy)
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, wx, wy, 1_100_000_000u64)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, wx, wy)
+        assert(ed.mode == Mode.Visual { anchor: Pos { line: 0u64, col: 0u64 } })
+        assert(ed.splits[0u64].cursor == Pos { line: 0u64, col: 4u64 })
+
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, wx, wy, 1_200_000_000u64)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, wx, wy)
+        assert(ed.mode == Mode.VisualLine { anchor_line: 0u64 })
+
+        let (px, py) = cell_xy(ed, m, 0u64, 0u64, 8u64)
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, px, py, 3_000_000_000u64)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, px, py)
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, px, py, 3_100_000_000u64)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, px, py)
+        assert(ed.mode == Mode.Visual { anchor: Pos { line: 0u64, col: 8u64 } })
+        assert(ed.splits[0u64].cursor == Pos { line: 0u64, col: 19u64 })
+
+        let (cx, cy) = cell_xy(ed, m, 0u64, 0u64, 21u64)
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, cx, cy, 5_000_000_000u64)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, cx, cy)
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, cx, cy, 5_100_000_000u64)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, cx, cy)
+        assert(ed.mode == Mode.Visual { anchor: Pos { line: 0u64, col: 21u64 } })
+        assert(ed.splits[0u64].cursor == Pos { line: 0u64, col: 22u64 })
+
+        let (bx, by) = cell_xy(ed, m, 0u64, 0u64, 10u64)
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, wx, wy, 7_000_000_000u64)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, wx, wy)
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, wx, wy, 7_100_000_000u64)
+        let _ = mouse_move(mut ed, m, mut ms, bx, by)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, bx, by)
+        assert(ed.mode == Mode.Visual { anchor: Pos { line: 0u64, col: 0u64 } })
+        assert(ed.splits[0u64].cursor == Pos { line: 0u64, col: 12u64 })
+
+        ed.mode = .Normal
+        ed.splits[0u64].cursor = Pos { line: 0u64, col: 0u64 }
+        let (sx4, sy4) = cell_xy(ed, m, 0u64, 0u64, 4u64)
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods { shift: true }, sx4, sy4, 9_000_000_000u64)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, sx4, sy4)
+        assert(ed.mode == Mode.Visual { anchor: Pos { line: 0u64, col: 0u64 } })
+        assert(ed.splits[0u64].cursor == Pos { line: 0u64, col: 4u64 })
+    }
+}
+
+test "mouse wheel inactive split cursor clamping and divider drag" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ed = editor_new("/work", default_config())
+        ed.tree.visible = true
+        ed.buffers[0u64] = buffer_from_text(
+            BufferId { raw: 1u64 },
+            .None,
+            "l0\nl1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9",
+        )
+        editor_vsplit(mut ed, .None)
+        ed.active_split = 0u64
+        let m = Metrics { vp_w: 1200.0, vp_h: 150.0, cell_w: 10.0, cell_h: 20.0, chrome_h: 18.0 }
+        update_split_geometry(mut ed, m)
+        ed.splits[0u64].last_rows = 5u64
+        ed.splits[1u64].last_rows = 5u64
+        ed.splits[1u64].cursor = Pos { line: 0u64, col: 1u64 }
+        ed.splits[1u64].desired_vcol = 1u64
+        let ms = MouseState {}
+
+        let (rx, ry) = cell_xy(ed, m, 1u64, 1u64, 1u64)
+        let changed = mouse_wheel(mut ed, m, mut ms, rx, ry, 1.0, false)
+        assert(changed)
+        assert(ed.active_split == 0u64)
+        assert(ed.splits[0u64].scroll_vrow == 0u64)
+        assert(ed.splits[1u64].scroll_vrow == 3u64)
+        assert(ed.splits[1u64].cursor == Pos { line: 3u64, col: 1u64 })
+
+        let changed_up = mouse_wheel(mut ed, m, mut ms, rx, ry, -1.0, false)
+        assert(changed_up)
+        assert(ed.splits[1u64].scroll_vrow == 0u64)
+        assert(ed.splits[1u64].cursor == Pos { line: 3u64, col: 1u64 })
+
+        ed.mode = .Visual { anchor: Pos { line: 0u64, col: 0u64 } }
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, rx, ry, 1_000_000_000u64)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, rx, ry)
+        assert(ed.active_split == 1u64)
+        assert(ed.mode == Mode.Normal)
+
+        let start_sw = ed.config.sidebar_width
+        let div_x = start_sw.to_f32()
+        let _ = mouse_move(mut ed, m, mut ms, div_x + 2.0, 60.0)
+        assert(pointer_cursor_for(ed, m, ms) == ui.PointerCursor.ResizeEW)
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, div_x + 2.0, 60.0, 2_000_000_000u64)
+        let _ = mouse_move(mut ed, m, mut ms, div_x + 42.0, 60.0)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, div_x + 42.0, 60.0)
+        assert(ed.config.sidebar_width == start_sw + 40u64)
+
+        let bounds = split_x_bounds(ed, m)
+        let (sp1_x, _) = bounds[1u64]
+        let sp_div_x = sp1_x - 0.5
+        let w0_before = ed.splits[0u64].weight
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, sp_div_x, 60.0, 3_000_000_000u64)
+        let _ = mouse_move(mut ed, m, mut ms, sp_div_x + 100.0, 60.0)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, sp_div_x + 100.0, 60.0)
+        assert(ed.splits[0u64].weight > w0_before)
+        assert(ed.splits[1u64].weight < w0_before)
+    }
+}
+
+test "mouse middle paste right popup_setpos and cmdline guard" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ed = editor_new("/work", default_config())
+        ed.tree.visible = false
+        ed.buffers[0u64] = buffer_from_text(BufferId { raw: 1u64 }, .None, "second line")
+        let m = test_metrics()
+        update_split_geometry(mut ed, m)
+        let ms = MouseState {}
+
+        ed.clipboard_in = "XYZ"
+        let (x2, y0) = cell_xy(ed, m, 0u64, 0u64, 2u64)
+        let _ = mouse_down(mut ed, m, mut ms, .Middle, ui.Mods {}, x2, y0, 100u64)
+        assert(ed.buffers[0u64].lines[0u64] == "seXYZcond line")
+
+        ed.mode = .Visual { anchor: Pos { line: 0u64, col: 0u64 } }
+        ed.splits[0u64].cursor = Pos { line: 0u64, col: 4u64 }
+        let _ = mouse_down(mut ed, m, mut ms, .Right, ui.Mods {}, x2, y0, 200u64)
+        assert(ed.mode == Mode.Visual { anchor: Pos { line: 0u64, col: 0u64 } })
+
+        let (x9, _) = cell_xy(ed, m, 0u64, 0u64, 9u64)
+        let _ = mouse_down(mut ed, m, mut ms, .Right, ui.Mods {}, x9, y0, 300u64)
+        assert(ed.mode == Mode.Normal)
+        assert(ed.splits[0u64].cursor == Pos { line: 0u64, col: 9u64 })
+
+        ed.mode = .Command
+        ed.cmdline = "w"
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, x2, y0, 400u64)
+        assert(ed.mode == Mode.Command)
+        assert(ed.splits[0u64].cursor == Pos { line: 0u64, col: 9u64 })
+    }
+}

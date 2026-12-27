@@ -63,7 +63,7 @@ priv fn right_align_num(n: u64, width: u64) -> str {
     pad
 }
 
-priv fn split_widths(ed: Editor, total_w: f32) -> Vec<f32> {
+pub fn split_widths(ed: Editor, total_w: f32) -> Vec<f32> {
     let n = ed.splits.len()
     let out: Vec<f32> = []
     if n == 0u64 { return out }
@@ -89,21 +89,24 @@ priv fn split_widths(ed: Editor, total_w: f32) -> Vec<f32> {
 }
 
 pub fn update_split_geometry(mut ed: Editor, m: Metrics) {
-    let sidebar_w = if ed.tree.visible { ed.config.sidebar_width.to_f32() + 1.0 } else { 0.0 }
+    let sidebar_w = sidebar_total_w(ed)
     let editor_w = if m.vp_w > sidebar_w + 80.0 { m.vp_w - sidebar_w } else { 80.0 }
-    let status_h: f32 = 28.0
-    let cmd_h: f32 = if ed.mode == Mode.Command || ed.mode == Mode.Search { 28.0 } else { 0.0 }
-    let body_h = if m.vp_h > status_h + cmd_h + 24.0 { m.vp_h - status_h - cmd_h - 24.0 } else { 24.0 }
-    let vis_rows = (body_h / m.cell_h).to_u64()
+    let full_body_h = workspace_body_h(ed, m)
+    let text_h = if full_body_h > TEXT_PAD_TOP + 12.0 { full_body_h - TEXT_PAD_TOP - 12.0 } else { 24.0 }
+    let vis_rows = (text_h / m.cell_h).to_u64()
     let rows_clamped = if vis_rows < 1u64 { 1u64 } else { vis_rows }
     let widths = split_widths(ed, editor_w)
-    let gutter_px = 12.0 + 3.0 + 8.0 + 4.0 * m.cell_w + 14.0 + 16.0
+    let gutter_px = text_gutter_x(m.cell_w) + 16.0
     for i in 0u64..ed.splits.len() {
         let sw = if i < widths.len() { widths[i] } else { editor_w }
         let text_w = if sw > gutter_px + m.cell_w * 8.0 { sw - gutter_px } else { m.cell_w * 8.0 }
         ed.splits[i].last_cols = (text_w / m.cell_w).to_u64()
         ed.splits[i].last_rows = rows_clamped
     }
+    let prompt_h: f32 = if ed.tree.prompt_kind != TreePromptKind.None { 32.0 } else { 0.0 }
+    let list_h = if full_body_h > 31.0 + prompt_h { full_body_h - 31.0 - prompt_h } else { 40.0 }
+    let tree_rows = (list_h / 24.0).to_u64()
+    ed.tree.last_rows = if tree_rows < 1u64 { 1u64 } else { tree_rows }
 }
 
 priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
@@ -146,14 +149,9 @@ priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
         let prompt_h: f32 = if ed.tree.prompt_kind != TreePromptKind.None { 32.0 } else { 0.0 }
         let list_h = if body_h > 31.0 + prompt_h { body_h - 31.0 - prompt_h } else { 40.0 }
         let row_h: f32 = 24.0
-        let max_vis = (list_h / row_h).to_u64()
-        let start = if ed.tree.selected >= ed.tree.scroll + max_vis && max_vis > 0u64 {
-            ed.tree.selected - max_vis + 1u64
-        } else if ed.tree.selected < ed.tree.scroll {
-            ed.tree.selected
-        } else {
-            ed.tree.scroll
-        }
+        let max_vis = if (list_h / row_h).to_u64() < 1u64 { 1u64 } else { (list_h / row_h).to_u64() }
+        let max_scroll = if ed.tree.entries.len() > max_vis { ed.tree.entries.len() - max_vis } else { 0u64 }
+        let start = if ed.tree.scroll > max_scroll { max_scroll } else { ed.tree.scroll }
         let end = if start + max_vis < ed.tree.entries.len() { start + max_vis } else { ed.tree.entries.len() }
 
         let sel_bg = v.style(ui.Style {
@@ -254,7 +252,6 @@ priv fn draw_image_split(ed: Editor, split_idx: u64, asset: ImageAsset, pane_w: 
         color: .Some(t.danger),
         font: ui.Font.sized(ed.config.chrome_font_size.to_f32(), FACE_CHROME),
     })
-    let sid = ed.splits[split_idx].id
     v.col_ix(split_idx, ui.Box {
         w: .Fixed { pt: pane_w },
         h: .Fill,
@@ -263,7 +260,6 @@ priv fn draw_image_split(ed: Editor, split_idx: u64, asset: ImageAsset, pane_w: 
         gap: 12.0,
         style: pane_st,
     }) { mut v =>
-        v.on_click(Msg.ClickSplit { id: sid })
         if asset.error_msg is .Some(msg) {
             v.text("img_err", msg, err_st)
         } else if !asset.gpu_id.is_none() && asset.width > 0u32 && asset.height > 0u32 {
@@ -319,13 +315,13 @@ priv fn draw_text_split(ed: Editor, m: Metrics, split_idx: u64, bi: u64, pane_w:
     let code_font = ui.Font.sized(code_pt, FACE_CODE)
     let cw = m.cell_w
     let lh = m.cell_h
-    let pad_top: f32 = 12.0
-    let pad_left: f32 = 12.0
+    let pad_top: f32 = TEXT_PAD_TOP
+    let pad_left: f32 = TEXT_PAD_LEFT
     let git_x: f32 = pad_left
-    let git_w: f32 = 3.0
-    let num_x: f32 = git_x + git_w + 8.0
-    let num_cols: u64 = 4u64
-    let text_x: f32 = num_x + num_cols.to_f32() * cw + 14.0
+    let git_w: f32 = GIT_GUTTER_W
+    let num_x: f32 = git_x + git_w + NUM_GUTTER_GAP
+    let num_cols: u64 = NUM_GUTTER_COLS
+    let text_x: f32 = text_gutter_x(cw)
     let avail_cols = if sp.last_cols < 8u64 { 80u64 } else { sp.last_cols }
     let vrows = build_visual_rows(buf.lines.view_of(), avail_cols, ed.config.soft_wrap)
     let matches = if ed.search_highlight && !ed.search_query.is_empty() {
@@ -338,7 +334,6 @@ priv fn draw_text_split(ed: Editor, m: Metrics, split_idx: u64, bi: u64, pane_w:
         clip_children: true,
     })
     v.stack_ix(split_idx, ui.Box { w: .Fixed { pt: pane_w }, h: .Fill, style: pane_st }) { mut v =>
-        v.on_click(Msg.ClickSplit { id: sp.id })
         let top = sp.scroll_vrow
         let max_rows = ((pane_h - pad_top) / lh).to_u64() + 1u64
         let end_vr = if top + max_rows < vrows.len() { top + max_rows } else { vrows.len() }
@@ -841,11 +836,10 @@ pub fn draw_bim(app: AppView, mut v: ui.View<Msg>) {
     let m = app.m
     let t = ed.theme
     let root_st = v.style(ui.Style { bg: .Some(t.bg) })
-    let div_st = v.style(ui.Style { bg: .Some(t.line), hover_bg: .Some(t.accent) })
-    let status_h: f32 = 29.0
-    let cmd_h: f32 = if ed.mode == Mode.Command || ed.mode == Mode.Search { 29.0 } else { 0.0 }
-    let body_h = if m.vp_h > status_h + cmd_h { m.vp_h - status_h - cmd_h } else { 100.0 }
-    let sidebar_w = if ed.tree.visible { ed.config.sidebar_width.to_f32() + 1.0 } else { 0.0 }
+    let div_st = v.style(ui.Style { bg: .Some(t.line) })
+    let div_hot_st = v.style(ui.Style { bg: .Some(t.accent) })
+    let body_h = workspace_body_h(ed, m)
+    let sidebar_w = sidebar_total_w(ed)
     let editor_w = if m.vp_w > sidebar_w + 80.0 { m.vp_w - sidebar_w } else { 80.0 }
     let widths = split_widths(ed, editor_w)
 
@@ -854,19 +848,15 @@ pub fn draw_bim(app: AppView, mut v: ui.View<Msg>) {
             v.row("workspace", ui.Box { h: .Fill }) { mut v =>
                 if ed.tree.visible {
                     draw_sidebar(ed, m, body_h, mut v)
-                    v.rect("side_div", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
-                    v.on_drag { de =>
-                        if de.dx != 0.0 { .Some(Msg.DragSidebar { dx: de.dx }) } else { .None }
-                    }
+                    let side_hot = ed.hover_divider == .Some(DividerId.Sidebar)
+                    v.rect("side_div", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: if side_hot { div_hot_st } else { div_st } })
                 }
                 v.row("splits", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                     for si in 0u64..ed.splits.len() {
                         if si > 0u64 {
                             let div_idx = si - 1u64
-                            v.rect("sp_div_${div_idx}", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
-                            v.on_drag { de =>
-                                if de.dx != 0.0 { .Some(Msg.DragSplit { idx: div_idx, dx: de.dx }) } else { .None }
-                            }
+                            let sp_hot = ed.hover_divider == .Some(DividerId.Split { idx: div_idx })
+                            v.rect("sp_div_${div_idx}", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: if sp_hot { div_hot_st } else { div_st } })
                         }
                         let sw = if si < widths.len() { widths[si] } else { editor_w }
                         match ed.splits[si].content {

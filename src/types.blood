@@ -164,15 +164,12 @@ pub enum RegisterKind {
 pub enum Msg {
     Noop,
     ClickTree { pub idx: u64 },
-    ClickSplit { pub id: SplitId },
     ClickPickerItem { pub idx: u64 },
     ClickConfigOpen,
     CloseOverlay,
     ConfigSelect { pub idx: u64 },
     ConfigAdjust { pub idx: u64, pub delta: i64 },
     ToggleSidebar,
-    DragSidebar { pub dx: f32 },
-    DragSplit { pub idx: u64, pub dx: f32 },
 }
 
 pub const FACE_CHROME: u8 = 16u8

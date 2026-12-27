@@ -173,9 +173,11 @@ priv fn handle_tree_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { st
         .Space => { ed.pending = .Leader }
         .Down => {
             if ed.tree.selected + 1u64 < ed.tree.entries.len() { ed.tree.selected += 1u64 }
+            tree_ensure_selected_visible(mut ed.tree)
         }
         .Up => {
             if ed.tree.selected > 0u64 { ed.tree.selected -= 1u64 }
+            tree_ensure_selected_visible(mut ed.tree)
         }
         .Enter => {
             if ed.tree.selected < ed.tree.entries.len() {
@@ -190,8 +192,10 @@ priv fn handle_tree_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { st
         .Char { ch } => {
             if ch == 'j' {
                 if ed.tree.selected + 1u64 < ed.tree.entries.len() { ed.tree.selected += 1u64 }
+                tree_ensure_selected_visible(mut ed.tree)
             } else if ch == 'k' {
                 if ed.tree.selected > 0u64 { ed.tree.selected -= 1u64 }
+                tree_ensure_selected_visible(mut ed.tree)
             } else if ch == 'l' || ch == 'o' {
                 if ed.tree.selected < ed.tree.entries.len() {
                     if ed.tree.entries[ed.tree.selected].is_dir {
@@ -214,6 +218,7 @@ priv fn handle_tree_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { st
                         for i in 0u64..ed.tree.entries.len() {
                             if ed.tree.entries[i].path == parent {
                                 ed.tree.selected = i
+                                tree_ensure_selected_visible(mut ed.tree)
                                 break
                             }
                         }
@@ -789,6 +794,15 @@ priv fn handle_insert_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods,
     }
 }
 
+priv fn exit_visual_mode(mut ed: Editor) {
+    if ed.visual_return_insert {
+        ed.mode = .Insert
+        ed.visual_return_insert = false
+    } else {
+        ed.mode = .Normal
+    }
+}
+
 priv fn handle_visual_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs } {
     let sp = ed.active_split
     if mods.ctrl || mods.cmd {
@@ -796,21 +810,21 @@ priv fn handle_visual_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods)
             let half = if ed.splits[sp].last_rows > 2u64 { ed.splits[sp].last_rows / 2u64 } else { 10u64 }
             if ch == 'd' { move_vertical_visual(mut ed, bi, half.to_i64(), false) }
             else if ch == 'u' { move_vertical_visual(mut ed, bi, -half.to_i64(), false) }
-            else if ch == 'c' { ed.mode = .Normal }
+            else if ch == 'c' { exit_visual_mode(mut ed) }
         }
         return
     }
     if key == ui.KeyIn.Escape {
-        ed.mode = .Normal
+        exit_visual_mode(mut ed)
         return
     }
     if key is ui.KeyIn.Char { ch } {
         if ch == 'v' && ed.mode is Mode.Visual { .. } {
-            ed.mode = .Normal
+            exit_visual_mode(mut ed)
             return
         }
         if ch == 'V' && ed.mode is Mode.VisualLine { .. } {
-            ed.mode = .Normal
+            exit_visual_mode(mut ed)
             return
         }
         if ch == 'd' || ch == 'x' || ch == 'c' || ch == 'y' || ch == '>' || ch == '<' {
@@ -820,23 +834,28 @@ priv fn handle_visual_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods)
                     if ch == 'y' {
                         let y = extract_range(ed.buffers[bi], anchor, cur, true)
                         set_yank(mut ed, y, .Charwise)
-                        ed.mode = .Normal
+                        exit_visual_mode(mut ed)
                     } else if ch == 'd' || ch == 'x' || ch == 'c' {
                         push_undo(mut ed.buffers[bi], cur)
                         let (y, next) = delete_range(mut ed.buffers[bi], anchor, cur, true)
                         set_yank(mut ed, y, .Charwise)
                         ed.splits[sp].cursor = next
-                        ed.mode = if ch == 'c' { .Insert } else { .Normal }
+                        if ch == 'c' {
+                            ed.mode = .Insert
+                            ed.visual_return_insert = false
+                        } else {
+                            exit_visual_mode(mut ed)
+                        }
                         editor_refresh_active_git(mut ed)
                     } else if ch == '>' {
                         push_undo(mut ed.buffers[bi], cur)
                         indent_lines(mut ed.buffers[bi], anchor.line, cur.line, ed.config.tab_width)
-                        ed.mode = .Normal
+                        exit_visual_mode(mut ed)
                         editor_refresh_active_git(mut ed)
                     } else if ch == '<' {
                         push_undo(mut ed.buffers[bi], cur)
                         dedent_lines(mut ed.buffers[bi], anchor.line, cur.line, ed.config.tab_width)
-                        ed.mode = .Normal
+                        exit_visual_mode(mut ed)
                         editor_refresh_active_git(mut ed)
                     }
                 }
@@ -844,23 +863,28 @@ priv fn handle_visual_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods)
                     if ch == 'y' {
                         let y = extract_lines(ed.buffers[bi], anchor_line, cur.line)
                         set_yank(mut ed, y, .Linewise)
-                        ed.mode = .Normal
+                        exit_visual_mode(mut ed)
                     } else if ch == 'd' || ch == 'x' || ch == 'c' {
                         push_undo(mut ed.buffers[bi], cur)
                         let (y, next) = delete_lines(mut ed.buffers[bi], anchor_line, cur.line)
                         set_yank(mut ed, y, .Linewise)
                         ed.splits[sp].cursor = next
-                        ed.mode = if ch == 'c' { .Insert } else { .Normal }
+                        if ch == 'c' {
+                            ed.mode = .Insert
+                            ed.visual_return_insert = false
+                        } else {
+                            exit_visual_mode(mut ed)
+                        }
                         editor_refresh_active_git(mut ed)
                     } else if ch == '>' {
                         push_undo(mut ed.buffers[bi], cur)
                         indent_lines(mut ed.buffers[bi], anchor_line, cur.line, ed.config.tab_width)
-                        ed.mode = .Normal
+                        exit_visual_mode(mut ed)
                         editor_refresh_active_git(mut ed)
                     } else if ch == '<' {
                         push_undo(mut ed.buffers[bi], cur)
                         dedent_lines(mut ed.buffers[bi], anchor_line, cur.line, ed.config.tab_width)
-                        ed.mode = .Normal
+                        exit_visual_mode(mut ed)
                         editor_refresh_active_git(mut ed)
                     }
                 }
@@ -1190,8 +1214,10 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
             sync_desired_vcol(mut ed, bi)
             editor_refresh_active_git(mut ed)
         } else if ch == 'v' {
+            ed.visual_return_insert = false
             ed.mode = .Visual { anchor: cur }
         } else if ch == 'V' {
+            ed.visual_return_insert = false
             ed.mode = .VisualLine { anchor_line: cur.line }
         } else if ch == '/' {
             ed.mode = .Search

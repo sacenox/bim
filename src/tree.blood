@@ -31,6 +31,7 @@ pub struct TreeState {
     pub entries: Vec<TreeEntry> = [],
     pub selected: u64 = 0u64,
     pub scroll: u64 = 0u64,
+    pub last_rows: u64 = 24u64,
     pub prompt_kind: TreePromptKind = .None,
     pub prompt_input: str = "",
     pub clip_op: TreeClipOp = .None,
@@ -42,6 +43,19 @@ pub fn tree_new(root: str, respect_gitignore: bool) -> TreeState {
         root: root.clone(),
         visible: true,
         respect_gitignore,
+    }
+}
+
+pub fn tree_ensure_selected_visible(mut t: TreeState) {
+    let vis = if t.last_rows < 1u64 { 1u64 } else { t.last_rows }
+    if t.selected < t.scroll {
+        t.scroll = t.selected
+    } else if t.selected >= t.scroll + vis {
+        t.scroll = t.selected - vis + 1u64
+    }
+    let max_scroll = if t.entries.len() > vis { t.entries.len() - vis } else { 0u64 }
+    if t.scroll > max_scroll {
+        t.scroll = max_scroll
     }
 }
 

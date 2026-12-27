@@ -1,0 +1,828 @@
+namespace bim
+
+pub const TEXT_PAD_TOP: f32 = 12.0
+pub const TEXT_PAD_LEFT: f32 = 12.0
+pub const GIT_GUTTER_W: f32 = 3.0
+pub const NUM_GUTTER_GAP: f32 = 8.0
+pub const NUM_GUTTER_COLS: u64 = 4u64
+pub const TEXT_GUTTER_GAP: f32 = 14.0
+pub const DIVIDER_GRAB_HALF: f32 = 4.0
+pub const STATUSLINE_H: f32 = 29.0
+pub const CMDLINE_H: f32 = 29.0
+pub const MOUSE_MULTI_CLICK_NS: u64 = 500_000_000u64
+pub const MOUSE_AUTOSCROLL_NS: u64 = 50_000_000u64
+pub const MOUSE_SCROLL_VER: i64 = 3
+
+@derive(Copy, Eq, Show)
+pub enum DividerId {
+    Sidebar,
+    Split { pub idx: u64 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum PointerZone {
+    Overlay,
+    StatusBar,
+    Sidebar,
+    Divider { pub id: DividerId },
+    SplitText { pub idx: u64, pub in_gutter: bool },
+    SplitImage { pub idx: u64 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum MouseDrag {
+    None,
+    Divider {
+        pub id: DividerId,
+        pub start_x: f32,
+        pub start_sidebar_w: u64,
+        pub start_left_w: f32,
+        pub start_right_w: f32,
+        pub total_pair_w: f32,
+    },
+    TextChar {
+        pub split_idx: u64,
+        pub anchor: Pos,
+        pub from_insert: bool,
+        pub moved: bool,
+    },
+    TextWord {
+        pub split_idx: u64,
+        pub base_start: Pos,
+        pub base_end: Pos,
+        pub from_insert: bool,
+    },
+    TextLine {
+        pub split_idx: u64,
+        pub anchor_line: u64,
+        pub from_insert: bool,
+    },
+}
+
+@derive(Eq, Show)
+pub struct MouseState {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub mods: ui.Mods = ui.Mods {},
+    pub drag: MouseDrag = .None,
+    pub hover_divider: Option<DividerId> = .None,
+    pub last_click_ns: u64 = 0u64,
+    pub last_click_x: f32 = 0.0,
+    pub last_click_y: f32 = 0.0,
+    pub last_click_split: Option<u64> = .None,
+    pub last_click_button: ui.Button = .Left,
+    pub click_count: u8 = 0u8,
+    pub scroll_accum_y: f32 = 0.0,
+    pub last_autoscroll_ns: u64 = 0u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MouseRoute {
+    Handled,
+    ForwardToScene,
+}
+
+pub fn text_gutter_x(cell_w: f32) -> f32 {
+    TEXT_PAD_LEFT + GIT_GUTTER_W + NUM_GUTTER_GAP + NUM_GUTTER_COLS.to_f32() * cell_w + TEXT_GUTTER_GAP
+}
+
+pub fn workspace_body_h(ed: Editor, m: Metrics) -> f32 {
+    let cmd_h: f32 = if ed.mode == Mode.Command || ed.mode == Mode.Search { CMDLINE_H } else { 0.0 }
+    if m.vp_h > STATUSLINE_H + cmd_h { m.vp_h - STATUSLINE_H - cmd_h } else { 100.0 }
+}
+
+pub fn sidebar_total_w(ed: Editor) -> f32 {
+    if ed.tree.visible { ed.config.sidebar_width.to_f32() + 1.0 } else { 0.0 }
+}
+
+pub fn split_x_bounds(ed: Editor, m: Metrics) -> Vec<(f32, f32)> {
+    let sw = sidebar_total_w(ed)
+    let editor_w = if m.vp_w > sw + 80.0 { m.vp_w - sw } else { 80.0 }
+    let widths = split_widths(ed, editor_w)
+    let out: Vec<(f32, f32)> = []
+    let x = sw
+    for i in 0u64..widths.len() {
+        if i > 0u64 { x += 1.0 }
+        let w = widths[i]
+        out.push((x, w))
+        x += w
+    }
+    out
+}
+
+priv fn abs_f32(v: f32) -> f32 {
+    if v < 0.0 { 0.0 - v } else { v }
+}
+
+pub fn hit_test_zone(ed: Editor, m: Metrics, x: f32, y: f32) -> PointerZone {
+    if ed.focus == Focus.Picker || ed.focus == Focus.Config {
+        return .Overlay
+    }
+    let body_h = workspace_body_h(ed, m)
+    if y >= body_h {
+        return .StatusBar
+    }
+    if ed.tree.visible {
+        let div_x = ed.config.sidebar_width.to_f32()
+        if abs_f32(x - div_x) <= DIVIDER_GRAB_HALF {
+            return .Divider { id: .Sidebar }
+        }
+        if x < div_x {
+            return .Sidebar
+        }
+    }
+    let bounds = split_x_bounds(ed, m)
+    for i in 1u64..bounds.len() {
+        let (sx, _) = bounds[i]
+        let div_x = sx - 0.5
+        if abs_f32(x - div_x) <= DIVIDER_GRAB_HALF {
+            return .Divider { id: .Split { idx: i - 1u64 } }
+        }
+    }
+    let tx = text_gutter_x(m.cell_w)
+    for i in 0u64..bounds.len() {
+        let (sx, sw) = bounds[i]
+        if (x >= sx && x < sx + sw) || (i + 1u64 == bounds.len() && x >= sx) {
+            match ed.splits[i].content {
+                .Text { .. } => {
+                    return .SplitText { idx: i, in_gutter: (x - sx) < tx }
+                }
+                .Image { .. } => {
+                    return .SplitImage { idx: i }
+                }
+            }
+        }
+    }
+    if !ed.splits.is_empty() {
+        match ed.splits[0u64].content {
+            .Text { .. } => .SplitText { idx: 0u64, in_gutter: true }
+            .Image { .. } => .SplitImage { idx: 0u64 }
+        }
+    } else {
+        .StatusBar
+    }
+}
+
+pub fn pointer_cursor_for(ed: Editor, m: Metrics, ms: MouseState) -> ui.PointerCursor {
+    match ms.drag {
+        .Divider { .. } => return .ResizeEW
+        .TextChar { .. } | .TextWord { .. } | .TextLine { .. } => return .Text
+        .None => ()
+    }
+    match hit_test_zone(ed, m, ms.x, ms.y) {
+        .Divider { .. } => .ResizeEW
+        .SplitText { in_gutter, .. } => if in_gutter { .Default } else { .Text }
+        .Sidebar => .Pointer
+        .StatusBar => if ms.x >= m.vp_w - 84.0 { .Pointer } else { .Default }
+        .Overlay | .SplitImage { .. } => .Default
+    }
+}
+
+priv fn split_buffer_idx(ed: Editor, split_idx: u64) -> Option<u64> {
+    if split_idx >= ed.splits.len() { return .None }
+    match ed.splits[split_idx].content {
+        .Text { buffer_id } => editor_find_buffer_idx(ed, buffer_id)
+        .Image { .. } => .None
+    }
+}
+
+priv fn pos_on_visual_row(vrows: [VisualRow], vrow_idx: u64, desired_vcol: u64, insert_mode: bool) -> Pos {
+    if vrows.len() == 0u64 { return Pos {} }
+    let idx = if vrow_idx >= vrows.len() { vrows.len() - 1u64 } else { vrow_idx }
+    let r = vrows[idx]
+    let span = if r.end_col > r.start_col { r.end_col - r.start_col } else { 0u64 }
+    let is_last = (idx + 1u64 >= vrows.len()) || (vrows[idx + 1u64].line != r.line)
+    let max_off = if span == 0u64 {
+        0u64
+    } else if insert_mode && is_last {
+        span
+    } else {
+        span - 1u64
+    }
+    let off = if desired_vcol > max_off { max_off } else { desired_vcol }
+    Pos { line: r.line, col: r.start_col + off }
+}
+
+pub fn screen_to_text_pos(ed: Editor, m: Metrics, split_idx: u64, x: f32, y: f32, insert_mode: bool) -> Option<Pos> {
+    let .Some(bi) = split_buffer_idx(ed, split_idx) else { return .None }
+    let bounds = split_x_bounds(ed, m)
+    if split_idx >= bounds.len() { return .None }
+    let (sx, _) = bounds[split_idx]
+    let sp = ed.splits[split_idx].clone()
+    let avail_cols = if sp.last_cols < 8u64 { 80u64 } else { sp.last_cols }
+    let vrows = build_visual_rows(ed.buffers[bi].lines.view_of(), avail_cols, ed.config.soft_wrap)
+    let row_off = if y <= TEXT_PAD_TOP {
+        0u64
+    } else {
+        ((y - TEXT_PAD_TOP) / m.cell_h).to_u64()
+    }
+    let vi = sp.scroll_vrow + row_off
+    let clamped_vi = if vi >= vrows.len() { vrows.len() - 1u64 } else { vi }
+    let local_x = x - sx
+    let tx = text_gutter_x(m.cell_w)
+    let vcol = if local_x < tx {
+        0u64
+    } else {
+        let rel = local_x - tx
+        if insert_mode {
+            ((rel + m.cell_w * 0.5) / m.cell_w).to_u64()
+        } else {
+            (rel / m.cell_w).to_u64()
+        }
+    }
+    .Some(pos_on_visual_row(vrows.view_of(), clamped_vi, vcol, insert_mode))
+}
+
+priv fn token_class(ch: u32) -> u8 {
+    if ch == ' ' || ch == '\t' { return 0u8 }
+    if is_word_char(ch) { return 1u8 }
+    2u8
+}
+
+pub fn double_click_range(b: Buffer, pos: Pos) -> (Pos, Pos) {
+    let p = clamp_pos(b, pos, false)
+    let line = b.lines[p.line].clone()
+    let len = char_count(line)
+    if len == 0u64 { return (p, p) }
+    let .Some(ch) = char_at(line, p.col) else { return (p, p) }
+    if ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == '{' || ch == '}' {
+        if match_bracket(b, p) is .Some(other) {
+            return order_pos(p, other)
+        }
+    }
+    let cls = token_class(ch)
+    let c0 = p.col
+    while c0 > 0u64 {
+        let .Some(prev) = char_at(line, c0 - 1u64) else { break }
+        if token_class(prev) != cls { break }
+        c0 -= 1u64
+    }
+    let c1 = p.col
+    while c1 + 1u64 < len {
+        let .Some(nxt) = char_at(line, c1 + 1u64) else { break }
+        if token_class(nxt) != cls { break }
+        c1 += 1u64
+    }
+    (Pos { line: p.line, col: c0 }, Pos { line: p.line, col: c1 })
+}
+
+priv fn pos_lt(a: Pos, b: Pos) -> bool {
+    a.line < b.line || (a.line == b.line && a.col < b.col)
+}
+
+priv fn pos_gt(a: Pos, b: Pos) -> bool {
+    a.line > b.line || (a.line == b.line && a.col > b.col)
+}
+
+priv fn pos_in_visual_selection(ed: Editor, split_idx: u64, p: Pos) -> bool {
+    if split_idx != ed.active_split { return false }
+    let cur = ed.splits[split_idx].cursor
+    match ed.mode {
+        .Visual { anchor } => {
+            let (p0, p1) = order_pos(anchor, cur)
+            !pos_lt(p, p0) && !pos_gt(p, p1)
+        }
+        .VisualLine { anchor_line } => {
+            let lo = if anchor_line <= cur.line { anchor_line } else { cur.line }
+            let hi = if anchor_line <= cur.line { cur.line } else { anchor_line }
+            p.line >= lo && p.line <= hi
+        }
+        _ => false
+    }
+}
+
+priv fn update_desired_vcol_for(mut ed: Editor, split_idx: u64, bi: u64) {
+    let cols = if ed.splits[split_idx].last_cols < 8u64 { 80u64 } else { ed.splits[split_idx].last_cols }
+    let vrows = build_visual_rows(ed.buffers[bi].lines.view_of(), cols, ed.config.soft_wrap)
+    let (_, vc) = pos_to_visual(vrows.view_of(), ed.splits[split_idx].cursor)
+    ed.splits[split_idx].desired_vcol = vc
+}
+
+priv fn ensure_split_cursor_visible(mut ed: Editor, split_idx: u64, bi: u64) {
+    let cols = if ed.splits[split_idx].last_cols < 8u64 { 80u64 } else { ed.splits[split_idx].last_cols }
+    let vis_rows = if ed.splits[split_idx].last_rows < 2u64 { 24u64 } else { ed.splits[split_idx].last_rows }
+    let vrows = build_visual_rows(ed.buffers[bi].lines.view_of(), cols, ed.config.soft_wrap)
+    let (vr, _) = pos_to_visual(vrows.view_of(), ed.splits[split_idx].cursor)
+    let top = ed.splits[split_idx].scroll_vrow
+    if vr < top {
+        ed.splits[split_idx].scroll_vrow = vr
+    } else if vr >= top + vis_rows {
+        ed.splits[split_idx].scroll_vrow = vr - vis_rows + 1u64
+    }
+}
+
+priv fn register_click_count(mut ms: MouseState, split_idx: u64, button: ui.Button, x: f32, y: f32, t_ns: u64, cell_w: f32) -> u8 {
+    let same_split = match ms.last_click_split {
+        .Some(s) => s == split_idx
+        .None => false
+    }
+    let dt = if t_ns >= ms.last_click_ns { t_ns - ms.last_click_ns } else { MOUSE_MULTI_CLICK_NS + 1u64 }
+    let dx = abs_f32(x - ms.last_click_x)
+    let dy = abs_f32(y - ms.last_click_y)
+    let tol = if cell_w * 1.5 > 8.0 { cell_w * 1.5 } else { 8.0 }
+    let next = if same_split && ms.last_click_button == button && dt <= MOUSE_MULTI_CLICK_NS && dx <= tol && dy <= tol {
+        if ms.click_count >= 3u8 { 1u8 } else { ms.click_count + 1u8 }
+    } else {
+        1u8
+    }
+    ms.last_click_ns = t_ns
+    ms.last_click_x = x
+    ms.last_click_y = y
+    ms.last_click_split = .Some(split_idx)
+    ms.last_click_button = button
+    ms.click_count = next
+    next
+}
+
+priv fn middle_paste_in_split(mut ed: Editor, split_idx: u64, bi: u64, clicked_pos: Pos) needs { std.sys.Fs } {
+    if ed.mode is Mode.Visual { anchor } {
+        let y = extract_range(ed.buffers[bi], anchor, ed.splits[ed.active_split].cursor, true)
+        ed.register_text = y.clone()
+        ed.register_kind = .Charwise
+        ed.clipboard_out = .Some(y)
+        ed.mode = .Normal
+        ed.visual_return_insert = false
+    } else if ed.mode is Mode.VisualLine { anchor_line } {
+        let y = extract_lines(ed.buffers[bi], anchor_line, ed.splits[ed.active_split].cursor.line)
+        ed.register_text = y.clone()
+        ed.register_kind = .Linewise
+        ed.clipboard_out = .Some(y)
+        ed.mode = .Normal
+        ed.visual_return_insert = false
+    }
+    let text = if !ed.clipboard_in.is_empty() { ed.clipboard_in.clone() } else { ed.register_text.clone() }
+    if text.is_empty() { return }
+    if ed.mode == Mode.Insert {
+        let sp = ed.active_split
+        if split_buffer_idx(ed, sp) is .Some(act_bi) {
+            ed.splits[sp].cursor = insert_str(mut ed.buffers[act_bi], ed.splits[sp].cursor, text)
+            update_desired_vcol_for(mut ed, sp, act_bi)
+            ensure_split_cursor_visible(mut ed, sp, act_bi)
+            editor_refresh_active_git(mut ed)
+        }
+        return
+    }
+    ed.active_split = split_idx
+    ed.focus = .Editor
+    let pos = clamp_pos(ed.buffers[bi], clicked_pos, false)
+    push_undo(mut ed.buffers[bi], pos)
+    if ed.register_kind == RegisterKind.Linewise && ed.clipboard_in == ed.register_text {
+        ed.splits[split_idx].cursor = insert_lines_before(mut ed.buffers[bi], pos.line, text)
+    } else {
+        let end = insert_str(mut ed.buffers[bi], pos, text)
+        ed.splits[split_idx].cursor = clamp_pos(ed.buffers[bi], Pos { line: end.line, col: if end.col > 0u64 { end.col - 1u64 } else { 0u64 } }, false)
+    }
+    update_desired_vcol_for(mut ed, split_idx, bi)
+    ensure_split_cursor_visible(mut ed, split_idx, bi)
+    editor_refresh_active_git(mut ed)
+}
+
+pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.Button, mods: ui.Mods, x: f32, y: f32, t_ns: u64) -> MouseRoute needs { std.sys.Fs } {
+    ms.x = x
+    ms.y = y
+    ms.mods = mods
+    let zone = hit_test_zone(ed, m, x, y)
+    match zone {
+        .Overlay | .StatusBar => {
+            ms.drag = .None
+            return .ForwardToScene
+        }
+        .Sidebar => {
+            ms.drag = .None
+            if button == ui.Button.Left {
+                ed.focus = .Tree
+                return .ForwardToScene
+            }
+            return .Handled
+        }
+        .Divider { id } => {
+            if button != ui.Button.Left { return .Handled }
+            let bounds = split_x_bounds(ed, m)
+            match id {
+                .Sidebar => {
+                    ms.drag = .Divider {
+                        id,
+                        start_x: x,
+                        start_sidebar_w: ed.config.sidebar_width,
+                        start_left_w: 0.0,
+                        start_right_w: 0.0,
+                        total_pair_w: 0.0,
+                    }
+                }
+                .Split { idx } => {
+                    if idx + 1u64 < ed.splits.len() && idx + 1u64 < bounds.len() {
+                        let (_, w0) = bounds[idx]
+                        let (_, w1) = bounds[idx + 1u64]
+                        ms.drag = .Divider {
+                            id,
+                            start_x: x,
+                            start_sidebar_w: 0u64,
+                            start_left_w: ed.splits[idx].weight,
+                            start_right_w: ed.splits[idx + 1u64].weight,
+                            total_pair_w: if w0 + w1 > 1.0 { w0 + w1 } else { 1.0 },
+                        }
+                    }
+                }
+            }
+            return .Handled
+        }
+        .SplitImage { idx } => {
+            ms.drag = .None
+            if ed.mode == Mode.Command || ed.mode == Mode.Search { return .Handled }
+            if button == ui.Button.Left {
+                ed.active_split = idx
+                ed.focus = .Editor
+                ed.mode = .Normal
+                ed.visual_return_insert = false
+                ed.pending = .None
+                ed.count_buf = 0u64
+            }
+            return .Handled
+        }
+        .SplitText { idx, .. } => {
+            if ed.mode == Mode.Command || ed.mode == Mode.Search {
+                return .Handled
+            }
+            let .Some(bi) = split_buffer_idx(ed, idx) else { return .Handled }
+            ed.pending = .None
+            ed.count_buf = 0u64
+            let was_insert = ed.mode == Mode.Insert
+            let same_split = ed.focus == Focus.Editor && idx == ed.active_split
+            let old_cursor = ed.splits[ed.active_split].cursor
+
+            if button == ui.Button.Middle {
+                if screen_to_text_pos(ed, m, idx, x, y, false) is .Some(pos) {
+                    middle_paste_in_split(mut ed, idx, bi, pos)
+                }
+                return .Handled
+            }
+
+            if button == ui.Button.Right {
+                if screen_to_text_pos(ed, m, idx, x, y, was_insert) is .Some(pos) {
+                    if pos_in_visual_selection(ed, idx, pos) {
+                        return .Handled
+                    }
+                    ed.active_split = idx
+                    ed.focus = .Editor
+                    if ed.mode is Mode.Visual { .. } || ed.mode is Mode.VisualLine { .. } {
+                        ed.mode = .Normal
+                        ed.visual_return_insert = false
+                    }
+                    ed.splits[idx].cursor = clamp_pos(ed.buffers[bi], pos, ed.mode == Mode.Insert)
+                    update_desired_vcol_for(mut ed, idx, bi)
+                }
+                return .Handled
+            }
+
+            let clicks = register_click_count(mut ms, idx, button, x, y, t_ns, m.cell_w)
+            let target_insert = was_insert && clicks == 1u8 && !mods.shift
+            let .Some(pos) = screen_to_text_pos(ed, m, idx, x, y, target_insert) else { return .Handled }
+
+            if mods.shift && same_split {
+                ed.focus = .Editor
+                match ed.mode {
+                    .Normal => {
+                        let anc = clamp_pos(ed.buffers[bi], old_cursor, false)
+                        ed.mode = .Visual { anchor: anc }
+                        ed.visual_return_insert = false
+                        ed.splits[idx].cursor = clamp_pos(ed.buffers[bi], pos, false)
+                        ms.drag = .TextChar { split_idx: idx, anchor: anc, from_insert: false, moved: true }
+                    }
+                    .Insert => {
+                        let anc = clamp_pos(ed.buffers[bi], old_cursor, false)
+                        ed.mode = .Visual { anchor: anc }
+                        ed.visual_return_insert = true
+                        ed.splits[idx].cursor = clamp_pos(ed.buffers[bi], pos, false)
+                        ms.drag = .TextChar { split_idx: idx, anchor: anc, from_insert: true, moved: true }
+                    }
+                    .Visual { anchor } => {
+                        ed.splits[idx].cursor = clamp_pos(ed.buffers[bi], pos, false)
+                        ms.drag = .TextChar { split_idx: idx, anchor, from_insert: ed.visual_return_insert, moved: true }
+                    }
+                    .VisualLine { anchor_line } => {
+                        ed.splits[idx].cursor = clamp_pos(ed.buffers[bi], pos, false)
+                        ms.drag = .TextLine { split_idx: idx, anchor_line, from_insert: ed.visual_return_insert }
+                    }
+                    _ => ()
+                }
+                update_desired_vcol_for(mut ed, idx, bi)
+                return .Handled
+            }
+
+            ed.active_split = idx
+            ed.focus = .Editor
+
+            if clicks == 2u8 {
+                let (w0, w1) = double_click_range(ed.buffers[bi], pos)
+                ed.mode = .Visual { anchor: w0 }
+                ed.visual_return_insert = was_insert || ed.visual_return_insert
+                ed.splits[idx].cursor = w1
+                update_desired_vcol_for(mut ed, idx, bi)
+                ms.drag = .TextWord { split_idx: idx, base_start: w0, base_end: w1, from_insert: ed.visual_return_insert }
+                return .Handled
+            }
+
+            if clicks >= 3u8 {
+                let cpos = clamp_pos(ed.buffers[bi], pos, false)
+                ed.mode = .VisualLine { anchor_line: cpos.line }
+                ed.visual_return_insert = was_insert || ed.visual_return_insert
+                ed.splits[idx].cursor = cpos
+                update_desired_vcol_for(mut ed, idx, bi)
+                ms.drag = .TextLine { split_idx: idx, anchor_line: cpos.line, from_insert: ed.visual_return_insert }
+                return .Handled
+            }
+
+            if ed.mode is Mode.Visual { .. } || ed.mode is Mode.VisualLine { .. } {
+                ed.mode = .Normal
+                ed.visual_return_insert = false
+            }
+            let stay_insert = ed.mode == Mode.Insert
+            let clamped = clamp_pos(ed.buffers[bi], pos, stay_insert)
+            ed.splits[idx].cursor = clamped
+            update_desired_vcol_for(mut ed, idx, bi)
+            ms.drag = .TextChar {
+                split_idx: idx,
+                anchor: clamp_pos(ed.buffers[bi], clamped, false),
+                from_insert: stay_insert,
+                moved: false,
+            }
+            .Handled
+        }
+    }
+}
+
+priv fn apply_text_drag(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f32) {
+    let body_h = workspace_body_h(ed, m)
+    let clamped_y = if y < TEXT_PAD_TOP {
+        TEXT_PAD_TOP
+    } else if y >= body_h {
+        if body_h > 1.0 { body_h - 1.0 } else { 0.0 }
+    } else {
+        y
+    }
+    match ms.drag {
+        .TextChar { split_idx, anchor, from_insert, moved } => {
+            let .Some(bi) = split_buffer_idx(ed, split_idx) else { return }
+            let .Some(pos) = screen_to_text_pos(ed, m, split_idx, x, clamped_y, false) else { return }
+            let cpos = clamp_pos(ed.buffers[bi], pos, false)
+            if moved || cpos != anchor {
+                ed.mode = .Visual { anchor }
+                ed.visual_return_insert = from_insert
+                ed.splits[split_idx].cursor = cpos
+                update_desired_vcol_for(mut ed, split_idx, bi)
+                ms.drag = .TextChar { split_idx, anchor, from_insert, moved: true }
+            }
+        }
+        .TextWord { split_idx, base_start, base_end, from_insert } => {
+            let .Some(bi) = split_buffer_idx(ed, split_idx) else { return }
+            let .Some(pos) = screen_to_text_pos(ed, m, split_idx, x, clamped_y, false) else { return }
+            let (w0, w1) = double_click_range(ed.buffers[bi], pos)
+            if pos_lt(w0, base_start) {
+                ed.mode = .Visual { anchor: base_end }
+                ed.splits[split_idx].cursor = w0
+            } else if pos_gt(w1, base_end) {
+                ed.mode = .Visual { anchor: base_start }
+                ed.splits[split_idx].cursor = w1
+            } else {
+                ed.mode = .Visual { anchor: base_start }
+                ed.splits[split_idx].cursor = base_end
+            }
+            ed.visual_return_insert = from_insert
+            update_desired_vcol_for(mut ed, split_idx, bi)
+        }
+        .TextLine { split_idx, anchor_line, from_insert } => {
+            let .Some(bi) = split_buffer_idx(ed, split_idx) else { return }
+            let .Some(pos) = screen_to_text_pos(ed, m, split_idx, x, clamped_y, false) else { return }
+            ed.mode = .VisualLine { anchor_line }
+            ed.visual_return_insert = from_insert
+            ed.splits[split_idx].cursor = clamp_pos(ed.buffers[bi], pos, false)
+            update_desired_vcol_for(mut ed, split_idx, bi)
+        }
+        _ => ()
+    }
+}
+
+pub fn mouse_move(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f32) -> (MouseRoute, bool) {
+    ms.x = x
+    ms.y = y
+    match ms.drag {
+        .Divider { id, start_x, start_sidebar_w, start_left_w, start_right_w, total_pair_w } => {
+            ms.hover_divider = .Some(id)
+            let dx = x - start_x
+            match id {
+                .Sidebar => {
+                    let next = start_sidebar_w.to_i64() + dx.to_i64()
+                    let clamped = if next < 160 { 160u64 } else if next > 520 { 520u64 } else { next.to_u64() }
+                    let changed = ed.config.sidebar_width != clamped
+                    ed.config.sidebar_width = clamped
+                    return (.Handled, changed)
+                }
+                .Split { idx } => {
+                    if idx + 1u64 < ed.splits.len() {
+                        let total_wt = start_left_w + start_right_w
+                        let dw = (dx / total_pair_w) * total_wt
+                        let min_wt = total_wt * 0.12
+                        let floor_wt = if min_wt > 0.2 { min_wt } else { 0.2 }
+                        let max_left = if total_wt > floor_wt { total_wt - floor_wt } else { floor_wt }
+                        let a0 = start_left_w + dw
+                        let a = if a0 < floor_wt { floor_wt } else if a0 > max_left { max_left } else { a0 }
+                        let b = total_wt - a
+                        ed.splits[idx].weight = a
+                        ed.splits[idx + 1u64].weight = b
+                        return (.Handled, true)
+                    }
+                    return (.Handled, false)
+                }
+            }
+        }
+        .TextChar { .. } | .TextWord { .. } | .TextLine { .. } => {
+            apply_text_drag(mut ed, m, mut ms, x, y)
+            return (.Handled, true)
+        }
+        .None => ()
+    }
+    let zone = hit_test_zone(ed, m, x, y)
+    let next_hover: Option<DividerId> = match zone {
+        .Divider { id } => .Some(id)
+        _ => .None
+    }
+    let hover_changed = ms.hover_divider != next_hover
+    ms.hover_divider = next_hover
+    match zone {
+        .Overlay | .StatusBar | .Sidebar => (.ForwardToScene, hover_changed)
+        _ => (.Handled, hover_changed)
+    }
+}
+
+pub fn mouse_up(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.Button, x: f32, y: f32) -> MouseRoute needs { std.sys.Env, std.sys.Fs } {
+    let _ = button
+    ms.x = x
+    ms.y = y
+    let was_drag = ms.drag
+    ms.drag = .None
+    match was_drag {
+        .Divider { id, .. } => {
+            if id == DividerId.Sidebar {
+                if (try save_config(ed.config)) is .Err(_) {
+                    editor_set_status(mut ed, "Failed to save config.toml", true)
+                }
+            }
+            .Handled
+        }
+        .TextChar { .. } | .TextWord { .. } | .TextLine { .. } => .Handled
+        .None => {
+            match hit_test_zone(ed, m, x, y) {
+                .Overlay | .StatusBar | .Sidebar => .ForwardToScene
+                _ => .Handled
+            }
+        }
+    }
+}
+
+pub fn mouse_cancel(mut ms: MouseState) {
+    ms.drag = .None
+    ms.hover_divider = .None
+}
+
+pub fn mouse_tick_autoscroll(mut ed: Editor, m: Metrics, mut ms: MouseState, now_ns: u64) -> bool {
+    let split_idx_opt: Option<u64> = match ms.drag {
+        .TextChar { split_idx, .. } => .Some(split_idx)
+        .TextWord { split_idx, .. } => .Some(split_idx)
+        .TextLine { split_idx, .. } => .Some(split_idx)
+        _ => .None
+    }
+    let .Some(split_idx) = split_idx_opt else { return false }
+    if now_ns < ms.last_autoscroll_ns + MOUSE_AUTOSCROLL_NS { return false }
+    let body_h = workspace_body_h(ed, m)
+    let dir: i64 = if ms.y < TEXT_PAD_TOP {
+        -1
+    } else if ms.y > body_h - 4.0 {
+        1
+    } else {
+        0
+    }
+    if dir == 0 { return false }
+    let .Some(bi) = split_buffer_idx(ed, split_idx) else { return false }
+    let cols = if ed.splits[split_idx].last_cols < 8u64 { 80u64 } else { ed.splits[split_idx].last_cols }
+    let vrows = build_visual_rows(ed.buffers[bi].lines.view_of(), cols, ed.config.soft_wrap)
+    let max_scroll = if vrows.len() > 0u64 { vrows.len() - 1u64 } else { 0u64 }
+    let cur_scroll = ed.splits[split_idx].scroll_vrow.to_i64()
+    let next_i = cur_scroll + dir
+    let next_scroll = if next_i < 0 {
+        0u64
+    } else if next_i.to_u64() > max_scroll {
+        max_scroll
+    } else {
+        next_i.to_u64()
+    }
+    if next_scroll == ed.splits[split_idx].scroll_vrow { return false }
+    ms.last_autoscroll_ns = now_ns
+    ed.splits[split_idx].scroll_vrow = next_scroll
+    apply_text_drag(mut ed, m, mut ms, ms.x, ms.y)
+    true
+}
+
+priv fn scroll_text_split(mut ed: Editor, split_idx: u64, delta_rows: i64) -> bool {
+    if delta_rows == 0 { return false }
+    let .Some(bi) = split_buffer_idx(ed, split_idx) else { return false }
+    let cols = if ed.splits[split_idx].last_cols < 8u64 { 80u64 } else { ed.splits[split_idx].last_cols }
+    let vis_rows = if ed.splits[split_idx].last_rows < 1u64 { 1u64 } else { ed.splits[split_idx].last_rows }
+    let vrows = build_visual_rows(ed.buffers[bi].lines.view_of(), cols, ed.config.soft_wrap)
+    let max_scroll = if vrows.len() > 0u64 { vrows.len() - 1u64 } else { 0u64 }
+    let next_i = ed.splits[split_idx].scroll_vrow.to_i64() + delta_rows
+    let new_scroll = if next_i < 0 {
+        0u64
+    } else if next_i.to_u64() > max_scroll {
+        max_scroll
+    } else {
+        next_i.to_u64()
+    }
+    let old_scroll = ed.splits[split_idx].scroll_vrow
+    ed.splits[split_idx].scroll_vrow = new_scroll
+    let (cur_vr, _) = pos_to_visual(vrows.view_of(), ed.splits[split_idx].cursor)
+    let is_insert = split_idx == ed.active_split && ed.mode == Mode.Insert
+    let desired = ed.splits[split_idx].desired_vcol
+    if cur_vr < new_scroll {
+        let clamped = pos_on_visual_row(vrows.view_of(), new_scroll, desired, is_insert)
+        ed.splits[split_idx].cursor = clamp_pos(ed.buffers[bi], clamped, is_insert)
+    } else if cur_vr >= new_scroll + vis_rows {
+        let bottom = new_scroll + vis_rows - 1u64
+        let clamped = pos_on_visual_row(vrows.view_of(), bottom, desired, is_insert)
+        ed.splits[split_idx].cursor = clamp_pos(ed.buffers[bi], clamped, is_insert)
+    }
+    new_scroll != old_scroll
+}
+
+priv fn scroll_sidebar(mut ed: Editor, delta_rows: i64) -> bool {
+    if delta_rows == 0 || ed.tree.entries.is_empty() { return false }
+    let vis = if ed.tree.last_rows < 1u64 { 1u64 } else { ed.tree.last_rows }
+    let max_scroll = if ed.tree.entries.len() > vis { ed.tree.entries.len() - vis } else { 0u64 }
+    let next_i = ed.tree.scroll.to_i64() + delta_rows
+    let new_scroll = if next_i < 0 {
+        0u64
+    } else if next_i.to_u64() > max_scroll {
+        max_scroll
+    } else {
+        next_i.to_u64()
+    }
+    let old_scroll = ed.tree.scroll
+    ed.tree.scroll = new_scroll
+    if ed.tree.selected < new_scroll {
+        ed.tree.selected = new_scroll
+    } else if ed.tree.selected >= new_scroll + vis {
+        let cap = new_scroll + vis - 1u64
+        ed.tree.selected = if cap < ed.tree.entries.len() { cap } else { ed.tree.entries.len() - 1u64 }
+    }
+    new_scroll != old_scroll
+}
+
+pub fn mouse_wheel(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f32, dy: f32, precise: bool) -> bool {
+    ms.x = x
+    ms.y = y
+    if dy == 0.0 { return false }
+    let step: i64 = if precise {
+        let unit = if m.cell_h > 4.0 { m.cell_h * 0.5 } else { 10.0 }
+        ms.scroll_accum_y += dy / unit
+        let whole = ms.scroll_accum_y.to_i64()
+        if whole != 0 {
+            ms.scroll_accum_y -= whole.to_f32()
+        }
+        whole
+    } else {
+        ms.scroll_accum_y = 0.0
+        if dy > 0.0 { MOUSE_SCROLL_VER } else { -MOUSE_SCROLL_VER }
+    }
+    if step == 0 { return false }
+    if ed.focus == Focus.Picker {
+        if ed.picker.items.is_empty() { return false }
+        let dir: i64 = if step > 0 { 1 } else { -1 }
+        let next_i = ed.picker.selected.to_i64() + dir
+        let max_idx = ed.picker.items.len() - 1u64
+        let next = if next_i < 0 { 0u64 } else if next_i.to_u64() > max_idx { max_idx } else { next_i.to_u64() }
+        let changed = next != ed.picker.selected
+        ed.picker.selected = next
+        return changed
+    }
+    if ed.focus == Focus.Config {
+        return false
+    }
+    match hit_test_zone(ed, m, x, y) {
+        .Sidebar => scroll_sidebar(mut ed, step)
+        .SplitText { idx, .. } => scroll_text_split(mut ed, idx, step)
+        .SplitImage { idx } => {
+            if idx < ed.splits.len() {
+                if ed.splits[idx].content is SplitContent.Image { image_idx } {
+                    if image_idx < ed.images.len() {
+                        let cur = ed.images[image_idx].zoom
+                        let nxt = if dy < 0.0 { cur * 1.15 } else { cur * 0.87 }
+                        let clamped = if nxt < 0.25 { 0.25 } else if nxt > 4.0 { 4.0 } else { nxt }
+                        ed.images[image_idx].zoom = clamped
+                        return clamped != cur
+                    }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}

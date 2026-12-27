@@ -34,6 +34,8 @@ pub struct Editor {
     pub next_buffer_id: u64 = 2u64,
     pub next_split_id: u64 = 2u64,
     pub mode: Mode = .Normal,
+    pub visual_return_insert: bool = false,
+    pub hover_divider: Option<DividerId> = .None,
     pub focus: Focus = .Editor,
     pub pending: PendingOp = .None,
     pub count_buf: u64 = 0u64,
@@ -520,15 +522,6 @@ pub fn editor_apply_ui_msg(mut ed: Editor, msg: Msg) needs { std.sys.Env, std.sy
                 }
             }
         }
-        .ClickSplit { id } => {
-            for i in 0u64..ed.splits.len() {
-                if ed.splits[i].id == id {
-                    ed.active_split = i
-                    ed.focus = .Editor
-                    break
-                }
-            }
-        }
         .ClickPickerItem { idx } => {
             editor_open_picker_item(mut ed, idx, false)
         }
@@ -561,21 +554,6 @@ pub fn editor_apply_ui_msg(mut ed: Editor, msg: Msg) needs { std.sys.Env, std.sy
             ed.tree.visible = !ed.tree.visible
             if !ed.tree.visible && ed.focus == Focus.Tree {
                 ed.focus = .Editor
-            }
-        }
-        .DragSidebar { dx } => {
-            let next = ed.config.sidebar_width.to_i64() + dx.to_i64()
-            ed.config.sidebar_width = if next < 160 { 160u64 } else if next > 520 { 520u64 } else { next.to_u64() }
-        }
-        .DragSplit { idx, dx } => {
-            if idx + 1u64 < ed.splits.len() {
-                let step = dx / 300.0
-                let a = ed.splits[idx].weight + step
-                let b = ed.splits[idx + 1u64].weight - step
-                if a >= 0.2 && b >= 0.2 {
-                    ed.splits[idx].weight = a
-                    ed.splits[idx + 1u64].weight = b
-                }
             }
         }
     }
