@@ -1,0 +1,20 @@
+# Bim a GUI vim-like editor, built for ux, memory efficiency, and speed with Blood.
+
+- Vim keybinds, modes.
+- Nvimtree like sidebar, with file operations support.
+- Image viewing (PNG, JPEG, WebP, animated GIF, BMP, SVG).
+- Fuzzy seach for greping the cwd, finding files, and open buffers.
+- Space leader keybinds: `e` file tree, `o` find files, `g` live grep, `f` grep word under cursor, `b` open buffers, `s`/`S` save / save all, `q`/`Q` quit all / close split or buffer, `h` clear search highlight.
+- Basic ex commands: `:e`, `:w`/`:W`, `:q`/`:Q`, `:wq`, `:qa`/`:qall` (with `!`), and `:vsp` splits.
+- Word-boundary soft wrap with `j`/`k` moving by visual line, relative + absolute line numbers, 2-space soft tabs, smart-case literal search + `*` word search, and no swap/backup files.
+- Sidebar and fuzzy finder show dotfiles while optionally respecting `.gitignore` (ignoring `.git/` and `node_modules/`).
+- Syntax highlighting prioritizing Markdown/prose, configs, and common code languages.
+- Git gutter signs and minimal flat chrome: Jellybeans dark palette, hidden command line when idle, and a background-matched statusline showing mode, filename + dirty flag, git branch + `+`/`~`/`-` counts, filetype, and scroll percentage.
+- Skip LSP, autocomplete, snippets, macros, named registers/marks, tabs, and complex ex commands (`:s`, `:g`, `:!`).
+- Config UI backed by a config file.
+- Default theme is Jellybeans, code uses jetbrain mono, chrome uses figtree. (we will add more themes and fonts).
+
+## Reference
+
+- Blood lang https://blood-lang.org/
+- My local nvim config.
