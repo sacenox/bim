@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Bim
+Comment=Vim-like GUI editor built with Blood
+Exec=bim %F
+Icon=bim
+Terminal=false
+Categories=Utility;TextEditor;
+MimeType=text/plain;
+StartupWMClass=bim
