@@ -102,6 +102,53 @@ pub fn slice_chars(s: str, c0: u64, c1: u64) -> str {
     out
 }
 
+pub fn split_inline_lines(text: str) -> Vec<str> {
+    if text.is_empty() { return [""] }
+    let out: Vec<str> = []
+    let start = 0u64
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        if text.byte(i) == '\n' {
+            let end = if i > start && text.byte(i - 1u64) == '\r' { i - 1u64 } else { i }
+            let seg = ""
+            seg.push(text[start..end])
+            out.push(move seg)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let end = if n > start && text.byte(n - 1u64) == '\r' { n - 1u64 } else { n }
+    let tail = ""
+    tail.push(text[start..end])
+    out.push(move tail)
+    out
+}
+
+pub fn sanitize_single_line(text: str) -> str {
+    let n = text.len()
+    while n > 0u64 && (text.byte(n - 1u64) == '\n' || text.byte(n - 1u64) == '\r') {
+        n -= 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == '\r' {
+            if i + 1u64 < n && text.byte(i + 1u64) == '\n' {
+                i += 1u64
+            }
+            out.push_byte(' ')
+        } else if b == '\n' || b == '\t' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    bytes_to_str_lossless(out)
+}
+
 pub fn split_lines_preserve(text: str) -> Vec<str> {
     if text.is_empty() { return [""] }
     let out: Vec<str> = []
@@ -311,7 +358,7 @@ pub fn insert_str(mut b: Buffer, pos: Pos, text: str) -> Pos {
     left.push(cur[0u64..split_b])
     let right = ""
     right.push(cur[split_b..cur.len()])
-    let parts = split_lines_preserve(text)
+    let parts = split_inline_lines(text)
     if parts.len() == 1u64 {
         let added_chars = char_count(parts[0u64])
         let merged = left
@@ -560,6 +607,36 @@ pub fn delete_range(mut b: Buffer, a: Pos, c: Pos, inclusive: bool) -> (str, Pos
     b.lines = next_lines
     mark_edited(mut b)
     (yanked, clamp_pos(b, p0, false))
+}
+
+pub fn replace_lines(mut b: Buffer, l0: u64, l1: u64, text: str) -> Pos {
+    let n = b.lines.len()
+    if n == 0u64 {
+        b.lines = split_lines_preserve(text)
+        mark_edited(mut b)
+        return Pos { line: 0u64, col: first_non_blank(b.lines[0u64]) }
+    }
+    let start = if l0 >= n { n - 1u64 } else { l0 }
+    let end = if l1 >= n { n - 1u64 } else { l1 }
+    let lo = if start <= end { start } else { end }
+    let hi = if start <= end { end } else { start }
+    let parts = split_lines_preserve(text)
+    let next_lines: Vec<str> = []
+    for i in 0u64..lo {
+        next_lines.push(b.lines[i].clone())
+    }
+    for k in 0u64..parts.len() {
+        next_lines.push(parts[k].clone())
+    }
+    for i in (hi + 1u64)..n {
+        next_lines.push(b.lines[i].clone())
+    }
+    if next_lines.is_empty() {
+        next_lines.push("")
+    }
+    b.lines = next_lines
+    mark_edited(mut b)
+    Pos { line: lo, col: first_non_blank(b.lines[lo]) }
 }
 
 pub fn insert_lines_after(mut b: Buffer, line: u64, text: str) -> Pos {

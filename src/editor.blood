@@ -44,7 +44,7 @@ pub struct Editor {
     pub register_text: str = "",
     pub register_kind: RegisterKind = .Charwise,
     pub clipboard_out: Option<str> = .None,
-    pub clipboard_in: str = "",
+    pub clipboard_in: Option<str> = .None,
     pub search_query: str = "",
     pub search_highlight: bool = false,
     pub cmdline: str = "",
@@ -103,6 +103,33 @@ pub fn editor_active_image_idx(ed: Editor) -> Option<u64> {
 pub fn editor_set_status(mut ed: Editor, msg: str, is_error: bool) {
     ed.status_msg = msg.clone()
     ed.status_is_error = is_error
+}
+
+pub fn editor_set_yank(mut ed: Editor, text: str, kind: RegisterKind) {
+    ed.register_text = text.clone()
+    ed.register_kind = kind
+    if !text.is_empty() {
+        ed.clipboard_out = .Some(text.clone())
+        ed.clipboard_in = .Some(text.clone())
+    }
+}
+
+pub fn editor_paste_payload(ed: Editor, force_charwise: bool) -> Option<PastePayload> {
+    if ed.clipboard_in is .Some(clip) {
+        if !clip.is_empty() {
+            let kind = if !force_charwise && clip == ed.register_text && ed.register_kind == RegisterKind.Linewise {
+                RegisterKind.Linewise
+            } else {
+                RegisterKind.Charwise
+            }
+            return .Some(PastePayload { text: clip.clone(), kind })
+        }
+    }
+    if !ed.register_text.is_empty() {
+        let kind = if force_charwise { RegisterKind.Charwise } else { ed.register_kind }
+        return .Some(PastePayload { text: ed.register_text.clone(), kind })
+    }
+    .None
 }
 
 pub fn editor_resolve_path(cwd: str, raw: str) -> str {

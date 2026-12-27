@@ -180,6 +180,7 @@ pub enum PendingOp {
     Delete,
     Change,
     Yank,
+    Register,
     Leader,
     Window,
     Go,
@@ -200,6 +201,12 @@ pub struct LastFind {
 pub enum RegisterKind {
     Charwise,
     Linewise,
+}
+
+@derive(Eq, Show)
+pub struct PastePayload {
+    pub text: str,
+    pub kind: RegisterKind,
 }
 
 @derive(Copy, Eq, Show)

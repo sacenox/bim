@@ -13,9 +13,110 @@ priv fn take_count(mut ed: Editor) -> u64 {
 }
 
 priv fn set_yank(mut ed: Editor, text: str, kind: RegisterKind) {
-    ed.register_text = text.clone()
-    ed.register_kind = kind
-    ed.clipboard_out = .Some(text.clone())
+    editor_set_yank(mut ed, text, kind)
+}
+
+priv fn key_is_char(key: ui.KeyIn, want: u32) -> bool {
+    match key {
+        .Char { ch } => ch == want
+        _ => false
+    }
+}
+
+priv fn is_copy_shortcut(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    (mods.cmd && key_is_char(key, 'c'))
+        || ((mods.cmd || mods.ctrl) && key == ui.KeyIn.Insert)
+}
+
+priv fn is_cut_shortcut(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    (mods.cmd && key_is_char(key, 'x'))
+        || (mods.shift && key == ui.KeyIn.Delete)
+}
+
+priv fn is_paste_shortcut(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    (mods.cmd && key_is_char(key, 'v'))
+        || (mods.shift && key == ui.KeyIn.Insert)
+}
+
+pub fn key_needs_clipboard_read(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if is_paste_shortcut(key, mods) { return true }
+    if !mods.cmd && !mods.ctrl && !mods.opt {
+        if key_is_char(key, 'p') || key_is_char(key, 'P') {
+            return true
+        }
+    }
+    false
+}
+
+priv fn paste_single_line(ed: Editor) -> Option<str> {
+    let .Some(payload) = editor_paste_payload(ed, true) else { return .None }
+    let clean = sanitize_single_line(payload.text)
+    if clean.is_empty() { return .None }
+    .Some(clean)
+}
+
+priv fn paste_normal(mut ed: Editor, bi: u64, after: bool, force_charwise: bool) needs { std.sys.Fs } {
+    let .Some(payload) = editor_paste_payload(ed, force_charwise) else { return }
+    if payload.text.is_empty() { return }
+    let sp = ed.active_split
+    let cur = ed.splits[sp].cursor
+    push_undo(mut ed.buffers[bi], cur)
+    if payload.kind == RegisterKind.Linewise {
+        ed.splits[sp].cursor = if after {
+            insert_lines_after(mut ed.buffers[bi], cur.line, payload.text)
+        } else {
+            insert_lines_before(mut ed.buffers[bi], cur.line, payload.text)
+        }
+    } else {
+        let at = if after {
+            let len = char_count(ed.buffers[bi].lines[cur.line])
+            Pos { line: cur.line, col: if len == 0u64 { 0u64 } else { cur.col + 1u64 } }
+        } else {
+            cur
+        }
+        let end = insert_str(mut ed.buffers[bi], at, payload.text)
+        let col = if end.col > 0u64 { end.col - 1u64 } else { 0u64 }
+        ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], Pos { line: end.line, col }, false)
+    }
+    sync_desired_vcol(mut ed, bi)
+    editor_ensure_cursor_visible(mut ed)
+    editor_refresh_active_git(mut ed)
+}
+
+priv fn paste_over_visual(mut ed: Editor, bi: u64, force_charwise: bool) needs { std.sys.Fs } {
+    let .Some(payload) = editor_paste_payload(ed, force_charwise) else { return }
+    if payload.text.is_empty() { return }
+    let sp = ed.active_split
+    let cur = ed.splits[sp].cursor
+    let ret_insert = ed.visual_return_insert
+    match ed.mode {
+        .Visual { anchor } => {
+            let (p0, _) = order_pos(anchor, cur)
+            push_undo(mut ed.buffers[bi], cur)
+            let (_, _) = delete_range(mut ed.buffers[bi], anchor, cur, true)
+            let end = insert_str(mut ed.buffers[bi], p0, payload.text)
+            exit_visual_mode(mut ed)
+            if ret_insert {
+                ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], end, true)
+            } else {
+                let col = if end.col > 0u64 { end.col - 1u64 } else { 0u64 }
+                ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], Pos { line: end.line, col }, false)
+            }
+            sync_desired_vcol(mut ed, bi)
+            editor_ensure_cursor_visible(mut ed)
+            editor_refresh_active_git(mut ed)
+        }
+        .VisualLine { anchor_line } => {
+            push_undo(mut ed.buffers[bi], cur)
+            let next = replace_lines(mut ed.buffers[bi], anchor_line, cur.line, payload.text)
+            exit_visual_mode(mut ed)
+            ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], next, ret_insert)
+            sync_desired_vcol(mut ed, bi)
+            editor_ensure_cursor_visible(mut ed)
+            editor_refresh_active_git(mut ed)
+        }
+        _ => ()
+    }
 }
 
 priv fn handle_config_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Env, std.sys.Fs } {
@@ -50,6 +151,21 @@ priv fn refresh_picker_query(mut ed: Editor) needs { std.sys.Fs } {
 }
 
 priv fn handle_picker_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs } {
+    if (mods.cmd && mods.shift && key_is_char(key, 'v')) || (mods.shift && key == ui.KeyIn.Insert) {
+        if paste_single_line(ed) is .Some(txt) {
+            ed.picker.query.push(txt)
+            refresh_picker_query(mut ed)
+        }
+        return
+    }
+    if (mods.cmd && mods.shift && key_is_char(key, 'c')) || ((mods.cmd || mods.ctrl) && key == ui.KeyIn.Insert) {
+        if !ed.picker.query.is_empty() {
+            set_yank(mut ed, ed.picker.query, .Charwise)
+        } else if ed.picker.selected < ed.picker.items.len() {
+            set_yank(mut ed, ed.picker.items[ed.picker.selected].path, .Charwise)
+        }
+        return
+    }
     if mods.ctrl || mods.cmd {
         match key {
             .Char { ch } => {
@@ -98,6 +214,18 @@ priv fn handle_picker_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
 
 priv fn handle_tree_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs } {
     if ed.tree.prompt_kind != TreePromptKind.None {
+        if is_paste_shortcut(key, mods) {
+            if paste_single_line(ed) is .Some(txt) {
+                ed.tree.prompt_input.push(txt)
+            }
+            return
+        }
+        if (mods.cmd && mods.shift && key_is_char(key, 'c')) || ((mods.cmd || mods.ctrl) && key == ui.KeyIn.Insert) {
+            if !ed.tree.prompt_input.is_empty() {
+                set_yank(mut ed, ed.tree.prompt_input, .Charwise)
+            }
+            return
+        }
         match key {
             .Escape => {
                 ed.tree.prompt_kind = .None
@@ -733,9 +861,39 @@ priv fn handle_insert_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods,
         }
         return
     }
+    if is_paste_shortcut(key, mods) {
+        if editor_paste_payload(ed, true) is .Some(payload) {
+            if !payload.text.is_empty() {
+                push_undo(mut ed.buffers[bi], ed.splits[sp].cursor)
+                ed.splits[sp].cursor = insert_str(mut ed.buffers[bi], ed.splits[sp].cursor, payload.text)
+                sync_desired_vcol(mut ed, bi)
+                editor_ensure_cursor_visible(mut ed)
+                editor_refresh_active_git(mut ed)
+            }
+        }
+        return
+    }
+    if (mods.cmd && mods.shift && key_is_char(key, 'c')) || ((mods.cmd || mods.ctrl) && key == ui.KeyIn.Insert) {
+        let cur = ed.splits[sp].cursor
+        set_yank(mut ed, extract_lines(ed.buffers[bi], cur.line, cur.line), .Linewise)
+        editor_set_status(mut ed, "Copied line", false)
+        return
+    }
+    if (mods.cmd && mods.shift && key_is_char(key, 'x')) || (mods.shift && key == ui.KeyIn.Delete) {
+        let cur = ed.splits[sp].cursor
+        push_undo(mut ed.buffers[bi], cur)
+        let (y, next) = delete_lines(mut ed.buffers[bi], cur.line, cur.line)
+        set_yank(mut ed, y, .Linewise)
+        ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], next, true)
+        sync_desired_vcol(mut ed, bi)
+        editor_ensure_cursor_visible(mut ed)
+        editor_refresh_active_git(mut ed)
+        editor_set_status(mut ed, "Cut line", false)
+        return
+    }
     if mods.ctrl || mods.cmd {
         if key is ui.KeyIn.Char { ch } {
-            if ch == 'c' || ch == '[' {
+            if (ch == 'c' && !mods.shift) || ch == '[' {
                 ed.mode = .Normal
                 let c = ed.splits[sp].cursor
                 ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], Pos { line: c.line, col: if c.col > 0u64 { c.col - 1u64 } else { 0u64 } }, false)
@@ -811,6 +969,65 @@ priv fn exit_visual_mode(mut ed: Editor) {
 
 priv fn handle_visual_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs } {
     let sp = ed.active_split
+    if ed.pending == PendingOp.Register {
+        ed.pending = .None
+        if key is ui.KeyIn.Char { ch } {
+            if ch == '+' || ch == '*' || ch == '"' { return }
+        }
+        return
+    }
+    if is_copy_shortcut(key, mods) {
+        let cur = ed.splits[sp].cursor
+        match ed.mode {
+            .Visual { anchor } => {
+                set_yank(mut ed, extract_range(ed.buffers[bi], anchor, cur, true), .Charwise)
+                editor_set_status(mut ed, "Copied", false)
+                exit_visual_mode(mut ed)
+            }
+            .VisualLine { anchor_line } => {
+                set_yank(mut ed, extract_lines(ed.buffers[bi], anchor_line, cur.line), .Linewise)
+                editor_set_status(mut ed, "Copied", false)
+                exit_visual_mode(mut ed)
+            }
+            _ => ()
+        }
+        sync_desired_vcol(mut ed, bi)
+        editor_ensure_cursor_visible(mut ed)
+        return
+    }
+    if is_cut_shortcut(key, mods) {
+        let cur = ed.splits[sp].cursor
+        match ed.mode {
+            .Visual { anchor } => {
+                push_undo(mut ed.buffers[bi], cur)
+                let (y, next) = delete_range(mut ed.buffers[bi], anchor, cur, true)
+                set_yank(mut ed, y, .Charwise)
+                let ret_insert = ed.visual_return_insert
+                exit_visual_mode(mut ed)
+                ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], next, ret_insert)
+                editor_set_status(mut ed, "Cut", false)
+                editor_refresh_active_git(mut ed)
+            }
+            .VisualLine { anchor_line } => {
+                push_undo(mut ed.buffers[bi], cur)
+                let (y, next) = delete_lines(mut ed.buffers[bi], anchor_line, cur.line)
+                set_yank(mut ed, y, .Linewise)
+                let ret_insert = ed.visual_return_insert
+                exit_visual_mode(mut ed)
+                ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], next, ret_insert)
+                editor_set_status(mut ed, "Cut", false)
+                editor_refresh_active_git(mut ed)
+            }
+            _ => ()
+        }
+        sync_desired_vcol(mut ed, bi)
+        editor_ensure_cursor_visible(mut ed)
+        return
+    }
+    if is_paste_shortcut(key, mods) {
+        paste_over_visual(mut ed, bi, true)
+        return
+    }
     if mods.ctrl || mods.cmd {
         if key is ui.KeyIn.Char { ch } {
             let half = if ed.splits[sp].last_rows > 2u64 { ed.splits[sp].last_rows / 2u64 } else { 10u64 }
@@ -825,6 +1042,14 @@ priv fn handle_visual_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods)
         return
     }
     if key is ui.KeyIn.Char { ch } {
+        if ch == '"' {
+            ed.pending = .Register
+            return
+        }
+        if ch == 'p' || ch == 'P' {
+            paste_over_visual(mut ed, bi, false)
+            return
+        }
         if ch == 'v' && ed.mode is Mode.Visual { .. } {
             exit_visual_mode(mut ed)
             return
@@ -1003,8 +1228,44 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
                 }
                 return
             }
+            .Register => {
+                if key is ui.KeyIn.Char { ch } {
+                    if ch == '+' || ch == '*' || ch == '"' { return }
+                }
+                ed.count_buf = 0u64
+                return
+            }
             .None => ()
         }
+    }
+    if is_copy_shortcut(key, mods) {
+        if editor_active_buffer_idx(ed) is .Some(bi) {
+            let cur = ed.splits[ed.active_split].cursor
+            set_yank(mut ed, extract_lines(ed.buffers[bi], cur.line, cur.line), .Linewise)
+            editor_set_status(mut ed, "Copied line", false)
+        }
+        return
+    }
+    if is_cut_shortcut(key, mods) {
+        if editor_active_buffer_idx(ed) is .Some(bi) {
+            let sp = ed.active_split
+            let cur = ed.splits[sp].cursor
+            push_undo(mut ed.buffers[bi], cur)
+            let (y, next) = delete_lines(mut ed.buffers[bi], cur.line, cur.line)
+            set_yank(mut ed, y, .Linewise)
+            ed.splits[sp].cursor = next
+            sync_desired_vcol(mut ed, bi)
+            editor_ensure_cursor_visible(mut ed)
+            editor_refresh_active_git(mut ed)
+            editor_set_status(mut ed, "Cut line", false)
+        }
+        return
+    }
+    if is_paste_shortcut(key, mods) {
+        if editor_active_buffer_idx(ed) is .Some(bi) {
+            paste_normal(mut ed, bi, true, false)
+        }
+        return
     }
     if mods.ctrl || mods.cmd {
         if key is ui.KeyIn.Char { ch } {
@@ -1193,30 +1454,11 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
         } else if ch == '<' {
             ed.pending = .Dedent
             ed.count_buf = if count > 1u64 { count } else { 0u64 }
+        } else if ch == '"' {
+            ed.pending = .Register
+            ed.count_buf = if count > 1u64 { count } else { 0u64 }
         } else if ch == 'p' || ch == 'P' {
-            let text = if !ed.register_text.is_empty() { ed.register_text.clone() } else { ed.clipboard_in.clone() }
-            if !text.is_empty() {
-                push_undo(mut ed.buffers[bi], cur)
-                if ed.register_kind == RegisterKind.Linewise {
-                    ed.splits[sp].cursor = if ch == 'p' {
-                        insert_lines_after(mut ed.buffers[bi], cur.line, text)
-                    } else {
-                        insert_lines_before(mut ed.buffers[bi], cur.line, text)
-                    }
-                } else {
-                    let at = if ch == 'p' {
-                        let len = char_count(ed.buffers[bi].lines[cur.line])
-                        Pos { line: cur.line, col: if len == 0u64 { 0u64 } else { cur.col + 1u64 } }
-                    } else {
-                        cur
-                    }
-                    let end = insert_str(mut ed.buffers[bi], at, text)
-                    ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], Pos { line: end.line, col: if end.col > 0u64 { end.col - 1u64 } else { 0u64 } }, false)
-                }
-                sync_desired_vcol(mut ed, bi)
-                editor_ensure_cursor_visible(mut ed)
-                editor_refresh_active_git(mut ed)
-            }
+            paste_normal(mut ed, bi, ch == 'p', false)
         } else if ch == 'u' {
             if buffer_undo(mut ed.buffers[bi], cur) is .Some(pos) {
                 ed.splits[sp].cursor = pos
@@ -1271,6 +1513,23 @@ pub fn handle_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods, commit_text: Opt
     }
     match ed.mode {
         .Command => {
+            if is_paste_shortcut(key, mods) {
+                if paste_single_line(ed) is .Some(txt) {
+                    ed.cmdline.push(txt)
+                }
+                return
+            }
+            if (mods.cmd && mods.shift && key_is_char(key, 'c')) || ((mods.cmd || mods.ctrl) && key == ui.KeyIn.Insert) {
+                if !ed.cmdline.is_empty() {
+                    set_yank(mut ed, ed.cmdline, .Charwise)
+                }
+                return
+            }
+            if (mods.ctrl || mods.cmd) && !mods.shift && key_is_char(key, 'c') {
+                ed.mode = .Normal
+                ed.cmdline = ""
+                return
+            }
             match key {
                 .Escape => {
                     ed.mode = .Normal
@@ -1297,6 +1556,25 @@ pub fn handle_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods, commit_text: Opt
             }
         }
         .Search => {
+            if is_paste_shortcut(key, mods) {
+                if paste_single_line(ed) is .Some(txt) {
+                    ed.cmdline.push(txt)
+                    ed.search_query = ed.cmdline.clone()
+                    ed.search_highlight = !ed.search_query.is_empty()
+                }
+                return
+            }
+            if (mods.cmd && mods.shift && key_is_char(key, 'c')) || ((mods.cmd || mods.ctrl) && key == ui.KeyIn.Insert) {
+                if !ed.cmdline.is_empty() {
+                    set_yank(mut ed, ed.cmdline, .Charwise)
+                }
+                return
+            }
+            if (mods.ctrl || mods.cmd) && !mods.shift && key_is_char(key, 'c') {
+                ed.mode = .Normal
+                ed.cmdline = ""
+                return
+            }
             match key {
                 .Escape => {
                     ed.mode = .Normal

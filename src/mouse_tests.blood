@@ -224,7 +224,7 @@ test "mouse middle paste right popup_setpos and cmdline guard" {
         update_split_geometry(mut ed, m)
         let ms = MouseState {}
 
-        ed.clipboard_in = "XYZ"
+        ed.clipboard_in = .Some("XYZ")
         let (x2, y0) = cell_xy(ed, m, 0u64, 0u64, 2u64)
         let _ = mouse_down(mut ed, m, mut ms, .Middle, ui.Mods {}, x2, y0, 100u64)
         assert(ed.buffers[0u64].lines[0u64] == "seXYZcond line")

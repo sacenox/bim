@@ -148,6 +148,13 @@ priv fn merge_mods(base: ui.Mods, ev_m: ui.Mods) -> ui.Mods {
     }
 }
 
+priv fn flush_clipboard_out(sh: ui.Window, mut ed: Editor) needs { ui.WindowHost } {
+    if ed.clipboard_out is .Some(clip) {
+        let _ = sh.clipboard_write(clip)
+        ed.clipboard_out = .None
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, ui.WindowHost } {
         let init_w: f32 = 1280.0
@@ -284,12 +291,12 @@ pub fn main() -> u8 {
                             let button = ui.engine.button_from_mods(ev.mods)
                             let mods = merge_mods(mouse.mods, ui.engine.mac_mods(ev.mods))
                             if button == ui.Button.Middle {
-                                if sh.clipboard_read() is .Some(clip) {
-                                    app.ed.clipboard_in = clip
-                                }
+                                flush_clipboard_out(sh, mut app.ed)
+                                app.ed.clipboard_in = sh.clipboard_read()
                             }
                             let t_ns = if ev.t_ns > 0u64 { ev.t_ns } else { std.perf.now_ns() }
                             let route = mouse_down(mut app.ed, app.m, mut mouse, button, mods, x, y, t_ns)
+                            flush_clipboard_out(sh, mut app.ed)
                             app.ed.hover_divider = mouse.hover_divider
                             if route == MouseRoute.ForwardToScene {
                                 scene.input_with(mut app, inp, draw_bim, on_bim_live)
@@ -314,14 +321,12 @@ pub fn main() -> u8 {
                         }
                         .Key { key, mods } => {
                             mouse.mods = mods
-                            if key is ui.KeyIn.Char { ch } {
-                                if ch == 'p' || ch == 'P' {
-                                    if sh.clipboard_read() is .Some(clip) {
-                                        app.ed.clipboard_in = clip
-                                    }
-                                }
+                            if key_needs_clipboard_read(key, mods) {
+                                flush_clipboard_out(sh, mut app.ed)
+                                app.ed.clipboard_in = sh.clipboard_read()
                             }
                             handle_key(mut app.ed, key, mods, .None)
+                            flush_clipboard_out(sh, mut app.ed)
                             let _ = sh.set_cursor(pointer_cursor_for(app.ed, app.m, mouse))
                             dirty = true
                         }
@@ -348,10 +353,7 @@ pub fn main() -> u8 {
                 }
             }
 
-            if app.ed.clipboard_out is .Some(clip) {
-                let _ = sh.clipboard_write(clip)
-                app.ed.clipboard_out = .None
-            }
+            flush_clipboard_out(sh, mut app.ed)
 
             if !app.ed.icons.uploaded || app.ed.icons.theme_id != app.ed.theme.id {
                 sync_icon_atlas(mut app.ed.icons, app.ed.theme.id, mut sh)

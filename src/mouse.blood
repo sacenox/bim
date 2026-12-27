@@ -345,27 +345,30 @@ priv fn register_click_count(mut ms: MouseState, split_idx: u64, button: ui.Butt
 }
 
 priv fn middle_paste_in_split(mut ed: Editor, split_idx: u64, bi: u64, clicked_pos: Pos) needs { std.sys.Fs } {
+    let pre_clip = ed.clipboard_in.clone()
     if ed.mode is Mode.Visual { anchor } {
         let y = extract_range(ed.buffers[bi], anchor, ed.splits[ed.active_split].cursor, true)
-        ed.register_text = y.clone()
-        ed.register_kind = .Charwise
-        ed.clipboard_out = .Some(y)
+        editor_set_yank(mut ed, y, .Charwise)
         ed.mode = .Normal
         ed.visual_return_insert = false
     } else if ed.mode is Mode.VisualLine { anchor_line } {
         let y = extract_lines(ed.buffers[bi], anchor_line, ed.splits[ed.active_split].cursor.line)
-        ed.register_text = y.clone()
-        ed.register_kind = .Linewise
-        ed.clipboard_out = .Some(y)
+        editor_set_yank(mut ed, y, .Linewise)
         ed.mode = .Normal
         ed.visual_return_insert = false
     }
-    let text = if !ed.clipboard_in.is_empty() { ed.clipboard_in.clone() } else { ed.register_text.clone() }
-    if text.is_empty() { return }
+    if pre_clip is .Some(c) {
+        if !c.is_empty() {
+            ed.clipboard_in = .Some(c)
+        }
+    }
+    let .Some(payload) = editor_paste_payload(ed, ed.mode == Mode.Insert) else { return }
+    if payload.text.is_empty() { return }
     if ed.mode == Mode.Insert {
         let sp = ed.active_split
         if split_buffer_idx(ed, sp) is .Some(act_bi) {
-            ed.splits[sp].cursor = insert_str(mut ed.buffers[act_bi], ed.splits[sp].cursor, text)
+            push_undo(mut ed.buffers[act_bi], ed.splits[sp].cursor)
+            ed.splits[sp].cursor = insert_str(mut ed.buffers[act_bi], ed.splits[sp].cursor, payload.text)
             update_desired_vcol_for(mut ed, sp, act_bi)
             ensure_split_cursor_visible(mut ed, sp, act_bi)
             editor_refresh_active_git(mut ed)
@@ -376,11 +379,12 @@ priv fn middle_paste_in_split(mut ed: Editor, split_idx: u64, bi: u64, clicked_p
     ed.focus = .Editor
     let pos = clamp_pos(ed.buffers[bi], clicked_pos, false)
     push_undo(mut ed.buffers[bi], pos)
-    if ed.register_kind == RegisterKind.Linewise && ed.clipboard_in == ed.register_text {
-        ed.splits[split_idx].cursor = insert_lines_before(mut ed.buffers[bi], pos.line, text)
+    if payload.kind == RegisterKind.Linewise {
+        ed.splits[split_idx].cursor = insert_lines_before(mut ed.buffers[bi], pos.line, payload.text)
     } else {
-        let end = insert_str(mut ed.buffers[bi], pos, text)
-        ed.splits[split_idx].cursor = clamp_pos(ed.buffers[bi], Pos { line: end.line, col: if end.col > 0u64 { end.col - 1u64 } else { 0u64 } }, false)
+        let end = insert_str(mut ed.buffers[bi], pos, payload.text)
+        let col = if end.col > 0u64 { end.col - 1u64 } else { 0u64 }
+        ed.splits[split_idx].cursor = clamp_pos(ed.buffers[bi], Pos { line: end.line, col }, false)
     }
     update_desired_vcol_for(mut ed, split_idx, bi)
     ensure_split_cursor_visible(mut ed, split_idx, bi)

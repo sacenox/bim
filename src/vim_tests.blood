@@ -68,3 +68,121 @@ test "vim leader vsplit and ex commands" {
         assert(!ed.search_highlight)
     }
 }
+
+test "clipboard copy cut paste across modes and registers" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let cmd_m = ui.Mods { cmd: true }
+        let cmd_shift = ui.Mods { cmd: true, shift: true }
+        let shift_m = ui.Mods { shift: true }
+
+        assert(key_needs_clipboard_read(ui.KeyIn.Char { ch: 'p' }, ui.Mods {}))
+        assert(key_needs_clipboard_read(ui.KeyIn.Char { ch: 'v' }, cmd_m))
+        assert(key_needs_clipboard_read(ui.KeyIn.Char { ch: 'v' }, cmd_shift))
+        assert(key_needs_clipboard_read(ui.KeyIn.Insert, shift_m))
+        assert(!key_needs_clipboard_read(ui.KeyIn.Char { ch: 'v' }, ui.Mods {}))
+
+        let ed = editor_new("/work", default_config())
+        ed.buffers[0u64] = buffer_from_text(BufferId { raw: 1u64 }, .None, "alpha beta\ngamma delta")
+
+        send_ch(mut ed, 'y')
+        send_ch(mut ed, 'y')
+        assert(ed.clipboard_out == .Some("alpha beta"))
+        assert(ed.register_kind == RegisterKind.Linewise)
+
+        ed.clipboard_in = .Some("EXT")
+        send_ch(mut ed, 'p')
+        assert(ed.buffers[0u64].lines.len() == 2u64)
+        assert(ed.buffers[0u64].lines[0u64] == "aEXTlpha beta")
+
+        ed.buffers[0u64] = buffer_from_text(BufferId { raw: 1u64 }, .None, "alpha beta\ngamma delta")
+        ed.splits[0u64].cursor = Pos { line: 0u64, col: 0u64 }
+        send_ch(mut ed, 'i')
+        ed.clipboard_in = .Some("NEW ")
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'v' }, cmd_m, .None)
+        assert(ed.mode == Mode.Insert)
+        assert(ed.buffers[0u64].lines[0u64] == "NEW alpha beta")
+        assert(ed.splits[0u64].cursor == Pos { line: 0u64, col: 4u64 })
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'c' }, cmd_m, .None)
+        assert(ed.mode == Mode.Normal)
+
+        ed.splits[0u64].cursor = Pos { line: 0u64, col: 0u64 }
+        ed.mode = .Visual { anchor: Pos { line: 0u64, col: 0u64 } }
+        ed.splits[0u64].cursor = Pos { line: 0u64, col: 2u64 }
+        ed.clipboard_out = .None
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'c' }, cmd_m, .None)
+        assert(ed.mode == Mode.Normal)
+        assert(ed.clipboard_out == .Some("NEW"))
+
+        ed.mode = .Visual { anchor: Pos { line: 0u64, col: 4u64 } }
+        ed.splits[0u64].cursor = Pos { line: 0u64, col: 8u64 }
+        ed.clipboard_in = .Some("BETA")
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'v' }, cmd_m, .None)
+        assert(ed.mode == Mode.Normal)
+        assert(ed.buffers[0u64].lines[0u64] == "NEW BETA beta")
+
+        ed.mode = .Visual { anchor: Pos { line: 0u64, col: 0u64 } }
+        ed.splits[0u64].cursor = Pos { line: 0u64, col: 3u64 }
+        ed.visual_return_insert = true
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'x' }, cmd_m, .None)
+        assert(ed.mode == Mode.Insert)
+        assert(ed.clipboard_out == .Some("NEW "))
+        assert(ed.buffers[0u64].lines[0u64] == "BETA beta")
+        handle_key(mut ed, ui.KeyIn.Escape, ui.Mods {}, .None)
+
+        ed.splits[0u64].cursor = Pos { line: 1u64, col: 0u64 }
+        ed.mode = .VisualLine { anchor_line: 1u64 }
+        ed.clipboard_in = .Some("replaced\nline")
+        send_ch(mut ed, 'p')
+        assert(ed.mode == Mode.Normal)
+        assert(ed.buffers[0u64].lines.len() == 3u64)
+        assert(ed.buffers[0u64].lines[1u64] == "replaced")
+        assert(ed.buffers[0u64].lines[2u64] == "line")
+
+        ed.splits[0u64].cursor = Pos { line: 0u64, col: 0u64 }
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'c' }, cmd_m, .None)
+        assert(ed.clipboard_out == .Some("BETA beta"))
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'x' }, cmd_m, .None)
+        assert(ed.buffers[0u64].lines.len() == 2u64)
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'v' }, cmd_m, .None)
+        assert(ed.buffers[0u64].lines.len() == 3u64)
+        assert(ed.buffers[0u64].lines[1u64] == "BETA beta")
+
+        ed.search_query = ""
+        ed.search_highlight = false
+        send_ch(mut ed, '"')
+        send_ch(mut ed, '*')
+        send_ch(mut ed, 'y')
+        send_ch(mut ed, 'y')
+        assert(!ed.search_highlight)
+        assert(ed.clipboard_out == .Some("BETA beta"))
+
+        ed.clipboard_in = .Some("notes.md\n")
+        send_ch(mut ed, ':')
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'v' }, cmd_m, .None)
+        assert(ed.cmdline == "notes.md")
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'c' }, cmd_m, .None)
+        assert(ed.mode == Mode.Normal)
+
+        ed.clipboard_in = .Some("needle\r\n")
+        send_ch(mut ed, '/')
+        handle_key(mut ed, ui.KeyIn.Insert, shift_m, .None)
+        assert(ed.cmdline == "needle")
+        assert(ed.search_query == "needle")
+        assert(ed.search_highlight)
+        handle_key(mut ed, ui.KeyIn.Escape, ui.Mods {}, .None)
+
+        ed.focus = .Picker
+        ed.picker.query = ""
+        ed.clipboard_in = .Some("findme\n")
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'v' }, cmd_shift, .None)
+        assert(ed.picker.query == "findme")
+        ed.focus = .Editor
+
+        ed.focus = .Tree
+        ed.tree.prompt_kind = .Create
+        ed.tree.prompt_input = ""
+        ed.clipboard_in = .Some("new.blood\n")
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'v' }, cmd_m, .None)
+        assert(ed.tree.prompt_input == "new.blood")
+    }
+}

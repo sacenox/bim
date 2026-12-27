@@ -40,6 +40,7 @@ priv fn pending_label(ed: Editor) -> str {
         .Delete => "d"
         .Change => "c"
         .Yank => "y"
+        .Register => "\""
         .Leader => leader_key_label(ed.config.leader_key)
         .Window => "Ctrl-w"
         .Go => "g"
