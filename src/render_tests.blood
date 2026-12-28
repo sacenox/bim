@@ -17,3 +17,74 @@ test "line count label formats singular, plural, and omits images" {
     ed.splits[0u64].content = SplitContent.Image { image_idx: 0u64 }
     assert(line_count_label(ed) == "")
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_coalesce_zero_alloc(
+    line: [u8],
+    spans: [HighlightSpan],
+    row_b0: u64,
+    row_b1: u64,
+    t: Theme,
+    regular: ui.Font,
+    bold: ui.Font,
+    italic: ui.Font,
+    mut out: Vec<CoalescedPaintSpan>,
+) -> u64 {
+    coalesce_row_paint_spans_into(line, spans, row_b0, row_b1, t, regular, bold, italic, mut out)
+    out.len()
+}
+
+test "coalesce_row_paint_spans merges adjacent and space-bridged matching styles without crossing font or tab boundaries" {
+    let t = theme_for(ThemeId.Jellybeans)
+    let regular = ui.Font.sized(14.0, FACE_CODE)
+    let bold = ui.Font.sized(14.0, FACE_CODE_BOLD)
+    let italic = ui.Font.sized(14.0, FACE_CODE_ITALIC)
+    let out: Vec<CoalescedPaintSpan> = Vec.with_capacity<CoalescedPaintSpan>(16u64)
+
+    let line1 = "    pub fn main() {"
+    let spans1: Vec<HighlightSpan> = [
+        HighlightSpan { start: 0u64, end: 4u64, role: .Plain },
+        HighlightSpan { start: 4u64, end: 7u64, role: .Keyword },
+        HighlightSpan { start: 7u64, end: 8u64, role: .Plain },
+        HighlightSpan { start: 8u64, end: 10u64, role: .Keyword },
+        HighlightSpan { start: 10u64, end: 11u64, role: .Plain },
+        HighlightSpan { start: 11u64, end: 15u64, role: .Function },
+        HighlightSpan { start: 15u64, end: 16u64, role: .Punctuation },
+        HighlightSpan { start: 16u64, end: 17u64, role: .Punctuation },
+        HighlightSpan { start: 17u64, end: 18u64, role: .Plain },
+        HighlightSpan { start: 18u64, end: 19u64, role: .Punctuation },
+    ]
+    let n1 = run_coalesce_zero_alloc(line1, spans1.view_of(), 0u64, line1.len(), t, regular, bold, italic, mut out)
+    assert(n1 == 3u64)
+    assert(line1[out[0u64].start_byte..out[0u64].end_byte] == "pub fn")
+    assert(line1[out[1u64].start_byte..out[1u64].end_byte] == "main")
+    assert(line1[out[2u64].start_byte..out[2u64].end_byte] == "() {")
+
+    let line2 = "pub\tfn"
+    let spans2: Vec<HighlightSpan> = [
+        HighlightSpan { start: 0u64, end: 3u64, role: .Keyword },
+        HighlightSpan { start: 3u64, end: 4u64, role: .Plain },
+        HighlightSpan { start: 4u64, end: 6u64, role: .Keyword },
+    ]
+    let n2 = run_coalesce_zero_alloc(line2, spans2.view_of(), 0u64, line2.len(), t, regular, bold, italic, mut out)
+    assert(n2 == 2u64)
+    assert(line2[out[0u64].start_byte..out[0u64].end_byte] == "pub")
+    assert(line2[out[1u64].start_byte..out[1u64].end_byte] == "fn")
+
+    let line3 = "const emph"
+    let spans3: Vec<HighlightSpan> = [
+        HighlightSpan { start: 0u64, end: 5u64, role: .Constant },
+        HighlightSpan { start: 5u64, end: 6u64, role: .Plain },
+        HighlightSpan { start: 6u64, end: 10u64, role: .Emphasis },
+    ]
+    let n3 = run_coalesce_zero_alloc(line3, spans3.view_of(), 0u64, line3.len(), t, regular, bold, italic, mut out)
+    assert(n3 == 2u64)
+    assert(out[0u64].font == regular)
+    assert(out[1u64].font == italic)
+
+    let n4 = run_coalesce_zero_alloc(line1, spans1.view_of(), 8u64, 17u64, t, regular, bold, italic, mut out)
+    assert(n4 == 3u64)
+    assert(line1[out[0u64].start_byte..out[0u64].end_byte] == "fn")
+    assert(line1[out[1u64].start_byte..out[1u64].end_byte] == "main")
+    assert(line1[out[2u64].start_byte..out[2u64].end_byte] == "()")
+}

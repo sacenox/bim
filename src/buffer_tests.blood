@@ -139,7 +139,7 @@ test "lazy open, gap buffer edits, background indexing, and case-insensitive sla
         let p = insert_str(mut b, Pos { line: 0u64, col: 0u64 }, "A")
         p = insert_str(mut b, p, "B")
         p = insert_str(mut b, p, "C ")
-        assert(b.store.chunks[0u64].data is ChunkData.Gap { .. })
+        assert(b.store.chunks[0u64].data is ChunkData.Gap)
         assert(buffer_line(mut b, 0u64) == "ABC line 0 Alpha Beta Gamma Delta Epsilon Zeta Eta")
 
         let idx_req_ch = std.sync.Channel.unbounded<IndexReq>()
@@ -183,5 +183,68 @@ test "lazy open, gap buffer edits, background indexing, and case-insensitive sla
         assert(buffer_line(mut check_b, 19999u64) == "line 19999 Alpha Beta Gamma Delta Epsilon Zeta Eta")
         store_close_fd(mut b.store)
         store_close_fd(mut check_b.store)
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn check_zero_alloc_line_reads_and_wrap(b: Buffer, line_idx: u64, expect_str_view: bool, mut rows: Vec<VisualRow>) -> u64 {
+    let bytes_len = match buffer_line_bytes_cached(b, line_idx) {
+        .Some(bytes) => {
+            rows.clear()
+            wrap_line_bytes_into(line_idx, bytes, 40u64, true, mut rows)
+            bytes.len()
+        }
+        .None => 0u64
+    }
+    if expect_str_view {
+        match buffer_line_str_cached(b, line_idx) {
+            .Some(s) => {
+                assert(s.len() == bytes_len)
+            }
+            .None => assert(false)
+        }
+    }
+    bytes_len
+}
+
+test "zero-copy line reads cover mem, gap, and file-backed cached chunks with zero allocs" {
+    provide { std.sys.Host } {
+        let b = buffer_from_text(
+            BufferId { raw: 30u64 },
+            .Some("demo.blood"),
+            "alpha line zero\r\nbeta line one with more than twenty three bytes\ngamma line two\n",
+        )
+        buffer_ensure_lines(mut b, 0u64, 2u64)
+        let rows: Vec<VisualRow> = Vec.with_capacity<VisualRow>(8u64)
+        assert(check_zero_alloc_line_reads_and_wrap(b, 0u64, true, mut rows) == 15u64)
+        assert(check_zero_alloc_line_reads_and_wrap(b, 1u64, true, mut rows) == 47u64)
+        assert(rows.len() == 2u64)
+        assert(check_zero_alloc_line_reads_and_wrap(b, 2u64, true, mut rows) == 14u64)
+
+        let _ = insert_str(mut b, Pos { line: 1u64, col: 5u64 }, "XYZ ")
+        assert(b.store.chunks[0u64].data is ChunkData.Gap)
+        buffer_ensure_lines(mut b, 0u64, 2u64)
+        assert(check_zero_alloc_line_reads_and_wrap(b, 0u64, false, mut rows) == 15u64)
+        assert(check_zero_alloc_line_reads_and_wrap(b, 2u64, false, mut rows) == 14u64)
+        assert(buffer_line_bytes_cached(b, 1u64) is .None)
+        let scratch = std.bytes.Bytes.new()
+        buffer_copy_line_bytes_into(b, 1u64, mut scratch)
+        assert(std.bytes.eq(scratch.view_of(), "beta XYZ line one with more than twenty three bytes"))
+
+        let tmp = std.r#test.TempDir.with_prefix("bim_zcopy_") catch { _ => { assert(false); return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fpath = std.path.join(tmp.path(), "big.txt")
+        let payload = std.bytes.Bytes.with_capacity(350000u64)
+        for i in 0u64..6000u64 {
+            payload.push_str("file chunk line ")
+            payload.push_u64(i)
+            payload.push_str(" payload alpha beta gamma delta\n")
+        }
+        std.sys.Fs.write(fpath, std.bytes.Bytes.into_vec(move payload)) catch { _ => { assert(false); return } }
+        let fb = buffer_open_file(BufferId { raw: 31u64 }, fpath, .Eager) catch { _ => { assert(false); return } }
+        buffer_ensure_lines(mut fb, 2500u64, 2505u64)
+        let flen = check_zero_alloc_line_reads_and_wrap(fb, 2500u64, true, mut rows)
+        assert(flen > 40u64)
+        store_close_fd(mut fb.store)
     }
 }

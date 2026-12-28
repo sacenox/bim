@@ -351,11 +351,36 @@ priv fn visual_selection_on_row(ed: Editor, split_idx: u64, row: VisualRow) -> O
     }
 }
 
-priv fn is_blank_range(s: str, b0: u64, b1: u64) -> bool {
+@derive(Copy)
+pub struct CoalescedPaintSpan {
+    pub start_byte: u64,
+    pub end_byte: u64,
+    pub color: ui.Color,
+    pub font: ui.Font,
+}
+
+priv fn color_eq(a: ui.Color, b: ui.Color) -> bool {
+    a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a
+}
+
+priv fn same_paint_style(c1: ui.Color, f1: ui.Font, c2: ui.Color, f2: ui.Font) -> bool {
+    f1 == f2 && color_eq(c1, c2)
+}
+
+priv fn is_blank_bytes(s: [u8], b0: u64, b1: u64) -> bool {
     let i = b0
     while i < b1 {
-        let b = s.byte(i)
+        let b = s[i]
         if b != ' ' && b != '\t' { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_spaces_only_bytes(s: [u8], b0: u64, b1: u64) -> bool {
+    let i = b0
+    while i < b1 {
+        if s[i] != ' ' { return false }
         i += 1u64
     }
     true
@@ -366,6 +391,296 @@ priv fn syntax_font(role: SyntaxRole, regular: ui.Font, bold: ui.Font, italic: u
         .Comment | .Emphasis => italic
         .Heading | .Strong => bold
         _ => regular
+    }
+}
+
+pub fn coalesce_row_paint_spans_into(
+    line: [u8],
+    spans: [HighlightSpan],
+    row_b0: u64,
+    row_b1: u64,
+    t: Theme,
+    regular: ui.Font,
+    bold: ui.Font,
+    italic: ui.Font,
+    mut out: Vec<CoalescedPaintSpan>,
+) {
+    out.clear()
+    let line_len = line.len()
+    let has_run = false
+    let run_start = 0u64
+    let run_ink_end = 0u64
+    let run_tail_end = 0u64
+    let run_color = t.fg
+    let run_font = regular
+    for si in 0u64..spans.len() {
+        let hs = spans[si]
+        if hs.end <= row_b0 { continue }
+        if hs.start >= row_b1 { break }
+        let sb0 = if hs.start > row_b0 { hs.start } else { row_b0 }
+        let sb1 = if hs.end < row_b1 { hs.end } else { row_b1 }
+        if sb1 <= sb0 || sb1 > line_len { continue }
+        let ink0 = sb0
+        while ink0 < sb1 && (line[ink0] == ' ' || line[ink0] == '\t') {
+            ink0 += 1u64
+        }
+        if ink0 >= sb1 {
+            if has_run {
+                if sb0 == run_tail_end && is_spaces_only_bytes(line, sb0, sb1) {
+                    run_tail_end = sb1
+                } else {
+                    out.push(CoalescedPaintSpan {
+                        start_byte: run_start,
+                        end_byte: run_ink_end,
+                        color: run_color,
+                        font: run_font,
+                    })
+                    has_run = false
+                }
+            }
+            continue
+        }
+        let ink1 = sb1
+        while ink1 > ink0 && (line[ink1 - 1u64] == ' ' || line[ink1 - 1u64] == '\t') {
+            ink1 -= 1u64
+        }
+        let col = syntax_color(t, hs.role)
+        let fnt = syntax_font(hs.role, regular, bold, italic)
+        let lead_ok = is_spaces_only_bytes(line, sb0, ink0)
+        let trail_ok = is_spaces_only_bytes(line, ink1, sb1)
+        if has_run && sb0 == run_tail_end && lead_ok && same_paint_style(run_color, run_font, col, fnt) {
+            run_ink_end = ink1
+            run_tail_end = if trail_ok { sb1 } else { ink1 }
+        } else {
+            if has_run {
+                out.push(CoalescedPaintSpan {
+                    start_byte: run_start,
+                    end_byte: run_ink_end,
+                    color: run_color,
+                    font: run_font,
+                })
+            }
+            has_run = true
+            run_start = ink0
+            run_ink_end = ink1
+            run_tail_end = if trail_ok { sb1 } else { ink1 }
+            run_color = col
+            run_font = fnt
+        }
+    }
+    if has_run {
+        out.push(CoalescedPaintSpan {
+            start_byte: run_start,
+            end_byte: run_ink_end,
+            color: run_color,
+            font: run_font,
+        })
+    }
+}
+
+priv fn paint_row_content_str(
+    line_text: str,
+    r: VisualRow,
+    hl_spans: Option<[HighlightSpan]>,
+    t: Theme,
+    code_font: ui.Font,
+    code_bold: ui.Font,
+    code_italic: ui.Font,
+    text_x: f32,
+    y: f32,
+    pane_w: f32,
+    cw: f32,
+    lh: f32,
+    mut coalesced: Vec<CoalescedPaintSpan>,
+    mut v: ui.View<Msg>,
+) {
+    let line_bytes: [u8] = line_text
+    let line_len = line_bytes.len()
+    let row_b0 = if r.start_byte <= line_len { r.start_byte } else { line_len }
+    let row_b1 = if r.end_byte <= line_len { r.end_byte } else { line_len }
+    if row_b1 <= row_b0 { return }
+    match hl_spans {
+        .None => {
+            if !is_blank_bytes(line_bytes, row_b0, row_b1) {
+                let seg: view str = line_text[row_b0..row_b1]
+                let _ = v.paint_text(seg, ui.PaintText {
+                    at: ui.Rect.new(text_x, y, pane_w - text_x, lh),
+                    color: t.fg,
+                    font: code_font,
+                })
+            }
+        }
+        .Some(spans) => {
+            coalesce_row_paint_spans_into(
+                line_bytes,
+                spans,
+                row_b0,
+                row_b1,
+                t,
+                code_font,
+                code_bold,
+                code_italic,
+                mut coalesced,
+            )
+            let scan_b = row_b0
+            let scan_c = r.start_col
+            for ci in 0u64..coalesced.len() {
+                let cs = coalesced[ci]
+                let c0 = char_of_byte_from_bytes(line_bytes, scan_b, scan_c, cs.start_byte)
+                let c1 = char_of_byte_from_bytes(line_bytes, cs.start_byte, c0, cs.end_byte)
+                scan_b = cs.end_byte
+                scan_c = c1
+                let c_off = c0 - r.start_col
+                let c_len = c1 - c0
+                let seg: view str = line_text[cs.start_byte..cs.end_byte]
+                let _ = v.paint_text(seg, ui.PaintText {
+                    at: ui.Rect.new(text_x + c_off.to_f32() * cw, y, (c_len + 1u64).to_f32() * cw + 8.0, lh),
+                    color: cs.color,
+                    font: cs.font,
+                })
+            }
+        }
+    }
+}
+
+priv fn paint_row_content_bytes(
+    line_bytes: [u8],
+    r: VisualRow,
+    hl_spans: Option<[HighlightSpan]>,
+    t: Theme,
+    code_font: ui.Font,
+    code_bold: ui.Font,
+    code_italic: ui.Font,
+    text_x: f32,
+    y: f32,
+    pane_w: f32,
+    cw: f32,
+    lh: f32,
+    mut coalesced: Vec<CoalescedPaintSpan>,
+    mut v: ui.View<Msg>,
+) {
+    let line_len = line_bytes.len()
+    let row_b0 = if r.start_byte <= line_len { r.start_byte } else { line_len }
+    let row_b1 = if r.end_byte <= line_len { r.end_byte } else { line_len }
+    if row_b1 <= row_b0 { return }
+    match hl_spans {
+        .None => {
+            if !is_blank_bytes(line_bytes, row_b0, row_b1) {
+                let seg = std.text.from_utf8_lossy(line_bytes[row_b0..row_b1])
+                let _ = v.paint_text(seg, ui.PaintText {
+                    at: ui.Rect.new(text_x, y, pane_w - text_x, lh),
+                    color: t.fg,
+                    font: code_font,
+                })
+            }
+        }
+        .Some(spans) => {
+            coalesce_row_paint_spans_into(
+                line_bytes,
+                spans,
+                row_b0,
+                row_b1,
+                t,
+                code_font,
+                code_bold,
+                code_italic,
+                mut coalesced,
+            )
+            let scan_b = row_b0
+            let scan_c = r.start_col
+            for ci in 0u64..coalesced.len() {
+                let cs = coalesced[ci]
+                let c0 = char_of_byte_from_bytes(line_bytes, scan_b, scan_c, cs.start_byte)
+                let c1 = char_of_byte_from_bytes(line_bytes, cs.start_byte, c0, cs.end_byte)
+                scan_b = cs.end_byte
+                scan_c = c1
+                let c_off = c0 - r.start_col
+                let c_len = c1 - c0
+                let seg = std.text.from_utf8_lossy(line_bytes[cs.start_byte..cs.end_byte])
+                let _ = v.paint_text(seg, ui.PaintText {
+                    at: ui.Rect.new(text_x + c_off.to_f32() * cw, y, (c_len + 1u64).to_f32() * cw + 8.0, lh),
+                    color: cs.color,
+                    font: cs.font,
+                })
+            }
+        }
+    }
+}
+
+priv fn paint_cursor_char_str(
+    line_text: str,
+    col: u64,
+    cx: f32,
+    y: f32,
+    cw: f32,
+    lh: f32,
+    color: ui.Color,
+    font: ui.Font,
+    mut v: ui.View<Msg>,
+) {
+    let b: [u8] = line_text
+    let cb0 = byte_of_char_bytes(b, col)
+    if cb0 >= b.len() { return }
+    let step = utf8_char_len(b[cb0])
+    let cb1 = if cb0 + step <= b.len() { cb0 + step } else { b.len() }
+    let ch_view: view str = line_text[cb0..cb1]
+    let _ = v.paint_text(ch_view, ui.PaintText {
+        at: ui.Rect.new(cx, y, cw + 4.0, lh),
+        color,
+        font,
+    })
+}
+
+priv fn paint_cursor_char_bytes(
+    line_bytes: [u8],
+    col: u64,
+    cx: f32,
+    y: f32,
+    cw: f32,
+    lh: f32,
+    color: ui.Color,
+    font: ui.Font,
+    mut v: ui.View<Msg>,
+) {
+    let cb0 = byte_of_char_bytes(line_bytes, col)
+    if cb0 >= line_bytes.len() { return }
+    let step = utf8_char_len(line_bytes[cb0])
+    let cb1 = if cb0 + step <= line_bytes.len() { cb0 + step } else { line_bytes.len() }
+    let ch_str = std.text.from_utf8_lossy(line_bytes[cb0..cb1])
+    let _ = v.paint_text(ch_str, ui.PaintText {
+        at: ui.Rect.new(cx, y, cw + 4.0, lh),
+        color,
+        font,
+    })
+}
+
+priv fn paint_row_cursor_rect(
+    is_active: bool,
+    mode: Mode,
+    cx: f32,
+    y: f32,
+    cw: f32,
+    lh: f32,
+    t: Theme,
+    mut v: ui.View<Msg>,
+) {
+    if is_active && mode == Mode.Insert {
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(cx, y + 1.0, 2.0, lh - 2.0),
+            fill: t.mode_insert,
+        })
+    } else if is_active {
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(cx, y + 1.0, cw, lh - 2.0),
+            fill: t.cursor,
+        })
+    } else {
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(cx, y + 1.0, cw, lh - 2.0),
+            fill: ui.Color.clear(),
+            border_w: 1.0,
+            border_color: t.faint,
+        })
     }
 }
 
@@ -408,6 +723,8 @@ priv fn paint_text_rows(
         bg: .Some(t.bg),
         clip_children: true,
     })
+    let coalesced: Vec<CoalescedPaintSpan> = Vec.with_capacity<CoalescedPaintSpan>(16u64)
+    let scratch = std.bytes.Bytes.new()
     v.stack_ix(split_idx, ui.Box { w: .Fixed { pt: pane_w }, h: .Fill, style: pane_st }) { mut v =>
         for vi in 0u64..end_vr {
             let r = vrows[vi]
@@ -487,90 +804,99 @@ priv fn paint_text_rows(
                     }
                 }
             }
-            let line_text = buffer_line_cached(ed.buffers[bi], r.line)
-            let line_len = line_text.len()
-            let row_b0 = if r.start_byte <= line_len { r.start_byte } else { line_len }
-            let row_b1 = if r.end_byte <= line_len { r.end_byte } else { line_len }
-            if row_b1 > row_b0 {
-                let hl_rel: Option<(u64, u64)> = match hl_idx {
-                    .Some(hi) => {
-                        let ws = ed.hl_cache[hi].window_start
-                        if r.line >= ws && (r.line - ws) < ed.hl_cache[hi].window_spans.len()
-                            && !ed.hl_cache[hi].window_spans[r.line - ws].is_empty()
-                        {
-                            .Some((hi, r.line - ws))
-                        } else {
-                            .None
-                        }
-                    }
-                    .None => .None
-                }
-                match hl_rel {
-                    .None => {
-                        if !is_blank_range(line_text, row_b0, row_b1) {
-                            let _ = v.paint_text(line_text[row_b0..row_b1], ui.PaintText {
-                                at: ui.Rect.new(text_x, y, pane_w - text_x, lh),
-                                color: t.fg,
-                                font: code_font,
-                            })
-                        }
-                    }
-                    .Some((hi, rel_i)) => {
-                        let span_count = ed.hl_cache[hi].window_spans[rel_i].len()
-                        let scan_b = row_b0
-                        let scan_c = r.start_col
-                        for si in 0u64..span_count {
-                            let hs = ed.hl_cache[hi].window_spans[rel_i][si]
-                            if hs.end <= row_b0 { continue }
-                            if hs.start >= row_b1 { break }
-                            let sb0 = if hs.start > row_b0 { hs.start } else { row_b0 }
-                            let sb1 = if hs.end < row_b1 { hs.end } else { row_b1 }
-                            if sb1 > sb0 && sb1 <= line_len && !is_blank_range(line_text, sb0, sb1) {
-                                let c0 = char_of_byte_from(line_text, scan_b, scan_c, sb0)
-                                let c1 = char_of_byte_from(line_text, sb0, c0, sb1)
-                                scan_b = sb1
-                                scan_c = c1
-                                let c_off = c0 - r.start_col
-                                let c_len = c1 - c0
-                                let _ = v.paint_text(line_text[sb0..sb1], ui.PaintText {
-                                    at: ui.Rect.new(text_x + c_off.to_f32() * cw, y, (c_len + 1u64).to_f32() * cw + 8.0, lh),
-                                    color: syntax_color(t, hs.role),
-                                    font: syntax_font(hs.role, code_font, code_bold, code_italic),
-                                })
-                            }
-                        }
+            let hl_spans: Option<[HighlightSpan]> = match hl_idx {
+                .Some(hi) => {
+                    let ws = ed.hl_cache[hi].window_start
+                    if r.line >= ws && (r.line - ws) < ed.hl_cache[hi].window_spans.len()
+                        && !ed.hl_cache[hi].window_spans[r.line - ws].is_empty()
+                    {
+                        .Some(ed.hl_cache[hi].window_spans[r.line - ws].view_of())
+                    } else {
+                        .None
                     }
                 }
+                .None => .None
             }
             let cursor_on_row = r.line == cursor.line
                 && cursor.col >= r.start_col
                 && (cursor.col < r.end_col || (r.is_last && cursor.col <= r.end_col))
-            if cursor_on_row {
-                let cx = text_x + (cursor.col - r.start_col).to_f32() * cw
-                if is_active && ed.mode == Mode.Insert {
-                    let _ = v.paint_rect(ui.PaintRect {
-                        at: ui.Rect.new(cx, y + 1.0, 2.0, lh - 2.0),
-                        fill: t.mode_insert,
-                    })
-                } else if is_active {
-                    let _ = v.paint_rect(ui.PaintRect {
-                        at: ui.Rect.new(cx, y + 1.0, cw, lh - 2.0),
-                        fill: t.cursor,
-                    })
-                    if char_at(line_text, cursor.col) is .Some(ch) {
-                        let _ = v.paint_text(encode_char(ch), ui.PaintText {
-                            at: ui.Rect.new(cx, y, cw + 4.0, lh),
-                            color: t.cursor_fg,
-                            font: code_bold,
-                        })
+            let draw_block_char = cursor_on_row && is_active && ed.mode != Mode.Insert
+            let cx = if cursor_on_row { text_x + (cursor.col - r.start_col).to_f32() * cw } else { 0.0 }
+            if buffer_line_str_cached(ed.buffers[bi], r.line) is .Some(line_text) {
+                paint_row_content_str(
+                    line_text,
+                    r,
+                    hl_spans,
+                    t,
+                    code_font,
+                    code_bold,
+                    code_italic,
+                    text_x,
+                    y,
+                    pane_w,
+                    cw,
+                    lh,
+                    mut coalesced,
+                    mut v,
+                )
+                if cursor_on_row {
+                    paint_row_cursor_rect(is_active, ed.mode, cx, y, cw, lh, t, mut v)
+                    if draw_block_char {
+                        paint_cursor_char_str(line_text, cursor.col, cx, y, cw, lh, t.cursor_fg, code_bold, mut v)
                     }
-                } else {
-                    let _ = v.paint_rect(ui.PaintRect {
-                        at: ui.Rect.new(cx, y + 1.0, cw, lh - 2.0),
-                        fill: ui.Color.clear(),
-                        border_w: 1.0,
-                        border_color: t.faint,
-                    })
+                }
+            } else {
+                let draw_with_bytes = false
+                if buffer_line_bytes_cached(ed.buffers[bi], r.line) is .Some(line_bytes) {
+                    paint_row_content_bytes(
+                        line_bytes,
+                        r,
+                        hl_spans,
+                        t,
+                        code_font,
+                        code_bold,
+                        code_italic,
+                        text_x,
+                        y,
+                        pane_w,
+                        cw,
+                        lh,
+                        mut coalesced,
+                        mut v,
+                    )
+                    if cursor_on_row {
+                        paint_row_cursor_rect(is_active, ed.mode, cx, y, cw, lh, t, mut v)
+                        if draw_block_char {
+                            paint_cursor_char_bytes(line_bytes, cursor.col, cx, y, cw, lh, t.cursor_fg, code_bold, mut v)
+                        }
+                    }
+                    draw_with_bytes = true
+                }
+                if !draw_with_bytes {
+                    buffer_copy_line_bytes_into(ed.buffers[bi], r.line, mut scratch)
+                    let line_bytes = scratch.view_of()
+                    paint_row_content_bytes(
+                        line_bytes,
+                        r,
+                        hl_spans,
+                        t,
+                        code_font,
+                        code_bold,
+                        code_italic,
+                        text_x,
+                        y,
+                        pane_w,
+                        cw,
+                        lh,
+                        mut coalesced,
+                        mut v,
+                    )
+                    if cursor_on_row {
+                        paint_row_cursor_rect(is_active, ed.mode, cx, y, cw, lh, t, mut v)
+                        if draw_block_char {
+                            paint_cursor_char_bytes(line_bytes, cursor.col, cx, y, cw, lh, t.cursor_fg, code_bold, mut v)
+                        }
+                    }
                 }
             }
         }
@@ -583,9 +909,10 @@ priv fn build_viewport_rows_cached(b: Buffer, scroll: ScrollAnchor, max_rows: u6
     if n == 0u64 { return out }
     let line = if scroll.line >= n { n - 1u64 } else { scroll.line }
     let tmp: Vec<VisualRow> = []
+    let scratch = std.bytes.Bytes.new()
     while line < n && out.len() < max_rows {
         tmp.clear()
-        wrap_line_into(line, buffer_line_cached(b, line), max_cols, soft_wrap, mut tmp)
+        wrap_buffer_line_cached_into(b, line, max_cols, soft_wrap, mut scratch, mut tmp)
         let s = if line == scroll.line { scroll.subrow } else { 0u64 }
         while s < tmp.len() && out.len() < max_rows {
             out.push(tmp[s])

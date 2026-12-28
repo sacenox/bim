@@ -40,8 +40,8 @@ pub struct IndexBatch {
 
 pub enum ChunkData {
     File { pub offset: u64, pub len: u64 },
-    Mem { pub bytes: Vec<u8> },
-    Gap { pub buf: std.bytes.Bytes, pub gap_start: u64, pub gap_end: u64 },
+    Mem { pub text: str },
+    Gap,
 }
 
 pub struct Chunk {
@@ -52,7 +52,7 @@ pub struct Chunk {
 
 pub struct CachedChunk {
     pub chunk_idx: u64,
-    pub bytes: Vec<u8>,
+    pub text: str,
     pub line_ends: Vec<u32>,
     pub stamp: u64,
 }
@@ -63,6 +63,9 @@ pub struct TextStore {
     pub index_state: IndexState = .Complete,
     pub index_dispatched: bool = false,
     pub active_gap_chunk: Option<u64> = .None,
+    pub gap_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub gap_start: u64 = 0u64,
+    pub gap_end: u64 = 0u64,
     pub chunks: Vec<Chunk> = [],
     pub super_bytes: Vec<u64> = [],
     pub super_newlines: Vec<u64> = [],
@@ -112,6 +115,17 @@ priv fn read_at_raw(raw: i32, offset: u64, len: u64, mut into: std.bytes.Bytes) 
         .Ok(n) => n
         .Err(_) => 0u64
     }
+}
+
+priv fn load_file_chunk_str_with_raw(raw: i32, offset: u64, len: u64) -> str needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(len)
+    let got_total = 0u64
+    while got_total < len {
+        let got = read_at_raw(raw, offset + got_total, len - got_total, mut buf)
+        if got == 0u64 { break }
+        got_total += got
+    }
+    std.bytes.Bytes.into_str_lossy(move buf)
 }
 
 priv fn load_file_chunk_with_raw(raw: i32, offset: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } {
@@ -172,6 +186,19 @@ priv fn build_line_ends_gap(buf: std.bytes.Bytes, gap_start: u64, gap_end: u64) 
     out
 }
 
+priv fn gap_to_str(buf: std.bytes.Bytes, gap_start: u64, gap_end: u64) -> str {
+    let v = buf.view_of()
+    let tail_len = v.len() - gap_end
+    let out = std.bytes.Bytes.with_capacity(gap_start + tail_len)
+    if gap_start > 0u64 {
+        out.push_bytes(v[0u64..gap_start])
+    }
+    if tail_len > 0u64 {
+        out.push_bytes(v[gap_end..v.len()])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 priv fn gap_to_vec(buf: std.bytes.Bytes, gap_start: u64, gap_end: u64) -> Vec<u8> {
     let v = buf.view_of()
     let tail_len = v.len() - gap_end
@@ -228,15 +255,18 @@ priv fn append_gap_slice(buf: std.bytes.Bytes, gap_start: u64, gap_end: u64, sta
 
 priv fn flatten_gap_chunk(mut s: TextStore, ci: u64) {
     if ci >= s.chunks.len() { return }
-    if s.chunks[ci].data is ChunkData.Gap { buf, gap_start, gap_end } {
-        let flat = gap_to_vec(buf, gap_start, gap_end)
-        let blen = s.chunks[ci].byte_len
+    if s.chunks[ci].data is ChunkData.Gap {
+        let flat = gap_to_str(s.gap_buf, s.gap_start, s.gap_end)
+        let blen = flat.len()
         let nl = s.chunks[ci].newlines
         s.chunks[ci] = Chunk {
-            data: .Mem { bytes: flat },
+            data: .Mem { text: flat },
             byte_len: blen,
             newlines: nl,
         }
+        s.gap_buf.clear()
+        s.gap_start = 0u64
+        s.gap_end = 0u64
         invalidate_cache_chunk(mut s, ci)
     }
     if s.active_gap_chunk == .Some(ci) {
@@ -273,9 +303,48 @@ priv fn push_mem_chunks(bytes: [u8], mut out: Vec<Chunk>) {
             n
         }
         let sub = bytes[pos..end]
-        let nl = std.bytes.count_byte(sub, '\n')
+        let txt = std.text.from_utf8_lossy(sub)
+        let nl = std.bytes.count_byte(txt, '\n')
+        let blen = txt.len()
         out.push(Chunk {
-            data: .Mem { bytes: slice_to_vec(sub) },
+            data: .Mem { text: txt },
+            byte_len: blen,
+            newlines: nl,
+        })
+        pos = end
+    }
+}
+
+priv fn push_mem_str_chunks(text: str, mut out: Vec<Chunk>) {
+    let b: [u8] = text
+    let n = b.len()
+    if n <= CHUNK_TARGET_BYTES {
+        let nl = std.bytes.count_byte(b, '\n')
+        out.push(Chunk {
+            data: .Mem { text: text.clone() },
+            byte_len: n,
+            newlines: nl,
+        })
+        return
+    }
+    let pos = 0u64
+    while pos < n {
+        let max_end = if pos + CHUNK_TARGET_BYTES < n { pos + CHUNK_TARGET_BYTES } else { n }
+        let end = if max_end < n {
+            match std.bytes.rfind_byte(b[pos..max_end], '\n') {
+                .Some(rel) => pos + rel + 1u64
+                .None => {
+                    let safe = std.bytes.utf8_safe_prefix_len(b[pos..max_end], max_end - pos)
+                    if safe == 0u64 { max_end } else { pos + safe }
+                }
+            }
+        } else {
+            n
+        }
+        let sub_view: view str = text[pos..end]
+        let nl = std.bytes.count_byte(b[pos..end], '\n')
+        out.push(Chunk {
+            data: .Mem { text: sub_view.to_owned() },
             byte_len: end - pos,
             newlines: nl,
         })
@@ -286,7 +355,7 @@ priv fn push_mem_chunks(bytes: [u8], mut out: Vec<Chunk>) {
 priv fn rebuild_index(mut s: TextStore) {
     if s.chunks.is_empty() {
         s.chunks.push(Chunk {
-            data: .Mem { bytes: [] },
+            data: .Mem { text: "" },
             byte_len: 0u64,
             newlines: 0u64,
         })
@@ -323,12 +392,13 @@ priv fn update_ends_with_nl_mem(mut s: TextStore) {
         i -= 1u64
         if s.chunks[i].byte_len > 0u64 {
             match s.chunks[i].data {
-                .Mem { bytes } => {
-                    s.ends_with_nl = bytes[bytes.len() - 1u64] == '\n'
+                .Mem { text } => {
+                    let b: [u8] = text
+                    s.ends_with_nl = b[b.len() - 1u64] == '\n'
                     return
                 }
-                .Gap { buf, gap_start, gap_end } => {
-                    s.ends_with_nl = gap_byte(buf, gap_start, gap_end, s.chunks[i].byte_len - 1u64) == .Some('\n')
+                .Gap => {
+                    s.ends_with_nl = gap_byte(s.gap_buf, s.gap_start, s.gap_end, s.chunks[i].byte_len - 1u64) == .Some('\n')
                     return
                 }
                 .File { .. } => {
@@ -358,8 +428,14 @@ pub fn store_from_bytes(bytes: [u8]) -> TextStore {
 }
 
 pub fn store_from_str(text: str) -> TextStore {
-    let raw = std.bytes.of_str(text)
-    store_from_bytes(raw.view_of())
+    let s = TextStore {}
+    let b: [u8] = text
+    if b.len() > 0u64 {
+        push_mem_str_chunks(text, mut s.chunks)
+    }
+    rebuild_index(mut s)
+    s.ends_with_nl = b.len() > 0u64 && b[b.len() - 1u64] == '\n'
+    s
 }
 
 pub fn store_index_range_from_fd(
@@ -552,7 +628,26 @@ pub fn store_open_file(path: str, mode: OpenMode = .Eager) -> (TextStore, bool, 
         let view = buf.view_of()
         std.bytes.validate_utf8(view)?
         let hash = std.hash.fnv1a(view)
-        let s = store_from_bytes(view)
+        let s = if view.len() <= CHUNK_TARGET_BYTES {
+            let ends_nl = view.len() > 0u64 && view[view.len() - 1u64] == '\n'
+            let nl = std.bytes.count_byte(view, '\n')
+            let txt = std.bytes.Bytes.into_str(move buf)?
+            let blen = txt.len()
+            let st = TextStore {}
+            if blen > 0u64 {
+                st.chunks.push(Chunk {
+                    data: .Mem { text: txt },
+                    byte_len: blen,
+                    newlines: nl,
+                })
+            }
+            rebuild_index(mut st)
+            st.ends_with_nl = ends_nl
+            st
+        } else {
+            let txt = std.bytes.Bytes.into_str(move buf)?
+            store_from_str(txt)
+        }
         s.source_path = .Some(path.clone())
         return (s, true, hash)
     }
@@ -727,15 +822,15 @@ priv fn invalidate_cache_chunk(mut s: TextStore, ci: u64) {
     }
 }
 
-priv fn put_cache_entry(mut s: TextStore, ci: u64, move bytes: Vec<u8>, move line_ends: Vec<u32>) {
+priv fn put_cache_entry(mut s: TextStore, ci: u64, move text: str, move line_ends: Vec<u32>) {
     s.cache_clock += 1u64
     let stamp = s.cache_clock
     if find_cache_slot(s, ci) is .Some(slot) {
-        s.cache[slot] = CachedChunk { chunk_idx: ci, bytes, line_ends, stamp }
+        s.cache[slot] = CachedChunk { chunk_idx: ci, text, line_ends, stamp }
         return
     }
     if s.cache.len() < CHUNK_CACHE_SLOTS {
-        s.cache.push(CachedChunk { chunk_idx: ci, bytes, line_ends, stamp })
+        s.cache.push(CachedChunk { chunk_idx: ci, text, line_ends, stamp })
         return
     }
     let evict = 0u64
@@ -746,7 +841,7 @@ priv fn put_cache_entry(mut s: TextStore, ci: u64, move bytes: Vec<u8>, move lin
             evict = i
         }
     }
-    s.cache[evict] = CachedChunk { chunk_idx: ci, bytes, line_ends, stamp }
+    s.cache[evict] = CachedChunk { chunk_idx: ci, text, line_ends, stamp }
 }
 
 pub fn store_ensure_chunk(mut s: TextStore, ci: u64) needs { std.sys.Fs } {
@@ -757,18 +852,18 @@ pub fn store_ensure_chunk(mut s: TextStore, ci: u64) needs { std.sys.Fs } {
         return
     }
     match s.chunks[ci].data {
-        .Mem { bytes } => {
-            let ends = build_line_ends(bytes.view_of())
-            put_cache_entry(mut s, ci, [], move ends)
+        .Mem { text } => {
+            let ends = build_line_ends(text)
+            put_cache_entry(mut s, ci, "", move ends)
         }
-        .Gap { buf, gap_start, gap_end } => {
-            let ends = build_line_ends_gap(buf, gap_start, gap_end)
-            put_cache_entry(mut s, ci, [], move ends)
+        .Gap => {
+            let ends = build_line_ends_gap(s.gap_buf, s.gap_start, s.gap_end)
+            put_cache_entry(mut s, ci, "", move ends)
         }
         .File { offset, len } => {
             let .Some(raw_fd) = store_ensure_fd(mut s) else { return }
-            let raw = load_file_chunk_with_raw(raw_fd, offset, len)
-            let ends = build_line_ends(raw.view_of())
+            let raw = load_file_chunk_str_with_raw(raw_fd, offset, len)
+            let ends = build_line_ends(raw)
             put_cache_entry(mut s, ci, move raw, move ends)
         }
     }
@@ -795,18 +890,18 @@ pub fn store_ensure_chunk_range(mut s: TextStore, ci0: u64, ci1: u64) needs { st
             continue
         }
         match s.chunks[ci].data {
-            .Mem { bytes } => {
-                let ends = build_line_ends(bytes.view_of())
-                put_cache_entry(mut s, ci, [], move ends)
+            .Mem { text } => {
+                let ends = build_line_ends(text)
+                put_cache_entry(mut s, ci, "", move ends)
             }
-            .Gap { buf, gap_start, gap_end } => {
-                let ends = build_line_ends_gap(buf, gap_start, gap_end)
-                put_cache_entry(mut s, ci, [], move ends)
+            .Gap => {
+                let ends = build_line_ends_gap(s.gap_buf, s.gap_start, s.gap_end)
+                put_cache_entry(mut s, ci, "", move ends)
             }
             .File { offset, len } => {
                 if raw_fd_opt is .Some(raw_fd) {
-                    let raw = load_file_chunk_with_raw(raw_fd, offset, len)
-                    let ends = build_line_ends(raw.view_of())
+                    let raw = load_file_chunk_str_with_raw(raw_fd, offset, len)
+                    let ends = build_line_ends(raw)
                     put_cache_entry(mut s, ci, move raw, move ends)
                 }
             }
@@ -850,8 +945,8 @@ priv fn chunk_nl_offset_cached(s: TextStore, ci: u64, rel_nl: u64) -> u64 {
         }
     }
     match s.chunks[ci].data {
-        .Mem { bytes } => {
-            let v = bytes.view_of()
+        .Mem { text } => {
+            let v: [u8] = text
             let n = v.len()
             let at = 0u64
             let seen = 0u64
@@ -864,8 +959,10 @@ priv fn chunk_nl_offset_cached(s: TextStore, ci: u64, rel_nl: u64) -> u64 {
             }
             return n
         }
-        .Gap { buf, gap_start, gap_end } => {
-            let v = buf.view_of()
+        .Gap => {
+            let v = s.gap_buf.view_of()
+            let gap_start = s.gap_start
+            let gap_end = s.gap_end
             let at = 0u64
             let seen = 0u64
             while at < gap_start {
@@ -907,12 +1004,15 @@ priv fn count_nl_before(s: TextStore, ci: u64, off: u64) -> u64 {
         return lo
     }
     match s.chunks[ci].data {
-        .Mem { bytes } => {
-            let lim = if off > bytes.len() { bytes.len() } else { off }
-            std.bytes.count_byte(bytes.view_of()[0u64..lim], '\n')
+        .Mem { text } => {
+            let b: [u8] = text
+            let lim = if off > b.len() { b.len() } else { off }
+            std.bytes.count_byte(b[0u64..lim], '\n')
         }
-        .Gap { buf, gap_start, gap_end } => {
-            let v = buf.view_of()
+        .Gap => {
+            let v = s.gap_buf.view_of()
+            let gap_start = s.gap_start
+            let gap_end = s.gap_end
             let lim1 = if off < gap_start { off } else { gap_start }
             let n = std.bytes.count_byte(v[0u64..lim1], '\n')
             if off > gap_start {
@@ -929,22 +1029,23 @@ priv fn count_nl_before(s: TextStore, ci: u64, off: u64) -> u64 {
 priv fn append_chunk_slice_cached(s: TextStore, ci: u64, start: u64, end: u64, mut out: std.bytes.Bytes) {
     if end <= start || ci >= s.chunks.len() { return }
     match s.chunks[ci].data {
-        .Mem { bytes } => {
-            let n = bytes.len()
+        .Mem { text } => {
+            let b: [u8] = text
+            let n = b.len()
             let a = if start > n { n } else { start }
-            let b = if end > n { n } else { end }
-            if b > a { out.push_bytes(bytes.view_of()[a..b]) }
+            let e = if end > n { n } else { end }
+            if e > a { out.push_bytes(b[a..e]) }
         }
-        .Gap { buf, gap_start, gap_end } => {
-            append_gap_slice(buf, gap_start, gap_end, start, end, mut out)
+        .Gap => {
+            append_gap_slice(s.gap_buf, s.gap_start, s.gap_end, start, end, mut out)
         }
         .File { .. } => {
             if find_cache_slot(s, ci) is .Some(slot) {
-                let bytes = s.cache[slot].bytes.view_of()
+                let bytes: [u8] = s.cache[slot].text
                 let n = bytes.len()
                 let a = if start > n { n } else { start }
-                let b = if end > n { n } else { end }
-                if b > a { out.push_bytes(bytes[a..b]) }
+                let e = if end > n { n } else { end }
+                if e > a { out.push_bytes(bytes[a..e]) }
             }
         }
     }
@@ -953,12 +1054,16 @@ priv fn append_chunk_slice_cached(s: TextStore, ci: u64, start: u64, end: u64, m
 priv fn chunk_byte_cached(s: TextStore, ci: u64, off: u64) -> Option<u8> {
     if ci >= s.chunks.len() { return .None }
     match s.chunks[ci].data {
-        .Mem { bytes } => if off < bytes.len() { .Some(bytes[off]) } else { .None }
-        .Gap { buf, gap_start, gap_end } => gap_byte(buf, gap_start, gap_end, off)
+        .Mem { text } => {
+            let b: [u8] = text
+            if off < b.len() { .Some(b[off]) } else { .None }
+        }
+        .Gap => gap_byte(s.gap_buf, s.gap_start, s.gap_end, off)
         .File { .. } => {
             if find_cache_slot(s, ci) is .Some(slot) {
-                if off < s.cache[slot].bytes.len() {
-                    return .Some(s.cache[slot].bytes[off])
+                let b: [u8] = s.cache[slot].text
+                if off < b.len() {
+                    return .Some(b[off])
                 }
             }
             .None
@@ -996,24 +1101,107 @@ priv fn line_chunk_endpoints(s: TextStore, line_idx: u64) -> (u64, u64, u64, u64
     (start_ci, start_off, end_ci, end_off)
 }
 
-pub fn store_line_cached(s: TextStore, line_idx: u64) -> str {
+pub fn store_line_bytes_cached(s: TextStore, line_idx: u64) -> Option<[u8]> {
+    let empty: [u8] = ""
     let total = store_line_count(s)
-    if total == 0u64 || line_idx >= total || s.total_bytes == 0u64 { return "" }
+    if total == 0u64 || line_idx >= total || s.total_bytes == 0u64 {
+        return .Some(empty)
+    }
+    let (start_ci, start_off, end_ci, end_off) = line_chunk_endpoints(s, line_idx)
+    if start_ci != end_ci { return .None }
+    if end_off <= start_off { return .Some(empty) }
+    match s.chunks[start_ci].data {
+        .Mem { text } => {
+            let b: [u8] = text
+            let n = b.len()
+            let a = if start_off > n { n } else { start_off }
+            let e = if end_off > n { n } else { end_off }
+            if e > a && b[e - 1u64] == '\r' { e -= 1u64 }
+            .Some(b[a..e])
+        }
+        .File { .. } => {
+            if find_cache_slot(s, start_ci) is .Some(slot) {
+                let b: [u8] = s.cache[slot].text
+                let n = b.len()
+                let a = if start_off > n { n } else { start_off }
+                let e = if end_off > n { n } else { end_off }
+                if e > a && b[e - 1u64] == '\r' { e -= 1u64 }
+                return .Some(b[a..e])
+            }
+            .None
+        }
+        .Gap => {
+            let v = s.gap_buf.view_of()
+            let gap_start = s.gap_start
+            let gap_end = s.gap_end
+            let logical_len = v.len() - (gap_end - gap_start)
+            let a = if start_off > logical_len { logical_len } else { start_off }
+            let e = if end_off > logical_len { logical_len } else { end_off }
+            if e <= a { return .Some(empty) }
+            if e <= gap_start {
+                if v[e - 1u64] == '\r' { e -= 1u64 }
+                return .Some(v[a..e])
+            }
+            if a >= gap_start {
+                let pa = gap_end + (a - gap_start)
+                let pe = gap_end + (e - gap_start)
+                if pe > pa && v[pe - 1u64] == '\r' { pe -= 1u64 }
+                return .Some(v[pa..pe])
+            }
+            .None
+        }
+    }
+}
+
+pub fn store_line_str_cached(s: TextStore, line_idx: u64) -> Option<view str> {
+    let total = store_line_count(s)
+    if total == 0u64 || line_idx >= total || s.total_bytes == 0u64 {
+        return .Some("")
+    }
+    let (start_ci, start_off, end_ci, end_off) = line_chunk_endpoints(s, line_idx)
+    if start_ci != end_ci { return .None }
+    if end_off <= start_off { return .Some("") }
+    match s.chunks[start_ci].data {
+        .Mem { text } => {
+            let b: [u8] = text
+            let n = b.len()
+            let a = if start_off > n { n } else { start_off }
+            let e = if end_off > n { n } else { end_off }
+            if e > a && b[e - 1u64] == '\r' { e -= 1u64 }
+            .Some(text[a..e])
+        }
+        .File { .. } => {
+            if find_cache_slot(s, start_ci) is .Some(slot) {
+                let b: [u8] = s.cache[slot].text
+                let n = b.len()
+                let a = if start_off > n { n } else { start_off }
+                let e = if end_off > n { n } else { end_off }
+                if e > a && b[e - 1u64] == '\r' { e -= 1u64 }
+                return .Some(s.cache[slot].text[a..e])
+            }
+            .None
+        }
+        .Gap => .None
+    }
+}
+
+pub fn store_copy_line_bytes_into(s: TextStore, line_idx: u64, mut out: std.bytes.Bytes) {
+    out.clear()
+    let total = store_line_count(s)
+    if total == 0u64 || line_idx >= total || s.total_bytes == 0u64 { return }
     let (start_ci, start_off, end_ci, end_off) = line_chunk_endpoints(s, line_idx)
     if start_ci == end_ci {
-        if end_off <= start_off { return "" }
+        if end_off <= start_off { return }
         let trim_end = end_off
         if trim_end > start_off {
             if chunk_byte_cached(s, start_ci, trim_end - 1u64) == .Some('\r') {
                 trim_end -= 1u64
             }
         }
-        if trim_end <= start_off { return "" }
-        let out = std.bytes.Bytes.with_capacity(trim_end - start_off)
+        if trim_end <= start_off { return }
         append_chunk_slice_cached(s, start_ci, start_off, trim_end, mut out)
-        return bytes_to_str_lossless(out)
+        return
     }
-    let out = std.bytes.Bytes.new()
     append_chunk_slice_cached(s, start_ci, start_off, s.chunks[start_ci].byte_len, mut out)
     let ci = start_ci + 1u64
     while ci < end_ci {
@@ -1021,14 +1209,19 @@ pub fn store_line_cached(s: TextStore, line_idx: u64) -> str {
         ci += 1u64
     }
     append_chunk_slice_cached(s, end_ci, 0u64, end_off, mut out)
-    let v = out.view_of()
-    let len = v.len()
-    if len > 0u64 && v[len - 1u64] == '\r' {
-        let trimmed = std.bytes.Bytes.with_capacity(len - 1u64)
-        trimmed.push_bytes(v[0u64..(len - 1u64)])
-        return bytes_to_str_lossless(trimmed)
+    let len = out.len()
+    if len > 0u64 && out.byte(len - 1u64) == '\r' {
+        out.truncate(len - 1u64)
     }
-    bytes_to_str_lossless(out)
+}
+
+pub fn store_line_cached(s: TextStore, line_idx: u64) -> str {
+    if store_line_str_cached(s, line_idx) is .Some(v) {
+        return v.to_owned()
+    }
+    let out = std.bytes.Bytes.new()
+    store_copy_line_bytes_into(s, line_idx, mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 pub fn store_line(mut s: TextStore, line_idx: u64) -> str needs { std.sys.Fs } {
@@ -1071,21 +1264,21 @@ priv fn materialize_chunk(mut s: TextStore, ci: u64) needs { std.sys.Fs } {
     if ci >= s.chunks.len() { return }
     match s.chunks[ci].data {
         .Mem { .. } => return
-        .Gap { .. } => {
+        .Gap => {
             flatten_gap_chunk(mut s, ci)
             return
         }
         .File { offset, len } => {
-            let raw: Vec<u8> = if find_cache_slot(s, ci) is .Some(slot) {
-                s.cache[slot].bytes.clone()
+            let raw: str = if find_cache_slot(s, ci) is .Some(slot) {
+                s.cache[slot].text.clone()
             } else {
                 let .Some(raw_fd) = store_ensure_fd(mut s) else { return }
-                load_file_chunk_with_raw(raw_fd, offset, len)
+                load_file_chunk_str_with_raw(raw_fd, offset, len)
             }
-            let nl = std.bytes.count_byte(raw.view_of(), '\n')
+            let nl = std.bytes.count_byte(raw, '\n')
             let blen = raw.len()
             s.chunks[ci] = Chunk {
-                data: .Mem { bytes: raw },
+                data: .Mem { text: raw },
                 byte_len: blen,
                 newlines: nl,
             }
@@ -1100,7 +1293,7 @@ priv fn ensure_gap_chunk(mut s: TextStore, ci: u64, at_off: u64, extra_need: u64
             flatten_gap_chunk(mut s, prev)
         }
     }
-    if s.chunks[ci].data is ChunkData.Gap { .. } {
+    if s.chunks[ci].data is ChunkData.Gap {
         s.active_gap_chunk = .Some(ci)
         return
     }
@@ -1108,22 +1301,25 @@ priv fn ensure_gap_chunk(mut s: TextStore, ci: u64, at_off: u64, extra_need: u64
     let old_nl = s.chunks[ci].newlines
     let old_len = s.chunks[ci].byte_len
     let slack = if extra_need + GAP_SLACK > GAP_SLACK { extra_need + GAP_SLACK } else { GAP_SLACK }
-    let buf = std.bytes.Bytes.with_capacity(old_len + slack)
+    s.gap_buf.clear()
+    s.gap_buf.reserve(old_len + slack)
     let split = if at_off > old_len { old_len } else { at_off }
-    if s.chunks[ci].data is ChunkData.Mem { bytes } {
-        let v = bytes.view_of()
+    if s.chunks[ci].data is ChunkData.Mem { text } {
+        let v: [u8] = text
         if split > 0u64 {
-            buf.push_bytes(v[0u64..split])
+            s.gap_buf.push_bytes(v[0u64..split])
         }
-        buf.resize(split + slack, 0u8)
+        s.gap_buf.resize(split + slack, 0u8)
         if split < old_len {
-            buf.push_bytes(v[split..old_len])
+            s.gap_buf.push_bytes(v[split..old_len])
         }
     } else {
-        buf.resize(slack, 0u8)
+        s.gap_buf.resize(slack, 0u8)
     }
+    s.gap_start = split
+    s.gap_end = split + slack
     s.chunks[ci] = Chunk {
-        data: .Gap { buf, gap_start: split, gap_end: split + slack },
+        data: .Gap,
         byte_len: old_len,
         newlines: old_nl,
     }
@@ -1134,11 +1330,11 @@ priv fn ensure_gap_chunk(mut s: TextStore, ci: u64, at_off: u64, extra_need: u64
 priv fn read_chunk_bytes_io(s: TextStore, ci: u64) -> Vec<u8> needs { std.sys.Fs } {
     if ci >= s.chunks.len() { return [] }
     match s.chunks[ci].data {
-        .Mem { bytes } => bytes.clone()
-        .Gap { buf, gap_start, gap_end } => gap_to_vec(buf, gap_start, gap_end)
+        .Mem { text } => std.bytes.of_str(text)
+        .Gap => gap_to_vec(s.gap_buf, s.gap_start, s.gap_end)
         .File { offset, len } => {
             if find_cache_slot(s, ci) is .Some(slot) {
-                return s.cache[slot].bytes.clone()
+                return std.bytes.of_str(s.cache[slot].text)
             }
             if s.read_fd is .Some(raw_fd) {
                 return load_file_chunk_with_raw(raw_fd, offset, len)
@@ -1176,7 +1372,7 @@ priv fn move_chunks_splice(mut s: TextStore, ci0: u64, ci1: u64, replacement_byt
     let next_chunks = Vec.with_capacity<Chunk>(cap)
     for i in 0u64..ci0 {
         let moved = std.mem.replace(mut old_chunks[i], Chunk {
-            data: .Mem { bytes: [] },
+            data: .Mem { text: "" },
             byte_len: 0u64,
             newlines: 0u64,
         })
@@ -1187,7 +1383,7 @@ priv fn move_chunks_splice(mut s: TextStore, ci0: u64, ci1: u64, replacement_byt
     }
     for i in (ci1 + 1u64)..old_n {
         let moved = std.mem.replace(mut old_chunks[i], Chunk {
-            data: .Mem { bytes: [] },
+            data: .Mem { text: "" },
             byte_len: 0u64,
             newlines: 0u64,
         })
@@ -1195,6 +1391,9 @@ priv fn move_chunks_splice(mut s: TextStore, ci0: u64, ci1: u64, replacement_byt
     }
     s.chunks = next_chunks
     s.active_gap_chunk = .None
+    s.gap_buf.clear()
+    s.gap_start = 0u64
+    s.gap_end = 0u64
     s.cache.clear()
     rebuild_index(mut s)
 }
@@ -1222,81 +1421,69 @@ pub fn store_replace_range(
         let next_len = (old_len - del_len) + rep_len
         if next_len <= CHUNK_MAX_BYTES && (next_len > 0u64 || s.chunks.len() == 1u64) {
             ensure_gap_chunk(mut s, ci0, off0, rep_len)
-            let moved_chunk = std.mem.replace(mut s.chunks[ci0], Chunk {
-                data: .Mem { bytes: [] },
-                byte_len: 0u64,
-                newlines: 0u64,
-            })
             let deleted: Vec<u8> = []
             let del_nl = 0u64
             let ins_nl = std.bytes.count_byte(replacement, '\n')
-            match move moved_chunk.data {
-                .Gap { buf, gap_start, gap_end } => {
-                    let gbuf = buf
-                    let gstart = gap_start
-                    let gend = gap_end
-                    if off0 < gstart {
-                        let dist = gstart - off0
-                        gbuf.copy_within(gend - dist, off0, dist)
-                        gstart = off0
-                        gend -= dist
-                    } else if off0 > gstart {
-                        let dist = off0 - gstart
-                        gbuf.copy_within(gstart, gend, dist)
-                        gstart += dist
-                        gend += dist
-                    }
-                    if del_len > 0u64 {
-                        let del_slice = gbuf.view_of()[gend..(gend + del_len)]
-                        del_nl = std.bytes.count_byte(del_slice, '\n')
-                        deleted = slice_to_vec(del_slice)
-                        gend += del_len
-                    }
-                    let avail = gend - gstart
-                    if rep_len > avail {
-                        let target_gap = if rep_len + GAP_SLACK > GAP_SLACK * 2u64 { rep_len + GAP_SLACK } else { GAP_SLACK * 2u64 }
-                        let add = target_gap - avail
-                        let cur_total = gbuf.len()
-                        let tail_len = cur_total - gend
-                        gbuf.resize(cur_total + add, 0u8)
-                        if tail_len > 0u64 {
-                            gbuf.copy_within(gend + add, gend, tail_len)
-                        }
-                        gend += add
-                    }
-                    if rep_len > 0u64 {
-                        gbuf.copy_from_slice(gstart, replacement, 0u64, rep_len)
-                        gstart += rep_len
-                    }
-                    let new_nl = (old_nl - del_nl) + ins_nl
-                    s.chunks[ci0] = Chunk {
-                        data: .Gap { buf: gbuf, gap_start: gstart, gap_end: gend },
-                        byte_len: next_len,
-                        newlines: new_nl,
-                    }
-                    let sb0 = ci0 / CHUNK_SUPER_SIZE
-                    let n_sup = s.super_bytes.len()
-                    for sb in sb0..n_sup {
-                        s.super_bytes[sb] = (s.super_bytes[sb] - old_len) + next_len
-                        s.super_newlines[sb] = (s.super_newlines[sb] - old_nl) + new_nl
-                    }
-                    s.total_bytes = (s.total_bytes - old_len) + next_len
-                    s.total_newlines = (s.total_newlines - old_nl) + new_nl
-                    invalidate_cache_chunk(mut s, ci0)
-                    if ci0 + 1u64 == s.chunks.len() {
-                        update_ends_with_nl_mem(mut s)
-                    }
-                    return deleted
-                }
-                _ => ()
+            let gstart = s.gap_start
+            let gend = s.gap_end
+            if off0 < gstart {
+                let dist = gstart - off0
+                s.gap_buf.copy_within(gend - dist, off0, dist)
+                gstart = off0
+                gend -= dist
+            } else if off0 > gstart {
+                let dist = off0 - gstart
+                s.gap_buf.copy_within(gstart, gend, dist)
+                gstart += dist
+                gend += dist
             }
+            if del_len > 0u64 {
+                let del_slice = s.gap_buf.view_of()[gend..(gend + del_len)]
+                del_nl = std.bytes.count_byte(del_slice, '\n')
+                deleted = slice_to_vec(del_slice)
+                gend += del_len
+            }
+            let avail = gend - gstart
+            if rep_len > avail {
+                let target_gap = if rep_len + GAP_SLACK > GAP_SLACK * 2u64 { rep_len + GAP_SLACK } else { GAP_SLACK * 2u64 }
+                let add = target_gap - avail
+                let cur_total = s.gap_buf.len()
+                let tail_len = cur_total - gend
+                s.gap_buf.resize(cur_total + add, 0u8)
+                if tail_len > 0u64 {
+                    s.gap_buf.copy_within(gend + add, gend, tail_len)
+                }
+                gend += add
+            }
+            if rep_len > 0u64 {
+                s.gap_buf.copy_from_slice(gstart, replacement, 0u64, rep_len)
+                gstart += rep_len
+            }
+            s.gap_start = gstart
+            s.gap_end = gend
+            let new_nl = (old_nl - del_nl) + ins_nl
+            s.chunks[ci0].byte_len = next_len
+            s.chunks[ci0].newlines = new_nl
+            let sb0 = ci0 / CHUNK_SUPER_SIZE
+            let n_sup = s.super_bytes.len()
+            for sb in sb0..n_sup {
+                s.super_bytes[sb] = (s.super_bytes[sb] - old_len) + next_len
+                s.super_newlines[sb] = (s.super_newlines[sb] - old_nl) + new_nl
+            }
+            s.total_bytes = (s.total_bytes - old_len) + next_len
+            s.total_newlines = (s.total_newlines - old_nl) + new_nl
+            invalidate_cache_chunk(mut s, ci0)
+            if ci0 + 1u64 == s.chunks.len() {
+                update_ends_with_nl_mem(mut s)
+            }
+            return deleted
         }
         store_flatten_active_gap(mut s)
         materialize_chunk(mut s, ci0)
         let deleted: Vec<u8> = []
         let merged = std.bytes.Bytes.with_capacity(next_len)
-        if s.chunks[ci0].data is ChunkData.Mem { bytes } {
-            let v = bytes.view_of()
+        if s.chunks[ci0].data is ChunkData.Mem { text } {
+            let v: [u8] = text
             if off1 > off0 {
                 deleted = slice_to_vec(v[off0..off1])
             }
@@ -1313,8 +1500,8 @@ pub fn store_replace_range(
     materialize_chunk(mut s, ci1)
     let del_buf = std.bytes.Bytes.new()
     let merged = std.bytes.Bytes.new()
-    if s.chunks[ci0].data is ChunkData.Mem { bytes } {
-        let v = bytes.view_of()
+    if s.chunks[ci0].data is ChunkData.Mem { text } {
+        let v: [u8] = text
         merged.push_bytes(v[0u64..off0])
         del_buf.push_bytes(v[off0..v.len()])
     }
@@ -1325,8 +1512,8 @@ pub fn store_replace_range(
         mid += 1u64
     }
     merged.push_bytes(replacement)
-    if s.chunks[ci1].data is ChunkData.Mem { bytes } {
-        let v = bytes.view_of()
+    if s.chunks[ci1].data is ChunkData.Mem { text } {
+        let v: [u8] = text
         del_buf.push_bytes(v[0u64..off1])
         merged.push_bytes(v[off1..v.len()])
     }
@@ -1344,8 +1531,8 @@ pub fn store_extract_bytes(s: TextStore, byte_start: u64, byte_end: u64) -> Vec<
     let out = std.bytes.Bytes.with_capacity(b1 - b0)
     if ci0 == ci1 {
         match s.chunks[ci0].data {
-            .Gap { buf, gap_start, gap_end } => {
-                append_gap_slice(buf, gap_start, gap_end, off0, off1, mut out)
+            .Gap => {
+                append_gap_slice(s.gap_buf, s.gap_start, s.gap_end, off0, off1, mut out)
             }
             _ => {
                 let raw = read_chunk_bytes_io(s, ci0)
@@ -1377,12 +1564,19 @@ pub fn store_extract_bytes(s: TextStore, byte_start: u64, byte_end: u64) -> Vec<
 
 pub fn store_to_text_cached(s: TextStore) -> str {
     let out = std.bytes.Bytes.with_capacity(s.total_bytes + 1u64)
+    let scratch = std.bytes.Bytes.new()
     let n = store_line_count(s)
     for i in 0u64..n {
-        out.push_str(store_line_cached(s, i))
+        match store_line_bytes_cached(s, i) {
+            .Some(line) => out.push_bytes(line)
+            .None => {
+                store_copy_line_bytes_into(s, i, mut scratch)
+                out.push_bytes(scratch.view_of())
+            }
+        }
         out.push_byte('\n')
     }
-    bytes_to_str_lossless(out)
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 pub fn store_write_atomic(mut s: TextStore, path: str) -> (bool, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -1416,16 +1610,16 @@ pub fn store_write_atomic(mut s: TextStore, path: str) -> (bool, u64) needs { st
         let ci = 0u64
         while ci < n_chunks {
             match s.chunks[ci].data {
-                .Mem { bytes } => {
+                .Mem { text } => {
                     let chunk_start = written
                     let clen = s.chunks[ci].byte_len
                     let cnl = s.chunks[ci].newlines
-                    if !bytes.is_empty() {
-                        af.write_all(bytes.view_of()) catch { e => { af.abort(); fail e } }
+                    if !text.is_empty() {
+                        af.write_all(text) catch { e => { af.abort(); fail e } }
                         if out_len < LARGE_FILE_THRESHOLD {
-                            hash_buf.push_bytes(bytes.view_of())
+                            hash_buf.push_str(text)
                         }
-                        written += bytes.len()
+                        written += text.len()
                     }
                     if out_len >= LARGE_FILE_THRESHOLD && clen > 0u64 {
                         new_chunks.push(Chunk {
@@ -1436,11 +1630,13 @@ pub fn store_write_atomic(mut s: TextStore, path: str) -> (bool, u64) needs { st
                     }
                     ci += 1u64
                 }
-                .Gap { buf, gap_start, gap_end } => {
+                .Gap => {
                     let chunk_start = written
                     let clen = s.chunks[ci].byte_len
                     let cnl = s.chunks[ci].newlines
-                    let v = buf.view_of()
+                    let v = s.gap_buf.view_of()
+                    let gap_start = s.gap_start
+                    let gap_end = s.gap_end
                     if gap_start > 0u64 {
                         af.write_all(v[0u64..gap_start]) catch { e => { af.abort(); fail e } }
                         if out_len < LARGE_FILE_THRESHOLD {
@@ -1520,17 +1716,19 @@ pub fn store_write_atomic(mut s: TextStore, path: str) -> (bool, u64) needs { st
             let clen = s.chunks[ci].byte_len
             let cnl = s.chunks[ci].newlines
             match s.chunks[ci].data {
-                .Mem { bytes } => {
-                    if !bytes.is_empty() {
-                        af.write_all(bytes.view_of()) catch { e => { af.abort(); fail e } }
+                .Mem { text } => {
+                    if !text.is_empty() {
+                        af.write_all(text) catch { e => { af.abort(); fail e } }
                         if out_len < LARGE_FILE_THRESHOLD {
-                            hash_buf.push_bytes(bytes.view_of())
+                            hash_buf.push_str(text)
                         }
-                        written += bytes.len()
+                        written += text.len()
                     }
                 }
-                .Gap { buf, gap_start, gap_end } => {
-                    let v = buf.view_of()
+                .Gap => {
+                    let v = s.gap_buf.view_of()
+                    let gap_start = s.gap_start
+                    let gap_end = s.gap_end
                     if gap_start > 0u64 {
                         af.write_all(v[0u64..gap_start]) catch { e => { af.abort(); fail e } }
                         if out_len < LARGE_FILE_THRESHOLD {
@@ -1589,6 +1787,9 @@ pub fn store_write_atomic(mut s: TextStore, path: str) -> (bool, u64) needs { st
     if out_len >= LARGE_FILE_THRESHOLD {
         s.chunks = new_chunks
         s.active_gap_chunk = .None
+        s.gap_buf.clear()
+        s.gap_start = 0u64
+        s.gap_end = 0u64
         s.cache.clear()
         rebuild_index(mut s)
         s.ends_with_nl = true

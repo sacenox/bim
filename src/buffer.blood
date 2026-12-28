@@ -37,6 +37,18 @@ pub fn buffer_byte_len(b: Buffer) -> u64 {
     b.store.total_bytes
 }
 
+pub fn buffer_line_bytes_cached(b: Buffer, line: u64) -> Option<[u8]> {
+    store_line_bytes_cached(b.store, line)
+}
+
+pub fn buffer_line_str_cached(b: Buffer, line: u64) -> Option<view str> {
+    store_line_str_cached(b.store, line)
+}
+
+pub fn buffer_copy_line_bytes_into(b: Buffer, line: u64, mut out: std.bytes.Bytes) {
+    store_copy_line_bytes_into(b.store, line, mut out)
+}
+
 pub fn buffer_line_cached(b: Buffer, line: u64) -> str {
     store_line_cached(b.store, line)
 }
@@ -49,12 +61,19 @@ pub fn buffer_ensure_lines(mut b: Buffer, start_line: u64, end_line: u64) needs 
     store_ensure_lines(mut b.store, start_line, end_line)
 }
 
-pub fn char_count(s: str) -> u64 {
+pub fn utf8_char_len(lead: u8) -> u64 {
+    if lead < 0xc0u8 { return 1u64 }
+    if lead < 0xe0u8 { return 2u64 }
+    if lead < 0xf0u8 { return 3u64 }
+    4u64
+}
+
+pub fn char_count_bytes(b: [u8]) -> u64 {
     let n = 0u64
-    let len = s.len()
+    let len = b.len()
     let i = 0u64
     while i < len {
-        if (s.byte(i) & 0xc0u8) != 0x80u8 {
+        if (b[i] & 0xc0u8) != 0x80u8 {
             n += 1u64
         }
         i += 1u64
@@ -62,29 +81,52 @@ pub fn char_count(s: str) -> u64 {
     n
 }
 
-pub fn byte_of_char(s: str, char_idx: u64) -> u64 {
+pub fn char_count(s: str) -> u64 {
+    char_count_bytes(s)
+}
+
+pub fn byte_of_char_bytes(b: [u8], char_idx: u64) -> u64 {
     let cur = 0u64
     let byte_at = 0u64
-    let len = s.len()
+    let len = b.len()
     while byte_at < len && cur < char_idx {
-        let b = s.byte(byte_at)
-        if b < 0x80u8 {
-            byte_at += 1u64
-        } else {
-            let dec = std.text.decode_char(s, byte_at)
-            byte_at += if dec.len == 0u64 { 1u64 } else { dec.len }
-        }
+        let step = utf8_char_len(b[byte_at])
+        byte_at = if byte_at + step <= len { byte_at + step } else { len }
         cur += 1u64
     }
     byte_at
 }
 
-pub fn char_of_byte(s: str, byte_target: u64) -> u64 {
-    let limit = if byte_target > s.len() { s.len() } else { byte_target }
+pub fn byte_of_char(s: str, char_idx: u64) -> u64 {
+    byte_of_char_bytes(s, char_idx)
+}
+
+pub fn char_of_byte_bytes(b: [u8], byte_target: u64) -> u64 {
+    let limit = if byte_target > b.len() { b.len() } else { byte_target }
     let cur = 0u64
     let i = 0u64
     while i < limit {
-        if (s.byte(i) & 0xc0u8) != 0x80u8 {
+        if (b[i] & 0xc0u8) != 0x80u8 {
+            cur += 1u64
+        }
+        i += 1u64
+    }
+    cur
+}
+
+pub fn char_of_byte(s: str, byte_target: u64) -> u64 {
+    char_of_byte_bytes(s, byte_target)
+}
+
+pub fn char_of_byte_from_bytes(b: [u8], from_byte: u64, from_char: u64, byte_target: u64) -> u64 {
+    let limit = if byte_target > b.len() { b.len() } else { byte_target }
+    if limit <= from_byte {
+        return char_of_byte_bytes(b, limit)
+    }
+    let cur = from_char
+    let i = from_byte
+    while i < limit {
+        if (b[i] & 0xc0u8) != 0x80u8 {
             cur += 1u64
         }
         i += 1u64
@@ -93,19 +135,7 @@ pub fn char_of_byte(s: str, byte_target: u64) -> u64 {
 }
 
 pub fn char_of_byte_from(s: str, from_byte: u64, from_char: u64, byte_target: u64) -> u64 {
-    let limit = if byte_target > s.len() { s.len() } else { byte_target }
-    if limit <= from_byte {
-        return char_of_byte(s, limit)
-    }
-    let cur = from_char
-    let i = from_byte
-    while i < limit {
-        if (s.byte(i) & 0xc0u8) != 0x80u8 {
-            cur += 1u64
-        }
-        i += 1u64
-    }
-    cur
+    char_of_byte_from_bytes(s, from_byte, from_char, byte_target)
 }
 
 pub fn char_at(s: str, char_idx: u64) -> Option<u32> {
@@ -115,11 +145,8 @@ pub fn char_at(s: str, char_idx: u64) -> Option<u32> {
     .Some(dec.c)
 }
 
-pub fn bytes_to_str_lossless(b: std.bytes.Bytes) -> str {
-    match try b.to_str() {
-        .Ok(s) => s
-        .Err(_) => ""
-    }
+pub fn bytes_to_str_lossless(move b: std.bytes.Bytes) -> str {
+    std.bytes.Bytes.into_str_lossy(move b)
 }
 
 priv fn path_ext_lower(p: str) -> str {
@@ -146,7 +173,7 @@ pub fn encode_char(ch: u32) -> str {
         b.push_byte((0x80u32 | ((ch >> 6u32) & 0x3fu32)).to_u8())
         b.push_byte((0x80u32 | (ch & 0x3fu32)).to_u8())
     }
-    bytes_to_str_lossless(b)
+    bytes_to_str_lossless(move b)
 }
 
 pub fn slice_chars(s: str, c0: u64, c1: u64) -> str {
@@ -202,7 +229,7 @@ pub fn sanitize_single_line(text: str) -> str {
         }
         i += 1u64
     }
-    bytes_to_str_lossless(out)
+    bytes_to_str_lossless(move out)
 }
 
 pub fn split_lines_preserve(text: str) -> Vec<str> {
@@ -372,7 +399,14 @@ pub fn clamp_pos(b: Buffer, pos: Pos, insert_mode: bool) -> Pos {
     if n == 0u64 { return Pos {} }
     let max_line = n - 1u64
     let line = if pos.line > max_line { max_line } else { pos.line }
-    let len = char_count(buffer_line_cached(b, line))
+    let len = match buffer_line_bytes_cached(b, line) {
+        .Some(bytes) => char_count_bytes(bytes)
+        .None => {
+            let scratch = std.bytes.Bytes.new()
+            buffer_copy_line_bytes_into(b, line, mut scratch)
+            char_count_bytes(scratch.view_of())
+        }
+    }
     let max_col = if insert_mode {
         len
     } else if len == 0u64 {
@@ -492,12 +526,17 @@ pub fn insert_char(mut b: Buffer, pos: Pos, ch: u32) -> Pos needs { std.sys.Fs }
     insert_str(mut b, pos, encode_char(ch))
 }
 
-pub fn leading_spaces(s: str) -> u64 {
+pub fn leading_spaces_bytes(b: [u8]) -> u64 {
     let n = 0u64
-    while n < s.len() && s.byte(n) == ' ' {
+    let len = b.len()
+    while n < len && b[n] == ' ' {
         n += 1u64
     }
     n
+}
+
+pub fn leading_spaces(s: str) -> u64 {
+    leading_spaces_bytes(s)
 }
 
 pub fn repeat_spaces(count: u64) -> str {
@@ -505,7 +544,7 @@ pub fn repeat_spaces(count: u64) -> str {
     for _ in 0u64..count {
         b.push_byte(' ')
     }
-    bytes_to_str_lossless(b)
+    bytes_to_str_lossless(move b)
 }
 
 pub fn insert_newline_autoindent(mut b: Buffer, pos: Pos) -> Pos needs { std.sys.Fs } {
@@ -581,7 +620,7 @@ pub fn extract_lines(mut b: Buffer, l0: u64, l1: u64) -> str needs { std.sys.Fs 
         out.push_str(buffer_line(mut b, i))
         if i < hi { out.push_byte('\n') }
     }
-    bytes_to_str_lossless(out)
+    bytes_to_str_lossless(move out)
 }
 
 pub fn delete_lines(mut b: Buffer, l0: u64, l1: u64) -> (str, Pos) needs { std.sys.Fs } {
@@ -640,7 +679,7 @@ pub fn extract_range(mut b: Buffer, a: Pos, c: Pos, inclusive: bool) -> str need
     let end_c = if inclusive { p1.col + 1u64 } else { p1.col }
     let b1 = byte_of_char(last, end_c)
     out.push_str(last[0u64..b1])
-    bytes_to_str_lossless(out)
+    bytes_to_str_lossless(move out)
 }
 
 pub fn delete_range(mut b: Buffer, a: Pos, c: Pos, inclusive: bool) -> (str, Pos) needs { std.sys.Fs } {
@@ -768,15 +807,21 @@ pub fn join_line(mut b: Buffer, line: u64) -> Pos needs { std.sys.Fs } {
     clamp_pos_io(mut b, Pos { line, col: join_col }, false)
 }
 
-pub fn first_non_blank(line: str) -> u64 {
-    let col = 0u64
-    for ch in line.chars() {
-        if ch != ' ' && ch != '\t' {
-            return col
+pub fn first_non_blank_bytes(b: [u8]) -> u64 {
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        let c = b[i]
+        if c != ' ' && c != '\t' {
+            return i
         }
-        col += 1u64
+        i += 1u64
     }
     0u64
+}
+
+pub fn first_non_blank(line: str) -> u64 {
+    first_non_blank_bytes(line)
 }
 
 pub fn is_word_char(ch: u32) -> bool {
@@ -1080,6 +1125,46 @@ pub fn is_smart_case_sensitive(needle: str) -> bool {
     false
 }
 
+priv fn find_bytes_from(hay: [u8], pat: [u8], sensitive: bool, at: u64) -> Option<u64> {
+    let n = hay.len()
+    let plen = pat.len()
+    if plen == 0u64 || at + plen > n { return .None }
+    if sensitive {
+        let hit = std.bytes.find(hay, at, n, pat)
+        return if hit < n { .Some(hit) } else { .None }
+    }
+    match find_first_ascii_ci(hay[at..n], pat) {
+        .Some(rel) => .Some(at + rel)
+        .None => .None
+    }
+}
+
+priv fn scan_line_matches_into(
+    hay: [u8],
+    li: u64,
+    pat: [u8],
+    pat_chars: u64,
+    pat_step: u64,
+    sensitive: bool,
+    mut out: Vec<SearchMatch>,
+) {
+    let at = 0u64
+    let scan_byte = 0u64
+    let scan_col = 0u64
+    while at + pat.len() <= hay.len() {
+        let .Some(byte_pos) = find_bytes_from(hay, pat, sensitive, at) else { break }
+        let col = char_of_byte_from_bytes(hay, scan_byte, scan_col, byte_pos)
+        scan_byte = byte_pos
+        scan_col = col
+        out.push(SearchMatch {
+            line: li,
+            start_col: col,
+            end_col: col + pat_chars,
+        })
+        at = byte_pos + pat_step
+    }
+}
+
 pub fn find_matches_in_range(b: Buffer, needle: str, start_line: u64, end_line: u64) -> Vec<SearchMatch> {
     let out: Vec<SearchMatch> = []
     let n = buffer_line_count(b)
@@ -1087,58 +1172,66 @@ pub fn find_matches_in_range(b: Buffer, needle: str, start_line: u64, end_line: 
     let hi = if end_line < n { end_line } else { n }
     let sensitive = is_smart_case_sensitive(needle)
     let pat = if sensitive { needle.clone() } else { lower_ascii(needle) }
-    let pat_chars = char_count(pat)
-    let pat_len = if pat.len() == 0u64 { 1u64 } else { pat.len() }
+    let pat_bytes: [u8] = pat
+    let pat_chars = char_count_bytes(pat_bytes)
+    let pat_step = if pat_bytes.len() == 0u64 { 1u64 } else { pat_bytes.len() }
+    let scratch = std.bytes.Bytes.new()
     for li in start_line..hi {
-        let raw_line = buffer_line_cached(b, li)
-        let hay = if sensitive { raw_line } else { lower_ascii(raw_line) }
-        let at = 0u64
-        let scan_byte = 0u64
-        let scan_col = 0u64
-        while at + pat.len() <= hay.len() {
-            let found = try hay.find_from(pat, at)
-            let .Ok(byte_pos) = found else { break }
-            let col = char_of_byte_from(hay, scan_byte, scan_col, byte_pos)
-            scan_byte = byte_pos
-            scan_col = col
-            out.push(SearchMatch {
-                line: li,
-                start_col: col,
-                end_col: col + pat_chars,
-            })
-            at = byte_pos + pat_len
+        match buffer_line_bytes_cached(b, li) {
+            .Some(raw) => scan_line_matches_into(raw, li, pat_bytes, pat_chars, pat_step, sensitive, mut out)
+            .None => {
+                buffer_copy_line_bytes_into(b, li, mut scratch)
+                scan_line_matches_into(scratch.view_of(), li, pat_bytes, pat_chars, pat_step, sensitive, mut out)
+            }
         }
     }
     out
 }
 
-priv fn find_in_line_after(line: str, pat: str, sensitive: bool, after_col: u64) -> Option<u64> {
-    let hay = if sensitive { line } else { lower_ascii(line) }
-    let start_b = byte_of_char(hay, after_col)
-    if start_b + pat.len() > hay.len() { return .None }
-    let found = try hay.find_from(pat, start_b)
-    let .Ok(bp) = found else { return .None }
-    .Some(char_of_byte_from(hay, start_b, after_col, bp))
+priv fn find_in_line_after_bytes(hay: [u8], pat: [u8], sensitive: bool, after_col: u64) -> Option<u64> {
+    let start_b = byte_of_char_bytes(hay, after_col)
+    let .Some(bp) = find_bytes_from(hay, pat, sensitive, start_b) else { return .None }
+    .Some(char_of_byte_from_bytes(hay, start_b, after_col, bp))
 }
 
-priv fn find_in_line_before(line: str, pat: str, sensitive: bool, before_col: u64) -> Option<u64> {
-    let hay = if sensitive { line } else { lower_ascii(line) }
-    let pat_len = if pat.len() == 0u64 { 1u64 } else { pat.len() }
+priv fn find_in_line_before_bytes(hay: [u8], pat: [u8], sensitive: bool, before_col: u64) -> Option<u64> {
+    let pat_step = if pat.len() == 0u64 { 1u64 } else { pat.len() }
     let at = 0u64
     let scan_b = 0u64
     let scan_c = 0u64
     let best: Option<u64> = .None
     while at + pat.len() <= hay.len() {
-        let found = try hay.find_from(pat, at)
-        let .Ok(bp) = found else { break }
-        let col = char_of_byte_from(hay, scan_b, scan_c, bp)
+        let .Some(bp) = find_bytes_from(hay, pat, sensitive, at) else { break }
+        let col = char_of_byte_from_bytes(hay, scan_b, scan_c, bp)
         if col >= before_col { break }
         best = .Some(col)
         scan_b = bp
         scan_c = col
-        at = bp + pat_len
+        at = bp + pat_step
     }
     best
+}
+
+priv fn find_in_buffer_line_after(mut b: Buffer, line_idx: u64, pat: [u8], sensitive: bool, after_col: u64, mut scratch: std.bytes.Bytes) -> Option<u64> needs { std.sys.Fs } {
+    buffer_ensure_lines(mut b, line_idx, line_idx)
+    match buffer_line_bytes_cached(b, line_idx) {
+        .Some(raw) => find_in_line_after_bytes(raw, pat, sensitive, after_col)
+        .None => {
+            buffer_copy_line_bytes_into(b, line_idx, mut scratch)
+            find_in_line_after_bytes(scratch.view_of(), pat, sensitive, after_col)
+        }
+    }
+}
+
+priv fn find_in_buffer_line_before(mut b: Buffer, line_idx: u64, pat: [u8], sensitive: bool, before_col: u64, mut scratch: std.bytes.Bytes) -> Option<u64> needs { std.sys.Fs } {
+    buffer_ensure_lines(mut b, line_idx, line_idx)
+    match buffer_line_bytes_cached(b, line_idx) {
+        .Some(raw) => find_in_line_before_bytes(raw, pat, sensitive, before_col)
+        .None => {
+            buffer_copy_line_bytes_into(b, line_idx, mut scratch)
+            find_in_line_before_bytes(scratch.view_of(), pat, sensitive, before_col)
+        }
+    }
 }
 
 priv fn match_ascii_ci_at(bytes: [u8], pos: u64, pat_lower: [u8]) -> bool {
@@ -1281,15 +1374,15 @@ pub fn find_next_match(mut b: Buffer, needle: str, cursor: Pos, forward: bool) -
     if total_lines == 0u64 { return .None }
     let sensitive = is_smart_case_sensitive(needle)
     let pat = if sensitive { needle.clone() } else { lower_ascii(needle) }
-    let pat_bytes = std.bytes.of_str(pat)
+    let pat_bytes: [u8] = pat
+    let scratch = std.bytes.Bytes.new()
     let cur_line = if cursor.line >= total_lines { total_lines - 1u64 } else { cursor.line }
-    let line_str = buffer_line(mut b, cur_line)
     if forward {
-        if find_in_line_after(line_str, pat, sensitive, cursor.col + 1u64) is .Some(c) {
+        if find_in_buffer_line_after(mut b, cur_line, pat_bytes, sensitive, cursor.col + 1u64, mut scratch) is .Some(c) {
             return .Some(Pos { line: cur_line, col: c })
         }
     } else if cursor.col > 0u64 {
-        if find_in_line_before(line_str, pat, sensitive, cursor.col) is .Some(c) {
+        if find_in_buffer_line_before(mut b, cur_line, pat_bytes, sensitive, cursor.col, mut scratch) is .Some(c) {
             return .Some(Pos { line: cur_line, col: c })
         }
     }
@@ -1309,8 +1402,7 @@ pub fn find_next_match(mut b: Buffer, needle: str, cursor: Pos, forward: bool) -
         let base_end_line = base_line + b.store.chunks[base_ci].newlines + 1u64
         let lim_same = if base_end_line < total_lines { base_end_line } else { total_lines }
         while check_line < lim_same {
-            let ls = buffer_line(mut b, check_line)
-            if find_in_line_after(ls, pat, sensitive, 0u64) is .Some(c) {
+            if find_in_buffer_line_after(mut b, check_line, pat_bytes, sensitive, 0u64, mut scratch) is .Some(c) {
                 return .Some(Pos { line: check_line, col: c })
             }
             check_line += 1u64
@@ -1324,10 +1416,10 @@ pub fn find_next_match(mut b: Buffer, needle: str, cursor: Pos, forward: bool) -
                     while step <= n_chunks {
                         let ci = (cur_ci + step) % n_chunks
                         match b.store.chunks[ci].data {
-                            .Mem { bytes } => {
-                                if chunk_find_first(bytes.view_of(), pat_bytes.view_of(), sensitive) is .Some(off) {
+                            .Mem { text } => {
+                                if chunk_find_first(text, pat_bytes, sensitive) is .Some(off) {
                                     let bl = chunk_start_line(b.store, ci)
-                                    let pos = pos_in_chunk_at(bytes.view_of(), bl, off)
+                                    let pos = pos_in_chunk_at(text, bl, off)
                                     if ci != cur_ci || pos.line < cur_line || (pos.line == cur_line && pos.col <= cursor.col) {
                                         return .Some(pos)
                                     }
@@ -1354,7 +1446,7 @@ pub fn find_next_match(mut b: Buffer, needle: str, cursor: Pos, forward: bool) -
                                     }
                                 }
                                 if read_slab_at(fd, run_off, run_len, mut slab) {
-                                    if chunk_find_first(slab.view_of(), pat_bytes.view_of(), sensitive) is .Some(off) {
+                                    if chunk_find_first(slab.view_of(), pat_bytes, sensitive) is .Some(off) {
                                         let bl = chunk_start_line(b.store, ci)
                                         let pos = pos_in_chunk_at(slab.view_of(), bl, off)
                                         if ci != cur_ci || pos.line < cur_line || (pos.line == cur_line && pos.col <= cursor.col) {
@@ -1364,7 +1456,7 @@ pub fn find_next_match(mut b: Buffer, needle: str, cursor: Pos, forward: bool) -
                                 }
                                 step += run_steps
                             }
-                            .Gap { .. } => {
+                            .Gap => {
                                 step += 1u64
                             }
                         }
@@ -1376,10 +1468,10 @@ pub fn find_next_match(mut b: Buffer, needle: str, cursor: Pos, forward: bool) -
         let step = 1u64
         while step <= n_chunks {
             let ci = (cur_ci + step) % n_chunks
-            if b.store.chunks[ci].data is ChunkData.Mem { bytes } {
-                if chunk_find_first(bytes.view_of(), pat_bytes.view_of(), sensitive) is .Some(off) {
+            if b.store.chunks[ci].data is ChunkData.Mem { text } {
+                if chunk_find_first(text, pat_bytes, sensitive) is .Some(off) {
                     let bl = chunk_start_line(b.store, ci)
-                    let pos = pos_in_chunk_at(bytes.view_of(), bl, off)
+                    let pos = pos_in_chunk_at(text, bl, off)
                     if ci != cur_ci || pos.line < cur_line || (pos.line == cur_line && pos.col <= cursor.col) {
                         return .Some(pos)
                     }
@@ -1393,8 +1485,7 @@ pub fn find_next_match(mut b: Buffer, needle: str, cursor: Pos, forward: bool) -
     let cl = cur_line
     while cl > base_line {
         cl -= 1u64
-        let ls = buffer_line(mut b, cl)
-        if find_in_line_before(ls, pat, sensitive, std.u64.MAX) is .Some(c) {
+        if find_in_buffer_line_before(mut b, cl, pat_bytes, sensitive, std.u64.MAX, mut scratch) is .Some(c) {
             return .Some(Pos { line: cl, col: c })
         }
     }
@@ -1407,10 +1498,10 @@ pub fn find_next_match(mut b: Buffer, needle: str, cursor: Pos, forward: bool) -
                 while step <= n_chunks {
                     let ci = (cur_ci + n_chunks - step) % n_chunks
                     match b.store.chunks[ci].data {
-                        .Mem { bytes } => {
-                            if chunk_find_last(bytes.view_of(), pat_bytes.view_of(), sensitive) is .Some(off) {
+                        .Mem { text } => {
+                            if chunk_find_last(text, pat_bytes, sensitive) is .Some(off) {
                                 let bl = chunk_start_line(b.store, ci)
-                                let pos = pos_in_chunk_at(bytes.view_of(), bl, off)
+                                let pos = pos_in_chunk_at(text, bl, off)
                                 if ci != cur_ci || pos.line > cur_line || (pos.line == cur_line && pos.col >= cursor.col) {
                                     return .Some(pos)
                                 }
@@ -1439,7 +1530,7 @@ pub fn find_next_match(mut b: Buffer, needle: str, cursor: Pos, forward: bool) -
                                 }
                             }
                             if read_slab_at(fd, run_off, run_len, mut slab) {
-                                if chunk_find_last(slab.view_of(), pat_bytes.view_of(), sensitive) is .Some(off) {
+                                if chunk_find_last(slab.view_of(), pat_bytes, sensitive) is .Some(off) {
                                     let bl = chunk_start_line(b.store, run_first_ci)
                                     let pos = pos_in_chunk_at(slab.view_of(), bl, off)
                                     if run_first_ci != cur_ci || pos.line > cur_line || (pos.line == cur_line && pos.col >= cursor.col) {
@@ -1449,7 +1540,7 @@ pub fn find_next_match(mut b: Buffer, needle: str, cursor: Pos, forward: bool) -
                             }
                             step += run_steps
                         }
-                        .Gap { .. } => {
+                        .Gap => {
                             step += 1u64
                         }
                     }
@@ -1461,10 +1552,10 @@ pub fn find_next_match(mut b: Buffer, needle: str, cursor: Pos, forward: bool) -
     let step = 1u64
     while step <= n_chunks {
         let ci = (cur_ci + n_chunks - step) % n_chunks
-        if b.store.chunks[ci].data is ChunkData.Mem { bytes } {
-            if chunk_find_last(bytes.view_of(), pat_bytes.view_of(), sensitive) is .Some(off) {
+        if b.store.chunks[ci].data is ChunkData.Mem { text } {
+            if chunk_find_last(text, pat_bytes, sensitive) is .Some(off) {
                 let bl = chunk_start_line(b.store, ci)
-                let pos = pos_in_chunk_at(bytes.view_of(), bl, off)
+                let pos = pos_in_chunk_at(text, bl, off)
                 if ci != cur_ci || pos.line > cur_line || (pos.line == cur_line && pos.col >= cursor.col) {
                     return .Some(pos)
                 }

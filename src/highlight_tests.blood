@@ -58,7 +58,7 @@ test "viewport highlight checkpoints preserve multiline state across edits and j
         }
         src.push_str("comment end */\n")
         src.push_str("fn real_code() -> i32 { return 7; }\n")
-        let text = bytes_to_str_lossless(src)
+        let text = bytes_to_str_lossless(move src)
         let b = buffer_from_text(BufferId { raw: 7u64 }, .Some("demo.rs"), text)
         let entry = HighlightCacheEntry {
             split_id: SplitId { raw: 1u64 },

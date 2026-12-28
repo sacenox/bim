@@ -21,10 +21,10 @@ priv fn is_wrap_break_byte(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '-' || b == '/' || b == ',' || b == ';'
 }
 
-pub fn wrap_line_into(line_idx: u64, line: str, max_cols: u64, enabled: bool, mut out: Vec<VisualRow>) {
+pub fn wrap_line_bytes_into(line_idx: u64, line: [u8], max_cols: u64, enabled: bool, mut out: Vec<VisualRow>) {
     let len = line.len()
     if !enabled || max_cols == 0u64 || len <= max_cols {
-        let total = char_count(line)
+        let total = char_count_bytes(line)
         out.push(VisualRow {
             line: line_idx,
             start_col: 0u64,
@@ -46,7 +46,7 @@ pub fn wrap_line_into(line_idx: u64, line: str, max_cols: u64, enabled: bool, mu
         let best_col = row_start_col
         let best_byte = row_start_byte
         while b < len && col < hard_col {
-            let byte_val = line.byte(b)
+            let byte_val = line[b]
             if byte_val < 0x80u8 {
                 if is_wrap_break_byte(byte_val) {
                     best_col = col + 1u64
@@ -54,8 +54,8 @@ pub fn wrap_line_into(line_idx: u64, line: str, max_cols: u64, enabled: bool, mu
                 }
                 b += 1u64
             } else {
-                let dec = std.text.decode_char(line, b)
-                b += if dec.len == 0u64 { 1u64 } else { dec.len }
+                let step = utf8_char_len(byte_val)
+                b = if b + step <= len { b + step } else { len }
             }
             col += 1u64
         }
@@ -86,6 +86,39 @@ pub fn wrap_line_into(line_idx: u64, line: str, max_cols: u64, enabled: bool, mu
         row_start_byte = end_byte
         first = false
     }
+}
+
+pub fn wrap_line_into(line_idx: u64, line: str, max_cols: u64, enabled: bool, mut out: Vec<VisualRow>) {
+    wrap_line_bytes_into(line_idx, line, max_cols, enabled, mut out)
+}
+
+pub fn wrap_buffer_line_cached_into(
+    b: Buffer,
+    line_idx: u64,
+    max_cols: u64,
+    enabled: bool,
+    mut scratch: std.bytes.Bytes,
+    mut out: Vec<VisualRow>,
+) {
+    match buffer_line_bytes_cached(b, line_idx) {
+        .Some(bytes) => wrap_line_bytes_into(line_idx, bytes, max_cols, enabled, mut out)
+        .None => {
+            buffer_copy_line_bytes_into(b, line_idx, mut scratch)
+            wrap_line_bytes_into(line_idx, scratch.view_of(), max_cols, enabled, mut out)
+        }
+    }
+}
+
+priv fn wrap_buffer_line_into(
+    mut b: Buffer,
+    line_idx: u64,
+    max_cols: u64,
+    enabled: bool,
+    mut scratch: std.bytes.Bytes,
+    mut out: Vec<VisualRow>,
+) needs { std.sys.Fs } {
+    buffer_ensure_lines(mut b, line_idx, line_idx)
+    wrap_buffer_line_cached_into(b, line_idx, max_cols, enabled, mut scratch, mut out)
 }
 
 pub fn wrap_line_rows(line_idx: u64, line: str, max_cols: u64, enabled: bool) -> Vec<VisualRow> {
@@ -123,8 +156,9 @@ pub fn pos_on_visual_row(r: VisualRow, desired_vcol: u64, insert_mode: bool) -> 
 }
 
 pub fn pos_vcol_in_buffer(mut b: Buffer, pos: Pos, max_cols: u64, soft_wrap: bool) -> u64 needs { std.sys.Fs } {
-    let line = buffer_line(mut b, pos.line)
-    let rows = wrap_line_rows(pos.line, line, max_cols, soft_wrap)
+    let scratch = std.bytes.Bytes.new()
+    let rows: Vec<VisualRow> = []
+    wrap_buffer_line_into(mut b, pos.line, max_cols, soft_wrap, mut scratch, mut rows)
     let (_, vc) = pos_subrow_and_vcol(rows.view_of(), pos.col)
     vc
 }
@@ -136,7 +170,9 @@ pub fn clamp_scroll_anchor(mut b: Buffer, anchor: ScrollAnchor, max_cols: u64, s
     if !soft_wrap {
         return ScrollAnchor { line, subrow: 0u64 }
     }
-    let rows = wrap_line_rows(line, buffer_line(mut b, line), max_cols, soft_wrap)
+    let scratch = std.bytes.Bytes.new()
+    let rows: Vec<VisualRow> = []
+    wrap_buffer_line_into(mut b, line, max_cols, soft_wrap, mut scratch, mut rows)
     let max_sub = if rows.len() > 0u64 { rows.len() - 1u64 } else { 0u64 }
     let sub = if anchor.subrow > max_sub { max_sub } else { anchor.subrow }
     ScrollAnchor { line, subrow: sub }
@@ -152,6 +188,7 @@ pub fn step_scroll_anchor(mut b: Buffer, anchor: ScrollAnchor, delta: i64, max_c
         let line = if next_i < 0 { 0u64 } else if next_i.to_u64() >= n { n - 1u64 } else { next_i.to_u64() }
         return ScrollAnchor { line, subrow: 0u64 }
     }
+    let scratch = std.bytes.Bytes.new()
     if delta > 0 {
         let rem = delta.to_u64()
         let line = cur.line
@@ -159,7 +196,7 @@ pub fn step_scroll_anchor(mut b: Buffer, anchor: ScrollAnchor, delta: i64, max_c
         let rows: Vec<VisualRow> = []
         while rem > 0u64 {
             rows.clear()
-            wrap_line_into(line, buffer_line(mut b, line), max_cols, soft_wrap, mut rows)
+            wrap_buffer_line_into(mut b, line, max_cols, soft_wrap, mut scratch, mut rows)
             let last_sub = if rows.len() > 0u64 { rows.len() - 1u64 } else { 0u64 }
             let avail = if last_sub > sub { last_sub - sub } else { 0u64 }
             if rem <= avail {
@@ -188,7 +225,7 @@ pub fn step_scroll_anchor(mut b: Buffer, anchor: ScrollAnchor, delta: i64, max_c
         rem -= sub + 1u64
         line -= 1u64
         rows.clear()
-        wrap_line_into(line, buffer_line(mut b, line), max_cols, soft_wrap, mut rows)
+        wrap_buffer_line_into(mut b, line, max_cols, soft_wrap, mut scratch, mut rows)
         sub = if rows.len() > 0u64 { rows.len() - 1u64 } else { 0u64 }
     }
     ScrollAnchor { line, subrow: sub }
@@ -211,13 +248,17 @@ pub fn move_visual_vertical_in_buffer(
     let n = buffer_line_count(b)
     if n == 0u64 { return Pos {} }
     let line = if pos.line >= n { n - 1u64 } else { pos.line }
-    let cur_rows = wrap_line_rows(line, buffer_line(mut b, line), opts.max_cols, opts.soft_wrap)
+    let scratch = std.bytes.Bytes.new()
+    let cur_rows: Vec<VisualRow> = []
+    wrap_buffer_line_into(mut b, line, opts.max_cols, opts.soft_wrap, mut scratch, mut cur_rows)
     let (sub, _) = pos_subrow_and_vcol(cur_rows.view_of(), pos.col)
     let dst = step_scroll_anchor(mut b, ScrollAnchor { line, subrow: sub }, delta, opts.max_cols, opts.soft_wrap)
     let dst_rows = if dst.line == line {
         cur_rows
     } else {
-        wrap_line_rows(dst.line, buffer_line(mut b, dst.line), opts.max_cols, opts.soft_wrap)
+        let out: Vec<VisualRow> = []
+        wrap_buffer_line_into(mut b, dst.line, opts.max_cols, opts.soft_wrap, mut scratch, mut out)
+        out
     }
     let idx = if dst.subrow < dst_rows.len() { dst.subrow } else { dst_rows.len() - 1u64 }
     pos_on_visual_row(dst_rows[idx], desired_vcol, opts.insert_mode)
@@ -236,7 +277,9 @@ pub fn ensure_cursor_scroll_anchor(
     let rows_h = if vis_rows < 1u64 { 1u64 } else { vis_rows }
     let top = clamp_scroll_anchor(mut b, scroll, max_cols, soft_wrap)
     let cur_line = if cursor.line >= n { n - 1u64 } else { cursor.line }
-    let cur_rows = wrap_line_rows(cur_line, buffer_line(mut b, cur_line), max_cols, soft_wrap)
+    let scratch = std.bytes.Bytes.new()
+    let cur_rows: Vec<VisualRow> = []
+    wrap_buffer_line_into(mut b, cur_line, max_cols, soft_wrap, mut scratch, mut cur_rows)
     let (cur_sub, _) = pos_subrow_and_vcol(cur_rows.view_of(), cursor.col)
     let cur_anchor = ScrollAnchor { line: cur_line, subrow: cur_sub }
     if cur_line < top.line || (cur_line == top.line && cur_sub < top.subrow) {
@@ -250,7 +293,7 @@ pub fn ensure_cursor_scroll_anchor(
     let tmp: Vec<VisualRow> = []
     while l < cur_line && dist < rows_h {
         tmp.clear()
-        wrap_line_into(l, buffer_line(mut b, l), max_cols, soft_wrap, mut tmp)
+        wrap_buffer_line_into(mut b, l, max_cols, soft_wrap, mut scratch, mut tmp)
         let cnt = tmp.len()
         if l == top.line {
             dist += if cnt > top.subrow { cnt - top.subrow } else { 0u64 }
@@ -298,9 +341,14 @@ pub fn build_viewport_rows_into(
     buffer_ensure_lines(mut b, top.line, preload_end)
     let line = top.line
     let tmp: Vec<VisualRow> = []
+    let scratch = std.bytes.Bytes.new()
     while line < n && out.len() < want {
         tmp.clear()
-        wrap_line_into(line, buffer_line(mut b, line), max_cols, soft_wrap, mut tmp)
+        if buffer_line_bytes_cached(b, line) is .Some(bytes) {
+            wrap_line_bytes_into(line, bytes, max_cols, soft_wrap, mut tmp)
+        } else {
+            wrap_buffer_line_into(mut b, line, max_cols, soft_wrap, mut scratch, mut tmp)
+        }
         let start_sub = if line == top.line { top.subrow } else { 0u64 }
         let s = start_sub
         while s < tmp.len() && out.len() < want {

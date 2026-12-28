@@ -46,6 +46,11 @@ priv fn tone_to_role(t: syntax.Tone) -> SyntaxRole {
 
 priv fn push_span(mut out: Vec<HighlightSpan>, start: u64, end: u64, role: SyntaxRole) {
     if end > start {
+        let n = out.len()
+        if n > 0u64 && out[n - 1u64].end == start && out[n - 1u64].role == role {
+            out[n - 1u64].end = end
+            return
+        }
         out.push(HighlightSpan { start, end, role })
     }
 }
@@ -62,33 +67,48 @@ priv fn is_ascii_digit(b: u8) -> bool {
     b >= '0' && b <= '9'
 }
 
-priv fn is_go_keyword(w: str) -> bool {
-    w == "func" || w == "package" || w == "import" || w == "return" || w == "if" || w == "else"
-        || w == "for" || w == "range" || w == "switch" || w == "case" || w == "default"
-        || w == "type" || w == "struct" || w == "interface" || w == "var" || w == "const"
-        || w == "defer" || w == "go" || w == "select" || w == "chan" || w == "map"
-        || w == "break" || w == "continue" || w == "fallthrough"
+priv fn bytes_eq_str(w: [u8], s: str) -> bool {
+    std.bytes.eq(w, s)
 }
 
-priv fn is_zig_keyword(w: str) -> bool {
-    w == "fn" || w == "pub" || w == "const" || w == "var" || w == "return" || w == "if" || w == "else"
-        || w == "while" || w == "for" || w == "switch" || w == "struct" || w == "enum" || w == "union"
-        || w == "error" || w == "try" || w == "catch" || w == "defer" || w == "errdefer"
-        || w == "comptime" || w == "inline" || w == "break" || w == "continue" || w == "test"
-        || w == "and" || w == "or" || w == "orelse"
+priv fn bytes_starts_with(b: [u8], prefix: str) -> bool {
+    let p: [u8] = prefix
+    b.len() >= p.len() && std.bytes.eq(b[0u64..p.len()], p)
 }
 
-priv fn is_c_like_const(w: str) -> bool {
-    w == "true" || w == "false" || w == "nil" || w == "null" || w == "undefined" || w == "iota"
+priv fn is_go_keyword(w: [u8]) -> bool {
+    bytes_eq_str(w, "func") || bytes_eq_str(w, "package") || bytes_eq_str(w, "import") || bytes_eq_str(w, "return")
+        || bytes_eq_str(w, "if") || bytes_eq_str(w, "else") || bytes_eq_str(w, "for") || bytes_eq_str(w, "range")
+        || bytes_eq_str(w, "switch") || bytes_eq_str(w, "case") || bytes_eq_str(w, "default")
+        || bytes_eq_str(w, "type") || bytes_eq_str(w, "struct") || bytes_eq_str(w, "interface")
+        || bytes_eq_str(w, "var") || bytes_eq_str(w, "const") || bytes_eq_str(w, "defer") || bytes_eq_str(w, "go")
+        || bytes_eq_str(w, "select") || bytes_eq_str(w, "chan") || bytes_eq_str(w, "map")
+        || bytes_eq_str(w, "break") || bytes_eq_str(w, "continue") || bytes_eq_str(w, "fallthrough")
 }
 
-priv fn lex_go_or_zig_line(line: str, is_zig: bool) -> Vec<HighlightSpan> {
+priv fn is_zig_keyword(w: [u8]) -> bool {
+    bytes_eq_str(w, "fn") || bytes_eq_str(w, "pub") || bytes_eq_str(w, "const") || bytes_eq_str(w, "var")
+        || bytes_eq_str(w, "return") || bytes_eq_str(w, "if") || bytes_eq_str(w, "else")
+        || bytes_eq_str(w, "while") || bytes_eq_str(w, "for") || bytes_eq_str(w, "switch")
+        || bytes_eq_str(w, "struct") || bytes_eq_str(w, "enum") || bytes_eq_str(w, "union")
+        || bytes_eq_str(w, "error") || bytes_eq_str(w, "try") || bytes_eq_str(w, "catch")
+        || bytes_eq_str(w, "defer") || bytes_eq_str(w, "errdefer") || bytes_eq_str(w, "comptime")
+        || bytes_eq_str(w, "inline") || bytes_eq_str(w, "break") || bytes_eq_str(w, "continue")
+        || bytes_eq_str(w, "test") || bytes_eq_str(w, "and") || bytes_eq_str(w, "or") || bytes_eq_str(w, "orelse")
+}
+
+priv fn is_c_like_const(w: [u8]) -> bool {
+    bytes_eq_str(w, "true") || bytes_eq_str(w, "false") || bytes_eq_str(w, "nil")
+        || bytes_eq_str(w, "null") || bytes_eq_str(w, "undefined") || bytes_eq_str(w, "iota")
+}
+
+priv fn lex_go_or_zig_line(line: [u8], is_zig: bool) -> Vec<HighlightSpan> {
     let out: Vec<HighlightSpan> = []
     let n = line.len()
     let i = 0u64
     while i < n {
-        let b = line.byte(i)
-        if b == '/' && i + 1u64 < n && line.byte(i + 1u64) == '/' {
+        let b = line[i]
+        if b == '/' && i + 1u64 < n && line[i + 1u64] == '/' {
             push_span(mut out, i, n, .Comment)
             return out
         }
@@ -97,7 +117,7 @@ priv fn lex_go_or_zig_line(line: str, is_zig: bool) -> Vec<HighlightSpan> {
             let quote = b
             i += 1u64
             while i < n {
-                let c = line.byte(i)
+                let c = line[i]
                 if c == '\\' && quote != '`' && i + 1u64 < n {
                     i += 2u64
                 } else if c == quote {
@@ -110,27 +130,26 @@ priv fn lex_go_or_zig_line(line: str, is_zig: bool) -> Vec<HighlightSpan> {
             push_span(mut out, start, i, .StringLit)
         } else if is_ascii_digit(b) {
             let start = i
-            while i < n && (is_ascii_alnum(line.byte(i)) || line.byte(i) == '.' || line.byte(i) == '_') {
+            while i < n && (is_ascii_alnum(line[i]) || line[i] == '.' || line[i] == '_') {
                 i += 1u64
             }
             push_span(mut out, start, i, .Number)
         } else if is_ascii_alpha(b) || (is_zig && b == '@') {
             let start = i
             i += 1u64
-            while i < n && is_ascii_alnum(line.byte(i)) {
+            while i < n && is_ascii_alnum(line[i]) {
                 i += 1u64
             }
-            let word = ""
-            word.push(line[start..i])
-            let role = if is_zig && line.byte(start) == '@' {
+            let word = line[start..i]
+            let role = if is_zig && line[start] == '@' {
                 SyntaxRole.Function
             } else if (!is_zig && is_go_keyword(word)) || (is_zig && is_zig_keyword(word)) {
                 SyntaxRole.Keyword
             } else if is_c_like_const(word) {
                 SyntaxRole.Constant
-            } else if line.byte(start) >= 'A' && line.byte(start) <= 'Z' {
+            } else if line[start] >= 'A' && line[start] <= 'Z' {
                 SyntaxRole.Type
-            } else if i < n && line.byte(i) == '(' {
+            } else if i < n && line[i] == '(' {
                 SyntaxRole.Function
             } else {
                 SyntaxRole.Plain
@@ -152,40 +171,40 @@ priv fn lex_go_or_zig_line(line: str, is_zig: bool) -> Vec<HighlightSpan> {
     out
 }
 
-priv fn lex_html_line(line: str) -> Vec<HighlightSpan> {
+priv fn lex_html_line(line: [u8]) -> Vec<HighlightSpan> {
     let out: Vec<HighlightSpan> = []
     let n = line.len()
     let i = 0u64
     while i < n {
-        let b = line.byte(i)
+        let b = line[i]
         if b == '<' {
-            if i + 3u64 < n && line[i..(i + 4u64)] == "<!--" {
-                let end = line.find_from("-->", i + 4u64) catch { std.NotFound { .. } => n }
+            if i + 4u64 <= n && bytes_eq_str(line[i..(i + 4u64)], "<!--") {
+                let end = std.bytes.find(line, i + 4u64, n, "-->")
                 let stop = if end < n { end + 3u64 } else { n }
                 push_span(mut out, i, stop, .Comment)
                 i = stop
             } else {
                 let start = i
                 i += 1u64
-                if i < n && (line.byte(i) == '/' || line.byte(i) == '!') { i += 1u64 }
+                if i < n && (line[i] == '/' || line[i] == '!') { i += 1u64 }
                 let tag_start = i
-                while i < n && (is_ascii_alnum(line.byte(i)) || line.byte(i) == '-' || line.byte(i) == ':') {
+                while i < n && (is_ascii_alnum(line[i]) || line[i] == '-' || line[i] == ':') {
                     i += 1u64
                 }
                 push_span(mut out, start, tag_start, .Punctuation)
                 push_span(mut out, tag_start, i, .Keyword)
-                while i < n && line.byte(i) != '>' {
-                    let c = line.byte(i)
+                while i < n && line[i] != '>' {
+                    let c = line[i]
                     if c == '"' || c == '\'' {
                         let s0 = i
                         let q = c
                         i += 1u64
-                        while i < n && line.byte(i) != q { i += 1u64 }
+                        while i < n && line[i] != q { i += 1u64 }
                         if i < n { i += 1u64 }
                         push_span(mut out, s0, i, .StringLit)
                     } else if is_ascii_alpha(c) {
                         let a0 = i
-                        while i < n && (is_ascii_alnum(line.byte(i)) || line.byte(i) == '-' || line.byte(i) == ':') {
+                        while i < n && (is_ascii_alnum(line[i]) || line[i] == '-' || line[i] == ':') {
                             i += 1u64
                         }
                         push_span(mut out, a0, i, .Type)
@@ -194,29 +213,29 @@ priv fn lex_html_line(line: str) -> Vec<HighlightSpan> {
                         i += 1u64
                     }
                 }
-                if i < n && line.byte(i) == '>' {
+                if i < n && line[i] == '>' {
                     push_span(mut out, i, i + 1u64, .Punctuation)
                     i += 1u64
                 }
             }
         } else {
             let start = i
-            while i < n && line.byte(i) != '<' { i += 1u64 }
+            while i < n && line[i] != '<' { i += 1u64 }
             push_span(mut out, start, i, .Plain)
         }
     }
     out
 }
 
-priv fn lex_css_line(line: str) -> Vec<HighlightSpan> {
+priv fn lex_css_line(line: [u8]) -> Vec<HighlightSpan> {
     let out: Vec<HighlightSpan> = []
     let n = line.len()
     let i = 0u64
     let colon_seen = false
     while i < n {
-        let b = line.byte(i)
-        if b == '/' && i + 1u64 < n && line.byte(i + 1u64) == '*' {
-            let end = line.find_from("*/", i + 2u64) catch { std.NotFound { .. } => n }
+        let b = line[i]
+        if b == '/' && i + 1u64 < n && line[i + 1u64] == '*' {
+            let end = std.bytes.find(line, i + 2u64, n, "*/")
             let stop = if end < n { end + 2u64 } else { n }
             push_span(mut out, i, stop, .Comment)
             i = stop
@@ -224,13 +243,13 @@ priv fn lex_css_line(line: str) -> Vec<HighlightSpan> {
             let start = i
             let q = b
             i += 1u64
-            while i < n && line.byte(i) != q { i += 1u64 }
+            while i < n && line[i] != q { i += 1u64 }
             if i < n { i += 1u64 }
             push_span(mut out, start, i, .StringLit)
         } else if b == '#' {
             let start = i
             i += 1u64
-            while i < n && (is_ascii_alnum(line.byte(i)) || line.byte(i) == '-') { i += 1u64 }
+            while i < n && (is_ascii_alnum(line[i]) || line[i] == '-') { i += 1u64 }
             push_span(mut out, start, i, if colon_seen { SyntaxRole.Constant } else { SyntaxRole.Function })
         } else if b == ':' {
             colon_seen = true
@@ -238,13 +257,13 @@ priv fn lex_css_line(line: str) -> Vec<HighlightSpan> {
             i += 1u64
         } else if is_ascii_digit(b) {
             let start = i
-            while i < n && (is_ascii_alnum(line.byte(i)) || line.byte(i) == '.' || line.byte(i) == '%') { i += 1u64 }
+            while i < n && (is_ascii_alnum(line[i]) || line[i] == '.' || line[i] == '%') { i += 1u64 }
             push_span(mut out, start, i, .Number)
         } else if is_ascii_alpha(b) || b == '-' || b == '.' || b == '@' {
             let start = i
             i += 1u64
-            while i < n && (is_ascii_alnum(line.byte(i)) || line.byte(i) == '-') { i += 1u64 }
-            let role = if line.byte(start) == '@' {
+            while i < n && (is_ascii_alnum(line[i]) || line[i] == '-') { i += 1u64 }
+            let role = if line[start] == '@' {
                 SyntaxRole.Keyword
             } else if colon_seen {
                 SyntaxRole.StringLit
@@ -260,22 +279,22 @@ priv fn lex_css_line(line: str) -> Vec<HighlightSpan> {
     out
 }
 
-priv fn lex_markdown_inline(line: str, start_at: u64, mut out: Vec<HighlightSpan>) {
+priv fn lex_markdown_inline(line: [u8], start_at: u64, mut out: Vec<HighlightSpan>) {
     let n = line.len()
     let i = start_at
     let plain_start = i
     while i < n {
-        let b = line.byte(i)
+        let b = line[i]
         if b == '`' {
             push_span(mut out, plain_start, i, .Plain)
             let s0 = i
             i += 1u64
-            while i < n && line.byte(i) != '`' { i += 1u64 }
+            while i < n && line[i] != '`' { i += 1u64 }
             if i < n { i += 1u64 }
             push_span(mut out, s0, i, .Code)
             plain_start = i
-        } else if b == '*' && i + 1u64 < n && line.byte(i + 1u64) == '*' {
-            let close = line.find_from("**", i + 2u64) catch { std.NotFound { .. } => n }
+        } else if b == '*' && i + 1u64 < n && line[i + 1u64] == '*' {
+            let close = std.bytes.find(line, i + 2u64, n, "**")
             if close < n {
                 push_span(mut out, plain_start, i, .Plain)
                 push_span(mut out, i, close + 2u64, .Strong)
@@ -285,15 +304,7 @@ priv fn lex_markdown_inline(line: str, start_at: u64, mut out: Vec<HighlightSpan
                 i += 2u64
             }
         } else if b == '*' || b == '_' {
-            let close = n
-            let k = i + 1u64
-            while k < n {
-                if line.byte(k) == b {
-                    close = k
-                    break
-                }
-                k += 1u64
-            }
+            let close = std.bytes.find_byte(line, i + 1u64, n, b)
             if close < n && close > i + 1u64 {
                 push_span(mut out, plain_start, i, .Plain)
                 push_span(mut out, i, close + 1u64, .Emphasis)
@@ -303,9 +314,9 @@ priv fn lex_markdown_inline(line: str, start_at: u64, mut out: Vec<HighlightSpan
                 i += 1u64
             }
         } else if b == '[' {
-            let rb = line.find_from("]", i + 1u64) catch { std.NotFound { .. } => n }
-            if rb + 1u64 < n && line.byte(rb + 1u64) == '(' {
-                let rp = line.find_from(")", rb + 2u64) catch { std.NotFound { .. } => n }
+            let rb = std.bytes.find_byte(line, i + 1u64, n, ']')
+            if rb + 1u64 < n && line[rb + 1u64] == '(' {
+                let rp = std.bytes.find_byte(line, rb + 2u64, n, ')')
                 if rp < n {
                     push_span(mut out, plain_start, i, .Plain)
                     push_span(mut out, i, rb + 1u64, .Link)
@@ -325,20 +336,29 @@ priv fn lex_markdown_inline(line: str, start_at: u64, mut out: Vec<HighlightSpan
     push_span(mut out, plain_start, n, .Plain)
 }
 
-priv fn step_markdown_line(mut st: MdState, line: str, collect: bool, mut raw_spans: Vec<syntax.Span>) -> Vec<HighlightSpan> {
+priv fn step_markdown_line(
+    mut st: MdState,
+    line: [u8],
+    line_str: Option<view str>,
+    collect: bool,
+    mut raw_spans: Vec<syntax.Span>,
+) -> Vec<HighlightSpan> {
     let out: Vec<HighlightSpan> = []
-    let trimmed = line.trim()
-    if trimmed.starts_with("```") {
+    let trimmed = std.bytes.trim_ascii(line)
+    if bytes_starts_with(trimmed, "```") {
         if collect {
             push_span(mut out, 0u64, line.len(), .Comment)
         }
         if !st.in_fence {
             st.in_fence = true
-            let info = ""
-            if trimmed.len() > 3u64 {
-                info.push(trimmed[3u64..trimmed.len()])
+            let info_bytes = if trimmed.len() > 3u64 {
+                std.bytes.trim_ascii(trimmed[3u64..trimmed.len()])
+            } else {
+                let empty: [u8] = ""
+                empty
             }
-            st.fence_lang = lower_ascii(info.trim())
+            let info = std.text.from_utf8_lossy(info_bytes)
+            st.fence_lang = lower_ascii(info)
             if !st.fence_lang.is_empty() {
                 st.fence_lexer = syntax.start(st.fence_lang)
             }
@@ -363,7 +383,13 @@ priv fn step_markdown_line(mut st: MdState, line: str, collect: bool, mut raw_sp
         }
         if !st.fence_lang.is_empty() && !(syntax.lang_from_name(st.fence_lang) is syntax.Lang.Plain) {
             raw_spans.clear()
-            syntax.lex_line(mut st.fence_lexer, line, mut raw_spans)
+            match line_str {
+                .Some(s) => syntax.lex_line(mut st.fence_lexer, s, mut raw_spans)
+                .None => {
+                    let owned = std.text.from_utf8_lossy(line)
+                    syntax.lex_line(mut st.fence_lexer, owned, mut raw_spans)
+                }
+            }
             if collect {
                 for si in 0u64..raw_spans.len() {
                     let sp = raw_spans[si]
@@ -378,16 +404,16 @@ priv fn step_markdown_line(mut st: MdState, line: str, collect: bool, mut raw_sp
         return out
     }
     if !collect { return out }
-    let lead = leading_spaces(line)
-    if trimmed.starts_with("#") {
+    let lead = leading_spaces_bytes(line)
+    if bytes_starts_with(trimmed, "#") {
         push_span(mut out, 0u64, line.len(), .Heading)
-    } else if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+    } else if bytes_eq_str(trimmed, "---") || bytes_eq_str(trimmed, "***") || bytes_eq_str(trimmed, "___") {
         push_span(mut out, 0u64, line.len(), .Comment)
-    } else if trimmed.starts_with(">") {
+    } else if bytes_starts_with(trimmed, ">") {
         push_span(mut out, 0u64, line.len(), .Comment)
     } else if lead + 2u64 <= line.len()
-        && (line.byte(lead) == '-' || line.byte(lead) == '*' || line.byte(lead) == '+')
-        && line.byte(lead + 1u64) == ' '
+        && (line[lead] == '-' || line[lead] == '*' || line[lead] == '+')
+        && line[lead + 1u64] == ' '
     {
         push_span(mut out, 0u64, lead + 2u64, .Operator)
         lex_markdown_inline(line, lead + 2u64, mut out)
@@ -408,6 +434,79 @@ priv fn step_syntax_line(mut lexer: syntax.Lexer, line: str, collect: bool, mut 
         }
     }
     out
+}
+
+priv fn highlight_custom_line(
+    mut b: Buffer,
+    line_idx: u64,
+    ft: str,
+    mut scratch: std.bytes.Bytes,
+) -> Vec<HighlightSpan> needs { std.sys.Fs } {
+    if buffer_line_bytes_cached(b, line_idx) is .Some(line) {
+        if ft == "go" { return lex_go_or_zig_line(line, false) }
+        if ft == "zig" { return lex_go_or_zig_line(line, true) }
+        if ft == "html" { return lex_html_line(line) }
+        return lex_css_line(line)
+    }
+    buffer_ensure_lines(mut b, line_idx, line_idx)
+    match buffer_line_bytes_cached(b, line_idx) {
+        .Some(line) => {
+            if ft == "go" { return lex_go_or_zig_line(line, false) }
+            if ft == "zig" { return lex_go_or_zig_line(line, true) }
+            if ft == "html" { return lex_html_line(line) }
+            lex_css_line(line)
+        }
+        .None => {
+            buffer_copy_line_bytes_into(b, line_idx, mut scratch)
+            let line = scratch.view_of()
+            if ft == "go" { return lex_go_or_zig_line(line, false) }
+            if ft == "zig" { return lex_go_or_zig_line(line, true) }
+            if ft == "html" { return lex_html_line(line) }
+            lex_css_line(line)
+        }
+    }
+}
+
+priv fn highlight_markdown_line(
+    mut b: Buffer,
+    line_idx: u64,
+    mut st: MdState,
+    collect: bool,
+    mut raw: Vec<syntax.Span>,
+    mut scratch: std.bytes.Bytes,
+) -> Vec<HighlightSpan> needs { std.sys.Fs } {
+    if buffer_line_bytes_cached(b, line_idx) is .Some(line) {
+        let s_opt = buffer_line_str_cached(b, line_idx)
+        return step_markdown_line(mut st, line, s_opt, collect, mut raw)
+    }
+    buffer_ensure_lines(mut b, line_idx, line_idx)
+    match buffer_line_bytes_cached(b, line_idx) {
+        .Some(line) => {
+            let s_opt = buffer_line_str_cached(b, line_idx)
+            step_markdown_line(mut st, line, s_opt, collect, mut raw)
+        }
+        .None => {
+            buffer_copy_line_bytes_into(b, line_idx, mut scratch)
+            step_markdown_line(mut st, scratch.view_of(), .None, collect, mut raw)
+        }
+    }
+}
+
+priv fn highlight_syntax_line(
+    mut b: Buffer,
+    line_idx: u64,
+    mut lexer: syntax.Lexer,
+    collect: bool,
+    mut raw: Vec<syntax.Span>,
+) -> Vec<HighlightSpan> needs { std.sys.Fs } {
+    if buffer_line_str_cached(b, line_idx) is .Some(line) {
+        return step_syntax_line(mut lexer, line, collect, mut raw)
+    }
+    buffer_ensure_lines(mut b, line_idx, line_idx)
+    match buffer_line_str_cached(b, line_idx) {
+        .Some(line) => step_syntax_line(mut lexer, line, collect, mut raw)
+        .None => step_syntax_line(mut lexer, buffer_line_cached(b, line_idx), collect, mut raw)
+    }
 }
 
 priv fn truncate_syntax_checkpoints(mut cps: Vec<syntax.Lexer>, keep: u64) {
@@ -470,17 +569,9 @@ pub fn highlight_viewport_into(
     if hi <= lo { return }
     if ft == "go" || ft == "zig" || ft == "html" || ft == "css" {
         buffer_ensure_lines(mut b, lo, hi - 1u64)
+        let scratch = std.bytes.Bytes.new()
         for li in lo..hi {
-            let line = buffer_line(mut b, li)
-            if ft == "go" {
-                entry.window_spans.push(lex_go_or_zig_line(line, false))
-            } else if ft == "zig" {
-                entry.window_spans.push(lex_go_or_zig_line(line, true))
-            } else if ft == "html" {
-                entry.window_spans.push(lex_html_line(line))
-            } else {
-                entry.window_spans.push(lex_css_line(line))
-            }
+            entry.window_spans.push(highlight_custom_line(mut b, li, ft, mut scratch))
         }
         return
     }
@@ -506,6 +597,7 @@ pub fn highlight_viewport_into(
             cur_line = if lo > HL_LOOKBACK_LINES { lo - HL_LOOKBACK_LINES } else { 0u64 }
         }
         buffer_ensure_lines(mut b, cur_line, hi - 1u64)
+        let scratch = std.bytes.Bytes.new()
         while cur_line < hi {
             if record_cps && (cur_line % HL_CHECKPOINT_STRIDE == 0u64) {
                 let idx = cur_line / HL_CHECKPOINT_STRIDE
@@ -514,7 +606,7 @@ pub fn highlight_viewport_into(
                 }
             }
             let collect = cur_line >= lo
-            let spans = step_markdown_line(mut st, buffer_line(mut b, cur_line), collect, mut raw)
+            let spans = highlight_markdown_line(mut b, cur_line, mut st, collect, mut raw, mut scratch)
             if collect {
                 entry.window_spans.push(spans)
             }
@@ -556,7 +648,7 @@ pub fn highlight_viewport_into(
             }
         }
         let collect = cur_line >= lo
-        let spans = step_syntax_line(mut lexer, buffer_line(mut b, cur_line), collect, mut raw)
+        let spans = highlight_syntax_line(mut b, cur_line, mut lexer, collect, mut raw)
         if collect {
             entry.window_spans.push(spans)
         }
