@@ -21,8 +21,13 @@ pub struct Buffer {
 
 pub fn char_count(s: str) -> u64 {
     let n = 0u64
-    for _ in s.chars() {
-        n += 1u64
+    let len = s.len()
+    let i = 0u64
+    while i < len {
+        if (s.byte(i) & 0xc0u8) != 0x80u8 {
+            n += 1u64
+        }
+        i += 1u64
     }
     n
 }
@@ -30,24 +35,45 @@ pub fn char_count(s: str) -> u64 {
 pub fn byte_of_char(s: str, char_idx: u64) -> u64 {
     let cur = 0u64
     let byte_at = 0u64
-    while byte_at < s.len() && cur < char_idx {
-        let dec = std.text.decode_char(s, byte_at)
-        let step = dec.len
-        byte_at += if step == 0u64 { 1u64 } else { step }
+    let len = s.len()
+    while byte_at < len && cur < char_idx {
+        let b = s.byte(byte_at)
+        if b < 0x80u8 {
+            byte_at += 1u64
+        } else {
+            let dec = std.text.decode_char(s, byte_at)
+            byte_at += if dec.len == 0u64 { 1u64 } else { dec.len }
+        }
         cur += 1u64
     }
     byte_at
 }
 
 pub fn char_of_byte(s: str, byte_target: u64) -> u64 {
-    let cur = 0u64
-    let byte_at = 0u64
     let limit = if byte_target > s.len() { s.len() } else { byte_target }
-    while byte_at < limit {
-        let dec = std.text.decode_char(s, byte_at)
-        let step = dec.len
-        byte_at += if step == 0u64 { 1u64 } else { step }
-        cur += 1u64
+    let cur = 0u64
+    let i = 0u64
+    while i < limit {
+        if (s.byte(i) & 0xc0u8) != 0x80u8 {
+            cur += 1u64
+        }
+        i += 1u64
+    }
+    cur
+}
+
+pub fn char_of_byte_from(s: str, from_byte: u64, from_char: u64, byte_target: u64) -> u64 {
+    let limit = if byte_target > s.len() { s.len() } else { byte_target }
+    if limit <= from_byte {
+        return char_of_byte(s, limit)
+    }
+    let cur = from_char
+    let i = from_byte
+    while i < limit {
+        if (s.byte(i) & 0xc0u8) != 0x80u8 {
+            cur += 1u64
+        }
+        i += 1u64
     }
     cur
 }
@@ -1043,29 +1069,38 @@ pub fn is_smart_case_sensitive(needle: str) -> bool {
     false
 }
 
-pub fn find_all_matches(b: Buffer, needle: str) -> Vec<SearchMatch> {
+pub fn find_matches_in_lines(lines: [str], needle: str, start_line: u64, end_line: u64) -> Vec<SearchMatch> {
     let out: Vec<SearchMatch> = []
-    if needle.is_empty() { return out }
+    if needle.is_empty() || lines.len() == 0u64 || start_line >= lines.len() { return out }
+    let hi = if end_line < lines.len() { end_line } else { lines.len() }
     let sensitive = is_smart_case_sensitive(needle)
     let pat = if sensitive { needle.clone() } else { lower_ascii(needle) }
     let pat_chars = char_count(pat)
-    for li in 0u64..b.lines.len() {
-        let line = b.lines[li].clone()
-        let hay = if sensitive { line.clone() } else { lower_ascii(line) }
+    let pat_len = if pat.len() == 0u64 { 1u64 } else { pat.len() }
+    for li in start_line..hi {
+        let hay = if sensitive { lines[li].clone() } else { lower_ascii(lines[li]) }
         let at = 0u64
+        let scan_byte = 0u64
+        let scan_col = 0u64
         while at + pat.len() <= hay.len() {
             let found = try hay.find_from(pat, at)
             let .Ok(byte_pos) = found else { break }
-            let col = char_of_byte(hay, byte_pos)
+            let col = char_of_byte_from(hay, scan_byte, scan_col, byte_pos)
+            scan_byte = byte_pos
+            scan_col = col
             out.push(SearchMatch {
                 line: li,
                 start_col: col,
                 end_col: col + pat_chars,
             })
-            at = byte_pos + if pat.len() == 0u64 { 1u64 } else { pat.len() }
+            at = byte_pos + pat_len
         }
     }
     out
+}
+
+pub fn find_all_matches(b: Buffer, needle: str) -> Vec<SearchMatch> {
+    find_matches_in_lines(b.lines.view_of(), needle, 0u64, b.lines.len())
 }
 
 pub fn next_search_match(matches: [SearchMatch], cursor: Pos, forward: bool) -> Option<Pos> {

@@ -22,3 +22,46 @@ test "soft wrap breaks at word boundaries and moves visually" {
     let p3 = move_visual_vertical(rows.view_of(), p2, 3u64, -1, false)
     assert(p3 == Pos { line: 0u64, col: 14u64 })
 }
+
+test "soft wrap tracks exact byte offsets across utf8 and hard breaks" {
+    let lines: Vec<str> = ["héllo — world — café", "abcdefghijklmno", ""]
+    let rows = build_visual_rows(lines.view_of(), 8u64, true)
+    assert(rows.len() == 6u64)
+
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let s = lines[r.line]
+        assert(r.start_byte == byte_of_char(s, r.start_col))
+        assert(r.end_byte == byte_of_char(s, r.end_col))
+    }
+
+    assert(rows[0u64].line == 0u64 && rows[0u64].start_col == 0u64 && rows[0u64].end_col == 8u64)
+    assert(rows[1u64].line == 0u64 && rows[1u64].start_col == 8u64 && rows[1u64].end_col == 16u64)
+    assert(rows[2u64].line == 0u64 && rows[2u64].start_col == 16u64 && rows[2u64].end_col == 20u64)
+    assert(rows[3u64].line == 1u64 && rows[3u64].start_col == 0u64 && rows[3u64].end_col == 8u64)
+    assert(rows[4u64].line == 1u64 && rows[4u64].start_col == 8u64 && rows[4u64].end_col == 15u64)
+    assert(rows[5u64].line == 2u64 && rows[5u64].start_col == 0u64 && rows[5u64].end_col == 0u64)
+}
+
+test "wrap cache refreshes on cols, revision, and soft_wrap changes" {
+    let ed = editor_new(".", Config {})
+    ed.buffers[0u64] = buffer_from_text(BufferId { raw: 1u64 }, .None, "alpha beta gamma delta")
+    ed.splits[0u64].last_cols = 11u64
+    editor_ensure_wraps(mut ed)
+    assert(ed.wrap_cache.len() == 1u64)
+    assert(ed.wrap_cache[0u64].rows.len() == 2u64)
+
+    ed.splits[0u64].last_cols = 40u64
+    editor_ensure_wraps(mut ed)
+    assert(ed.wrap_cache[0u64].rows.len() == 1u64)
+
+    ed.splits[0u64].last_cols = 11u64
+    ed.config.soft_wrap = false
+    editor_ensure_wraps(mut ed)
+    assert(ed.wrap_cache[0u64].rows.len() == 1u64)
+
+    ed.config.soft_wrap = true
+    let _ = insert_str(mut ed.buffers[0u64], Pos { line: 0u64, col: 0u64 }, "prefix ")
+    editor_ensure_wraps(mut ed)
+    assert(ed.wrap_cache[0u64].rows.len() == 3u64)
+}

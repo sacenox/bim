@@ -200,6 +200,7 @@ pub fn main() -> u8 {
 
         update_split_geometry(mut ed, metrics)
         editor_ensure_highlights(mut ed)
+        editor_ensure_wraps(mut ed)
         for ii in 0u64..ed.images.len() {
             sync_image_gpu(mut ed.images[ii], mut sh)
         }
@@ -215,7 +216,8 @@ pub fn main() -> u8 {
 
         let app = AppView { ed, m: metrics }
         let scene = ui.Scene.open<Msg>(256u64, init_w, init_h)
-        let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        let pending_events: Vec<ui.engine.HostEvent> = Vec.with_capacity<ui.engine.HostEvent>(64u64)
         let mouse = MouseState {}
         let scene_hovered = false
         let last_title = ""
@@ -227,13 +229,29 @@ pub fn main() -> u8 {
 
         let running = true
         while running && !app.ed.should_quit {
-            let count = {
-                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+            pending_events.clear()
+            let batch_n = {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 64u64)
                 sh.poll(16u64, mut into)
             }
+            for bi in 0u64..batch_n {
+                pending_events.push(ev_buf.get(bi))
+            }
+            let drain_rounds = 0u64
+            while batch_n == 64u64 && drain_rounds < 16u64 {
+                batch_n = {
+                    let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 64u64)
+                    sh.poll(0u64, mut into)
+                }
+                for bi in 0u64..batch_n {
+                    pending_events.push(ev_buf.get(bi))
+                }
+                drain_rounds += 1u64
+            }
             let dirty = false
-            for i in 0u64..count {
-                let ev = ev_buf.get(i)
+            let pending_resize: Option<(f32, f32)> = .None
+            for i in 0u64..pending_events.len() {
+                let ev = pending_events[i]
                 if ev.kind == ui.engine.EV_QUIT {
                     running = false
                     break
@@ -262,32 +280,46 @@ pub fn main() -> u8 {
                     match inp {
                         .Resize { width, height } => {
                             if width > 0.0 && height > 0.0 {
-                                app.m.vp_w = width
-                                app.m.vp_h = height
-                                update_split_geometry(mut app.ed, app.m)
-                                scene.input_with(mut app, inp, draw_bim, on_bim)
-                                dirty = true
+                                pending_resize = .Some((width, height))
                             }
                         }
                         .Move { x, y } => {
+                            if pending_resize is .Some((rw, rh)) {
+                                app.m.vp_w = rw
+                                app.m.vp_h = rh
+                                update_split_geometry(mut app.ed, app.m)
+                                scene.input_with(mut app, ui.Input.Resize { width: rw, height: rh }, draw_bim, on_bim)
+                                pending_resize = .None
+                                dirty = true
+                            }
                             let (route, changed) = mouse_move(mut app.ed, app.m, mut mouse, x, y)
                             app.ed.hover_divider = mouse.hover_divider
                             if route == MouseRoute.ForwardToScene {
                                 scene_hovered = true
                                 scene.input_with(mut app, inp, draw_bim, on_bim_live)
-                                dirty = true
+                                if changed {
+                                    dirty = true
+                                }
                             } else {
                                 if scene_hovered {
                                     scene_hovered = false
                                     scene.input_with(mut app, ui.Input.Move { x: -1.0, y: -1.0 }, draw_bim, on_bim)
-                                    dirty = true
-                                } else if changed {
+                                }
+                                if changed {
                                     dirty = true
                                 }
                             }
                             let _ = sh.set_cursor(pointer_cursor_for(app.ed, app.m, mouse))
                         }
                         .Down { x, y } => {
+                            if pending_resize is .Some((rw, rh)) {
+                                app.m.vp_w = rw
+                                app.m.vp_h = rh
+                                update_split_geometry(mut app.ed, app.m)
+                                scene.input_with(mut app, ui.Input.Resize { width: rw, height: rh }, draw_bim, on_bim)
+                                pending_resize = .None
+                                dirty = true
+                            }
                             let button = ui.engine.button_from_mods(ev.mods)
                             let mods = merge_mods(mouse.mods, ui.engine.mac_mods(ev.mods))
                             if button == ui.Button.Middle {
@@ -305,6 +337,14 @@ pub fn main() -> u8 {
                             dirty = true
                         }
                         .Up { x, y } => {
+                            if pending_resize is .Some((rw, rh)) {
+                                app.m.vp_w = rw
+                                app.m.vp_h = rh
+                                update_split_geometry(mut app.ed, app.m)
+                                scene.input_with(mut app, ui.Input.Resize { width: rw, height: rh }, draw_bim, on_bim)
+                                pending_resize = .None
+                                dirty = true
+                            }
                             let button = ui.engine.button_from_mods(ev.mods)
                             let route = mouse_up(mut app.ed, app.m, mut mouse, button, x, y)
                             app.ed.hover_divider = mouse.hover_divider
@@ -315,6 +355,14 @@ pub fn main() -> u8 {
                             dirty = true
                         }
                         .Wheel { x, y, dy, precise, .. } => {
+                            if pending_resize is .Some((rw, rh)) {
+                                app.m.vp_w = rw
+                                app.m.vp_h = rh
+                                update_split_geometry(mut app.ed, app.m)
+                                scene.input_with(mut app, ui.Input.Resize { width: rw, height: rh }, draw_bim, on_bim)
+                                pending_resize = .None
+                                dirty = true
+                            }
                             if mouse_wheel(mut app.ed, app.m, mut mouse, x, y, dy, precise) {
                                 dirty = true
                             }
@@ -351,6 +399,13 @@ pub fn main() -> u8 {
                         _ => ()
                     }
                 }
+            }
+
+            if pending_resize is .Some((rw, rh)) {
+                app.m.vp_w = rw
+                app.m.vp_h = rh
+                scene.input_with(mut app, ui.Input.Resize { width: rw, height: rh }, draw_bim, on_bim)
+                dirty = true
             }
 
             flush_clipboard_out(sh, mut app.ed)
@@ -460,6 +515,7 @@ pub fn main() -> u8 {
             if dirty {
                 update_split_geometry(mut app.ed, app.m)
                 editor_ensure_highlights(mut app.ed)
+                editor_ensure_wraps(mut app.ed)
                 scene.invalidate()
                 let title_now = match editor_active_buffer_idx(app.ed) {
                     .Some(bi) => {

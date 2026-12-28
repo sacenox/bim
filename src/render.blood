@@ -351,10 +351,31 @@ priv fn visual_selection_on_row(ed: Editor, split_idx: u64, row: VisualRow) -> O
     }
 }
 
-priv fn draw_text_split(ed: Editor, m: Metrics, split_idx: u64, bi: u64, pane_w: f32, pane_h: f32, mut v: ui.View<Msg>) {
+priv fn is_blank_range(s: str, b0: u64, b1: u64) -> bool {
+    let i = b0
+    while i < b1 {
+        let b = s.byte(i)
+        if b != ' ' && b != '\t' { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn paint_text_rows(
+    ed: Editor,
+    m: Metrics,
+    split_idx: u64,
+    bi: u64,
+    vrows: [VisualRow],
+    pane_w: f32,
+    pane_h: f32,
+    mut v: ui.View<Msg>,
+) {
     let t = ed.theme
-    let sp = ed.splits[split_idx].clone()
-    let buf = ed.buffers[bi].clone()
+    let cursor = ed.splits[split_idx].cursor
+    let top = ed.splits[split_idx].scroll_vrow
+    let bid = ed.buffers[bi].id
+    let hl_idx = editor_find_hl_cache_idx(ed, bid)
     let is_active = split_idx == ed.active_split && ed.focus == Focus.Editor
     let code_pt = ed.config.font_size.to_f32()
     let code_font = ui.Font.sized(code_pt, FACE_CODE)
@@ -367,10 +388,10 @@ priv fn draw_text_split(ed: Editor, m: Metrics, split_idx: u64, bi: u64, pane_w:
     let num_x: f32 = git_x + git_w + NUM_GUTTER_GAP
     let num_cols: u64 = NUM_GUTTER_COLS
     let text_x: f32 = text_gutter_x(cw)
-    let avail_cols = if sp.last_cols < 8u64 { 80u64 } else { sp.last_cols }
-    let vrows = build_visual_rows(buf.lines.view_of(), avail_cols, ed.config.soft_wrap)
-    let matches = if ed.search_highlight && !ed.search_query.is_empty() {
-        find_all_matches(buf, ed.search_query)
+    let max_rows = ((pane_h - pad_top) / lh).to_u64() + 1u64
+    let end_vr = if top + max_rows < vrows.len() { top + max_rows } else { vrows.len() }
+    let matches = if ed.search_highlight && !ed.search_query.is_empty() && top < end_vr {
+        find_matches_in_lines(ed.buffers[bi].lines.view_of(), ed.search_query, vrows[top].line, vrows[end_vr - 1u64].line + 1u64)
     } else {
         []
     }
@@ -379,20 +400,17 @@ priv fn draw_text_split(ed: Editor, m: Metrics, split_idx: u64, bi: u64, pane_w:
         clip_children: true,
     })
     v.stack_ix(split_idx, ui.Box { w: .Fixed { pt: pane_w }, h: .Fill, style: pane_st }) { mut v =>
-        let top = sp.scroll_vrow
-        let max_rows = ((pane_h - pad_top) / lh).to_u64() + 1u64
-        let end_vr = if top + max_rows < vrows.len() { top + max_rows } else { vrows.len() }
         for vi in top..end_vr {
             let r = vrows[vi]
             let y = pad_top + (vi - top).to_f32() * lh
-            if is_active && r.line == sp.cursor.line {
+            if is_active && r.line == cursor.line {
                 let _ = v.paint_rect(ui.PaintRect {
                     at: ui.Rect.new(0.0, y, pane_w, lh),
                     fill: t.current_line,
                 })
             }
-            if r.is_first && r.line < buf.git_marks.len() {
-                match buf.git_marks[r.line] {
+            if r.is_first && r.line < ed.buffers[bi].git_marks.len() {
+                match ed.buffers[bi].git_marks[r.line] {
                     .Added => {
                         let _ = v.paint_rect(ui.PaintRect {
                             at: ui.Rect.new(git_x, y + 2.0, git_w, lh - 4.0),
@@ -417,13 +435,13 @@ priv fn draw_text_split(ed: Editor, m: Metrics, split_idx: u64, bi: u64, pane_w:
                 }
             }
             if r.is_first {
-                let is_cur_line = r.line == sp.cursor.line
+                let is_cur_line = r.line == cursor.line
                 let num_val = if !ed.config.relative_line_numbers || is_cur_line {
                     r.line + 1u64
-                } else if r.line > sp.cursor.line {
-                    r.line - sp.cursor.line
+                } else if r.line > cursor.line {
+                    r.line - cursor.line
                 } else {
-                    sp.cursor.line - r.line
+                    cursor.line - r.line
                 }
                 let num_str = right_align_num(num_val, num_cols)
                 let num_color = if is_cur_line && is_active { t.accent } else { t.faint }
@@ -460,30 +478,40 @@ priv fn draw_text_split(ed: Editor, m: Metrics, split_idx: u64, bi: u64, pane_w:
                     }
                 }
             }
-            let line_str = buf.lines[r.line].clone()
-            let row_b0 = byte_of_char(line_str, r.start_col)
-            let row_b1 = byte_of_char(line_str, r.end_col)
+            let line_len = ed.buffers[bi].lines[r.line].len()
+            let row_b0 = if r.start_byte <= line_len { r.start_byte } else { line_len }
+            let row_b1 = if r.end_byte <= line_len { r.end_byte } else { line_len }
             if row_b1 > row_b0 {
-                let spans = editor_spans_for_line(ed, buf.id, r.line)
-                if spans.is_empty() {
-                    let chunk = ""
-                    chunk.push(line_str[row_b0..row_b1])
-                    let _ = v.paint_text(chunk, ui.PaintText {
-                        at: ui.Rect.new(text_x, y, pane_w - text_x, lh),
-                        color: t.fg,
-                        font: code_font,
-                    })
-                } else {
-                    for si in 0u64..spans.len() {
-                        let hs = spans[si]
+                let has_spans = match hl_idx {
+                    .Some(hi) => r.line < ed.hl_cache[hi].spans.len() && !ed.hl_cache[hi].spans[r.line].is_empty()
+                    .None => false
+                }
+                if !has_spans {
+                    if !is_blank_range(ed.buffers[bi].lines[r.line], row_b0, row_b1) {
+                        let _ = v.paint_text(ed.buffers[bi].lines[r.line][row_b0..row_b1], ui.PaintText {
+                            at: ui.Rect.new(text_x, y, pane_w - text_x, lh),
+                            color: t.fg,
+                            font: code_font,
+                        })
+                    }
+                } else if hl_idx is .Some(hi) {
+                    let span_count = ed.hl_cache[hi].spans[r.line].len()
+                    let scan_b = row_b0
+                    let scan_c = r.start_col
+                    for si in 0u64..span_count {
+                        let hs = ed.hl_cache[hi].spans[r.line][si]
+                        if hs.end <= row_b0 { continue }
+                        if hs.start >= row_b1 { break }
                         let sb0 = if hs.start > row_b0 { hs.start } else { row_b0 }
                         let sb1 = if hs.end < row_b1 { hs.end } else { row_b1 }
-                        if sb1 > sb0 && sb1 <= line_str.len() {
-                            let c_off = char_of_byte(line_str, sb0) - r.start_col
-                            let c_len = char_of_byte(line_str, sb1) - char_of_byte(line_str, sb0)
-                            let seg = ""
-                            seg.push(line_str[sb0..sb1])
-                            let _ = v.paint_text(seg, ui.PaintText {
+                        if sb1 > sb0 && sb1 <= line_len && !is_blank_range(ed.buffers[bi].lines[r.line], sb0, sb1) {
+                            let c0 = char_of_byte_from(ed.buffers[bi].lines[r.line], scan_b, scan_c, sb0)
+                            let c1 = char_of_byte_from(ed.buffers[bi].lines[r.line], sb0, c0, sb1)
+                            scan_b = sb1
+                            scan_c = c1
+                            let c_off = c0 - r.start_col
+                            let c_len = c1 - c0
+                            let _ = v.paint_text(ed.buffers[bi].lines[r.line][sb0..sb1], ui.PaintText {
                                 at: ui.Rect.new(text_x + c_off.to_f32() * cw, y, (c_len + 1u64).to_f32() * cw + 8.0, lh),
                                 color: syntax_color(t, hs.role),
                                 font: code_font,
@@ -493,11 +521,11 @@ priv fn draw_text_split(ed: Editor, m: Metrics, split_idx: u64, bi: u64, pane_w:
                 }
             }
             let is_last_of_line = (vi + 1u64 >= vrows.len()) || (vrows[vi + 1u64].line != r.line)
-            let cursor_on_row = r.line == sp.cursor.line
-                && sp.cursor.col >= r.start_col
-                && (sp.cursor.col < r.end_col || (is_last_of_line && sp.cursor.col <= r.end_col))
+            let cursor_on_row = r.line == cursor.line
+                && cursor.col >= r.start_col
+                && (cursor.col < r.end_col || (is_last_of_line && cursor.col <= r.end_col))
             if cursor_on_row {
-                let cx = text_x + (sp.cursor.col - r.start_col).to_f32() * cw
+                let cx = text_x + (cursor.col - r.start_col).to_f32() * cw
                 if is_active && ed.mode == Mode.Insert {
                     let _ = v.paint_rect(ui.PaintRect {
                         at: ui.Rect.new(cx, y + 1.0, 2.0, lh - 2.0),
@@ -508,7 +536,7 @@ priv fn draw_text_split(ed: Editor, m: Metrics, split_idx: u64, bi: u64, pane_w:
                         at: ui.Rect.new(cx, y + 1.0, cw, lh - 2.0),
                         fill: t.cursor,
                     })
-                    if char_at(line_str, sp.cursor.col) is .Some(ch) {
+                    if char_at(ed.buffers[bi].lines[r.line], cursor.col) is .Some(ch) {
                         let _ = v.paint_text(encode_char(ch), ui.PaintText {
                             at: ui.Rect.new(cx, y, cw + 4.0, lh),
                             color: t.cursor_fg,
@@ -528,14 +556,29 @@ priv fn draw_text_split(ed: Editor, m: Metrics, split_idx: u64, bi: u64, pane_w:
     }
 }
 
+priv fn draw_text_split(ed: Editor, m: Metrics, split_idx: u64, bi: u64, pane_w: f32, pane_h: f32, mut v: ui.View<Msg>) {
+    let sp_cols = ed.splits[split_idx].last_cols
+    let avail_cols = if sp_cols < 8u64 { 80u64 } else { sp_cols }
+    let sid = ed.splits[split_idx].id
+    let bid = ed.buffers[bi].id
+    let rev = ed.buffers[bi].revision
+    match editor_find_wrap_cache_idx(ed, sid, bid, rev, avail_cols, ed.config.soft_wrap) {
+        .Some(wc) => paint_text_rows(ed, m, split_idx, bi, ed.wrap_cache[wc].rows.view_of(), pane_w, pane_h, mut v)
+        .None => {
+            let vrows = build_visual_rows(ed.buffers[bi].lines.view_of(), avail_cols, ed.config.soft_wrap)
+            paint_text_rows(ed, m, split_idx, bi, vrows.view_of(), pane_w, pane_h, mut v)
+        }
+    }
+}
+
 priv fn scroll_pct_label(ed: Editor) -> str {
     if editor_active_buffer_idx(ed) is .Some(bi) {
         let total = ed.buffers[bi].lines.len()
         if total <= 1u64 { return "All" }
-        let sp = ed.splits[ed.active_split].clone()
-        if sp.cursor.line == 0u64 { return "Top" }
-        if sp.cursor.line + 1u64 >= total { return "Bot" }
-        let pct = ((sp.cursor.line + 1u64) * 100u64) / total
+        let cur_line = ed.splits[ed.active_split].cursor.line
+        if cur_line == 0u64 { return "Top" }
+        if cur_line + 1u64 >= total { return "Bot" }
+        let pct = ((cur_line + 1u64) * 100u64) / total
         return "${pct}%"
     }
     if editor_active_image_idx(ed) is .Some(ii) {

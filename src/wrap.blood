@@ -5,62 +5,81 @@ pub struct VisualRow {
     pub line: u64,
     pub start_col: u64,
     pub end_col: u64,
+    pub start_byte: u64 = 0u64,
+    pub end_byte: u64 = 0u64,
     pub is_first: bool,
 }
 
-priv fn is_wrap_break(ch: u32) -> bool {
-    ch == ' ' || ch == '\t' || ch == '-' || ch == '/' || ch == ',' || ch == ';'
+priv fn is_wrap_break_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '-' || b == '/' || b == ',' || b == ';'
 }
 
 pub fn wrap_line_into(line_idx: u64, line: str, max_cols: u64, enabled: bool, mut out: Vec<VisualRow>) {
-    let total = char_count(line)
-    if !enabled || max_cols == 0u64 || total <= max_cols {
+    let len = line.len()
+    if !enabled || max_cols == 0u64 || len <= max_cols {
+        let total = char_count(line)
         out.push(VisualRow {
             line: line_idx,
             start_col: 0u64,
             end_col: total,
+            start_byte: 0u64,
+            end_byte: len,
             is_first: true,
         })
         return
     }
-    let start = 0u64
+    let row_start_col = 0u64
+    let row_start_byte = 0u64
     let first = true
-    while start < total {
-        let rem = total - start
-        if rem <= max_cols {
+    while row_start_byte < len {
+        let col = row_start_col
+        let b = row_start_byte
+        let hard_col = row_start_col + max_cols
+        let best_col = row_start_col
+        let best_byte = row_start_byte
+        while b < len && col < hard_col {
+            let byte_val = line.byte(b)
+            if byte_val < 0x80u8 {
+                if is_wrap_break_byte(byte_val) {
+                    best_col = col + 1u64
+                    best_byte = b + 1u64
+                }
+                b += 1u64
+            } else {
+                let dec = std.text.decode_char(line, b)
+                b += if dec.len == 0u64 { 1u64 } else { dec.len }
+            }
+            col += 1u64
+        }
+        if b >= len {
             out.push(VisualRow {
                 line: line_idx,
-                start_col: start,
-                end_col: total,
+                start_col: row_start_col,
+                end_col: col,
+                start_byte: row_start_byte,
+                end_byte: len,
                 is_first: first,
             })
             return
         }
-        let hard_end = start + max_cols
-        let best_break = 0u64
-        let c = start
-        while c < hard_end {
-            if char_at(line, c) is .Some(ch) {
-                if is_wrap_break(ch) {
-                    best_break = c + 1u64
-                }
-            }
-            c += 1u64
-        }
-        let end = if best_break > start { best_break } else { hard_end }
+        let end_col = if best_col > row_start_col { best_col } else { col }
+        let end_byte = if best_col > row_start_col { best_byte } else { b }
         out.push(VisualRow {
             line: line_idx,
-            start_col: start,
-            end_col: end,
+            start_col: row_start_col,
+            end_col,
+            start_byte: row_start_byte,
+            end_byte,
             is_first: first,
         })
-        start = end
+        row_start_col = end_col
+        row_start_byte = end_byte
         first = false
     }
 }
 
-pub fn build_visual_rows(lines: [str], max_cols: u64, enabled: bool) -> Vec<VisualRow> {
-    let out: Vec<VisualRow> = []
+pub fn build_visual_rows_into(lines: [str], max_cols: u64, enabled: bool, mut out: Vec<VisualRow>) {
+    out.clear()
     for i in 0u64..lines.len() {
         wrap_line_into(i, lines[i], max_cols, enabled, mut out)
     }
@@ -69,9 +88,16 @@ pub fn build_visual_rows(lines: [str], max_cols: u64, enabled: bool) -> Vec<Visu
             line: 0u64,
             start_col: 0u64,
             end_col: 0u64,
+            start_byte: 0u64,
+            end_byte: 0u64,
             is_first: true,
         })
     }
+}
+
+pub fn build_visual_rows(lines: [str], max_cols: u64, enabled: bool) -> Vec<VisualRow> {
+    let out = Vec.with_capacity<VisualRow>(if lines.len() > 0u64 { lines.len() } else { 1u64 })
+    build_visual_rows_into(lines, max_cols, enabled, mut out)
     out
 }
 

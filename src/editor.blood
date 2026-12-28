@@ -23,6 +23,15 @@ pub struct HighlightCacheEntry {
     pub spans: Vec<Vec<HighlightSpan>>,
 }
 
+pub struct WrapCacheEntry {
+    pub split_id: SplitId,
+    pub buffer_id: BufferId,
+    pub revision: u64,
+    pub cols: u64,
+    pub soft_wrap: bool,
+    pub rows: Vec<VisualRow>,
+}
+
 pub struct Editor {
     pub cwd: str,
     pub config: Config,
@@ -57,6 +66,7 @@ pub struct Editor {
     pub fonts_dirty: bool = false,
     pub should_quit: bool = false,
     pub hl_cache: Vec<HighlightCacheEntry> = [],
+    pub wrap_cache: Vec<WrapCacheEntry> = [],
 }
 
 pub fn editor_new(cwd: str, config: Config) -> Editor {
@@ -463,6 +473,86 @@ pub fn editor_ensure_highlights(mut ed: Editor) {
             }
         }
     }
+}
+
+pub fn editor_ensure_wraps(mut ed: Editor) {
+    if ed.wrap_cache.len() > ed.splits.len() {
+        let kept: Vec<WrapCacheEntry> = []
+        for ci in 0u64..ed.wrap_cache.len() {
+            let sid = ed.wrap_cache[ci].split_id
+            let alive = for si in 0u64..ed.splits.len() {
+                if ed.splits[si].id == sid { break true }
+            } else { false }
+            if alive {
+                kept.push(ed.wrap_cache[ci].clone())
+            }
+        }
+        ed.wrap_cache = kept
+    }
+    let soft_wrap = ed.config.soft_wrap
+    for si in 0u64..ed.splits.len() {
+        let SplitContent.Text { buffer_id } = ed.splits[si].content else { continue }
+        let .Some(bi) = editor_find_buffer_idx(ed, buffer_id) else { continue }
+        let sid = ed.splits[si].id
+        let rev = ed.buffers[bi].revision
+        let cols = if ed.splits[si].last_cols < 8u64 { 80u64 } else { ed.splits[si].last_cols }
+        let found_idx: Option<u64> = .None
+        for ci in 0u64..ed.wrap_cache.len() {
+            if ed.wrap_cache[ci].split_id == sid {
+                found_idx = .Some(ci)
+                break
+            }
+        }
+        match found_idx {
+            .Some(ci) => {
+                if ed.wrap_cache[ci].buffer_id != buffer_id
+                    || ed.wrap_cache[ci].revision != rev
+                    || ed.wrap_cache[ci].cols != cols
+                    || ed.wrap_cache[ci].soft_wrap != soft_wrap
+                {
+                    build_visual_rows_into(ed.buffers[bi].lines.view_of(), cols, soft_wrap, mut ed.wrap_cache[ci].rows)
+                    ed.wrap_cache[ci].buffer_id = buffer_id
+                    ed.wrap_cache[ci].revision = rev
+                    ed.wrap_cache[ci].cols = cols
+                    ed.wrap_cache[ci].soft_wrap = soft_wrap
+                }
+            }
+            .None => {
+                let rows = build_visual_rows(ed.buffers[bi].lines.view_of(), cols, soft_wrap)
+                ed.wrap_cache.push(WrapCacheEntry {
+                    split_id: sid,
+                    buffer_id,
+                    revision: rev,
+                    cols,
+                    soft_wrap,
+                    rows,
+                })
+            }
+        }
+    }
+}
+
+pub fn editor_find_wrap_cache_idx(ed: Editor, sid: SplitId, bid: BufferId, rev: u64, cols: u64, soft_wrap: bool) -> Option<u64> {
+    for ci in 0u64..ed.wrap_cache.len() {
+        if ed.wrap_cache[ci].split_id == sid
+            && ed.wrap_cache[ci].buffer_id == bid
+            && ed.wrap_cache[ci].revision == rev
+            && ed.wrap_cache[ci].cols == cols
+            && ed.wrap_cache[ci].soft_wrap == soft_wrap
+        {
+            return .Some(ci)
+        }
+    }
+    .None
+}
+
+pub fn editor_find_hl_cache_idx(ed: Editor, bid: BufferId) -> Option<u64> {
+    for ci in 0u64..ed.hl_cache.len() {
+        if ed.hl_cache[ci].buffer_id == bid {
+            return .Some(ci)
+        }
+    }
+    .None
 }
 
 pub fn editor_spans_for_line(ed: Editor, bid: BufferId, line: u64) -> Vec<HighlightSpan> {
