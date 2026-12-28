@@ -273,3 +273,57 @@ test "double click range handles utf8 tokens, brackets, and long lines" {
         assert(w1 == Pos { line: 0u64, col: 12011u64 })
     }
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_wrap_cache_hit_zero_alloc(mut ed: Editor, split_idx: u64, min_rows: u64) -> Option<u64> needs { std.sys.Fs } {
+    editor_ensure_split_wrap(mut ed, split_idx, min_rows)
+}
+
+test "event coalescing collapses consecutive Move events and mouse reuses wrap_cache" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let q: Vec<ui.engine.HostEvent> = []
+        push_coalesced_host_event(mut q, ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 10, b: 20, t_ns: 1u64 })
+        push_coalesced_host_event(mut q, ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 30, b: 40, t_ns: 2u64 })
+        push_coalesced_host_event(mut q, ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 50, b: 60, t_ns: 3u64 })
+        push_coalesced_host_event(mut q, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0u32, a: 50, b: 60, t_ns: 4u64 })
+        push_coalesced_host_event(mut q, ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 70, b: 80, t_ns: 5u64 })
+        push_coalesced_host_event(mut q, ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 90, b: 100, t_ns: 6u64 })
+        assert(q.len() == 3u64)
+        assert(q[0u64].kind == ui.engine.EV_MOVE && q[0u64].a == 50 && q[0u64].b == 60)
+        assert(q[1u64].kind == ui.engine.EV_DOWN)
+        assert(q[2u64].kind == ui.engine.EV_MOVE && q[2u64].a == 90 && q[2u64].b == 100)
+
+        let ed = editor_new("/work", default_config())
+        ed.tree.visible = false
+        ed.buffers[0u64] = buffer_from_text(
+            BufferId { raw: 1u64 },
+            .None,
+            "l0 alpha beta\nl1 alpha beta\nl2 alpha beta\nl3 alpha beta\nl4 alpha beta\nl5 alpha beta\nl6 alpha beta\nl7 alpha beta",
+        )
+        let m = test_metrics()
+        update_split_geometry(mut ed, m)
+        ed.splits[0u64].last_rows = 4u64
+        editor_ensure_wraps(mut ed)
+        assert(run_wrap_cache_hit_zero_alloc(mut ed, 0u64, 4u64) == .Some(0u64))
+
+        let (x, y) = cell_xy(ed, m, 0u64, 1u64, 3u64)
+        let p = screen_to_text_pos(mut ed, m, 0u64, x, y, false)
+        assert(p == .Some(Pos { line: 1u64, col: 3u64 }))
+        assert(ed.wrap_cache.len() == 1u64)
+        assert(run_wrap_cache_hit_zero_alloc(mut ed, 0u64, 4u64) == .Some(0u64))
+
+        let ms = MouseState {}
+        assert(mouse_wheel(mut ed, m, mut ms, x, y, 1.0, false))
+        assert(ed.splits[0u64].scroll.line == 3u64)
+        assert(editor_find_wrap_cache_idx(
+            ed,
+            ed.splits[0u64].id,
+            ed.buffers[0u64].id,
+            ed.buffers[0u64].revision,
+            ed.splits[0u64].scroll,
+            ed.splits[0u64].last_cols,
+            ed.splits[0u64].last_rows + 2u64,
+            ed.config.soft_wrap,
+        ) == .Some(0u64))
+    }
+}

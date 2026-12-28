@@ -199,14 +199,29 @@ priv fn flush_clipboard_out(sh: ui.Window, mut ed: Editor) needs { ui.WindowHost
     }
 }
 
-priv fn first_non_blank_col(line: str) -> u64 {
-    let i = 0u64
-    while i < line.len() {
-        let b = line.byte(i)
-        if b != ' ' && b != '\t' { return i }
-        i += 1u64
+pub fn push_coalesced_host_event(mut pending: Vec<ui.engine.HostEvent>, ev: ui.engine.HostEvent) {
+    if ev.kind == ui.engine.EV_MOVE && !pending.is_empty() {
+        let last = pending.len() - 1u64
+        if pending[last].kind == ui.engine.EV_MOVE {
+            pending[last] = ev
+            return
+        }
     }
-    0u64
+    pending.push(ev)
+}
+
+priv fn sync_pointer_cursor(
+    mut sh: ui.Window,
+    ed: Editor,
+    m: Metrics,
+    mouse: MouseState,
+    mut last_cursor: Option<ui.PointerCursor>,
+) needs { ui.WindowHost } {
+    let next = pointer_cursor_for(ed, m, mouse)
+    if last_cursor != .Some(next) {
+        let _ = sh.set_cursor(next)
+        last_cursor = .Some(next)
+    }
 }
 
 pub fn main() -> u8 {
@@ -267,7 +282,7 @@ pub fn main() -> u8 {
                 let max_line = if total_l > 0u64 { total_l - 1u64 } else { 0u64 }
                 let clamped_line = if target_line > max_line { max_line } else { target_line }
                 let line_txt = buffer_line(mut ed.buffers[bi], clamped_line)
-                let col = first_non_blank_col(line_txt)
+                let col = first_non_blank(line_txt)
                 ed.splits[ed.active_split].cursor = clamp_pos_io(mut ed.buffers[bi], Pos { line: clamped_line, col }, false)
             }
         }
@@ -279,6 +294,7 @@ pub fn main() -> u8 {
         editor_ensure_cursor_visible(mut ed)
         editor_ensure_wraps(mut ed)
         editor_ensure_highlights(mut ed)
+        editor_ensure_search_matches(mut ed)
         for ii in 0u64..ed.images.len() {
             sync_image_gpu(mut ed.images[ii], mut sh)
         }
@@ -291,6 +307,7 @@ pub fn main() -> u8 {
         let mouse = MouseState {}
         let scene_hovered = false
         let last_title = ""
+        let last_cursor: Option<ui.PointerCursor> = .None
 
         let init_kind = scene.step_host_with(app, mut sh, draw_bim)
         if !(init_kind is ui.engine.FrameKind.Idle) {
@@ -360,7 +377,7 @@ pub fn main() -> u8 {
                     sh.poll(poll_ms, mut into)
                 }
                 for bi in 0u64..batch_n {
-                    pending_events.push(ev_buf.get(bi))
+                    push_coalesced_host_event(mut pending_events, ev_buf.get(bi))
                 }
                 let drain_rounds = 0u64
                 while batch_n == 64u64 && drain_rounds < 16u64 {
@@ -369,7 +386,7 @@ pub fn main() -> u8 {
                         sh.poll(0u64, mut into)
                     }
                     for bi in 0u64..batch_n {
-                        pending_events.push(ev_buf.get(bi))
+                        push_coalesced_host_event(mut pending_events, ev_buf.get(bi))
                     }
                     drain_rounds += 1u64
                 }
@@ -385,6 +402,7 @@ pub fn main() -> u8 {
                         continue
                     }
                     if ev.kind == ui.engine.EV_FOCUS {
+                        last_cursor = .None
                         let empty_hints: Vec<str> = []
                         if editor_sync_workspace(mut app.ed, empty_hints.view_of(), SyncOptions { refresh_tree: true, refresh_git: false }) {
                             dirty = true
@@ -438,7 +456,7 @@ pub fn main() -> u8 {
                                         dirty = true
                                     }
                                 }
-                                let _ = sh.set_cursor(pointer_cursor_for(app.ed, app.m, mouse))
+                                sync_pointer_cursor(mut sh, app.ed, app.m, mouse, mut last_cursor)
                             }
                             .Down { x, y } => {
                                 if pending_resize is .Some((rw, rh)) {
@@ -462,7 +480,7 @@ pub fn main() -> u8 {
                                 if route == MouseRoute.ForwardToScene {
                                     scene.input_with(mut app, inp, draw_bim, on_bim_live)
                                 }
-                                let _ = sh.set_cursor(pointer_cursor_for(app.ed, app.m, mouse))
+                                sync_pointer_cursor(mut sh, app.ed, app.m, mouse, mut last_cursor)
                                 dirty = true
                             }
                             .Up { x, y } => {
@@ -480,7 +498,7 @@ pub fn main() -> u8 {
                                 if route == MouseRoute.ForwardToScene {
                                     scene.input_with(mut app, inp, draw_bim, on_bim_live)
                                 }
-                                let _ = sh.set_cursor(pointer_cursor_for(app.ed, app.m, mouse))
+                                sync_pointer_cursor(mut sh, app.ed, app.m, mouse, mut last_cursor)
                                 dirty = true
                             }
                             .Wheel { x, y, dy, precise, .. } => {
@@ -504,7 +522,7 @@ pub fn main() -> u8 {
                                 }
                                 handle_key(mut app.ed, key, mods, .None)
                                 flush_clipboard_out(sh, mut app.ed)
-                                let _ = sh.set_cursor(pointer_cursor_for(app.ed, app.m, mouse))
+                                sync_pointer_cursor(mut sh, app.ed, app.m, mouse, mut last_cursor)
                                 dirty = true
                             }
                             .Commit { text, .. } => {
@@ -683,6 +701,7 @@ pub fn main() -> u8 {
                     update_split_geometry(mut app.ed, app.m)
                     editor_ensure_wraps(mut app.ed)
                     editor_ensure_highlights(mut app.ed)
+                    editor_ensure_search_matches(mut app.ed)
                     scene.invalidate()
                     let title_now = match editor_active_buffer_idx(app.ed) {
                         .Some(bi) => {

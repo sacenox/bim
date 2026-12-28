@@ -2,8 +2,10 @@ namespace bim
 
 pub struct TreeEntry {
     pub path: str,
+    pub norm_path: str,
     pub name: str,
     pub is_dir: bool,
+    pub is_image: bool,
     pub depth: u64,
     pub expanded: bool,
 }
@@ -65,25 +67,7 @@ priv fn should_skip_always(name: str) -> bool {
 }
 
 priv fn cmp_entry_name(a: (str, str, bool), b: (str, str, bool)) -> Ordering {
-    let la = lower_ascii(a.1)
-    let lb = lower_ascii(b.1)
-    let min_len = if la.len() < lb.len() { la.len() } else { lb.len() }
-    for i in 0u64..min_len {
-        let ba = la.byte(i)
-        let bb = lb.byte(i)
-        if ba < bb { return .Less }
-        if ba > bb { return .Greater }
-    }
-    if la.len() < lb.len() { return .Less }
-    if la.len() > lb.len() { return .Greater }
-    let n = if a.1.len() < b.1.len() { a.1.len() } else { b.1.len() }
-    for i in 0u64..n {
-        let ba = a.1.byte(i)
-        let bb = b.1.byte(i)
-        if ba < bb { return .Less }
-        if ba > bb { return .Greater }
-    }
-    .Equal
+    cmp_ascii_ci(a.1, b.1)
 }
 
 priv fn list_dir_sorted(dir: str, respect_gitignore: bool) -> Vec<(str, str, bool)> needs { std.sys.Fs } {
@@ -110,31 +94,32 @@ priv fn list_dir_sorted(dir: str, respect_gitignore: bool) -> Vec<(str, str, boo
     }
     dirs.sort_by(cmp_entry_name)
     files.sort_by(cmp_entry_name)
-    let out: Vec<(str, str, bool)> = []
-    for i in 0u64..dirs.len() {
-        out.push(dirs[i].clone())
+    for item in move files {
+        dirs.push(move item)
     }
-    for i in 0u64..files.len() {
-        out.push(files[i].clone())
-    }
-    out
+    dirs
 }
 
 priv fn tree_walk_dir(t: TreeState, dir: str, depth: u64, mut out: Vec<TreeEntry>) needs { std.sys.Fs } {
     if depth > 12u64 { return }
     let items = list_dir_sorted(dir, t.respect_gitignore)
-    for i in 0u64..items.len() {
-        let (path, name, is_dir) = items[i].clone()
-        let exp = is_dir && t.expanded.contains(path)
+    for item in move items {
+        let (path, name, is_dir) = item
+        let norm_path = std.path.normalize(path)
+        let is_image = !is_dir && is_image_path(path)
+        let exp = is_dir && (t.expanded.contains(path) || t.expanded.contains(norm_path))
+        let recurse_path = if exp { path.clone() } else { "" }
         out.push(TreeEntry {
-            path: path.clone(),
+            path,
+            norm_path,
             name,
             is_dir,
+            is_image,
             depth,
             expanded: exp,
         })
         if exp {
-            tree_walk_dir(t, path, depth + 1u64, mut out)
+            tree_walk_dir(t, recurse_path, depth + 1u64, mut out)
         }
     }
 }
@@ -225,7 +210,7 @@ pub fn tree_reveal_path(mut t: TreeState, path: str) needs { std.sys.Fs } {
         tree_refresh(mut t)
     }
     for i in 0u64..t.entries.len() {
-        if std.path.normalize(t.entries[i].path) == norm_path {
+        if t.entries[i].norm_path == norm_path {
             t.selected = i
             tree_ensure_selected_visible(mut t)
             break

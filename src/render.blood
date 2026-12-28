@@ -131,14 +131,13 @@ priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
         font: ui.Font.sized(chrome_pt - 2.0, FACE_CHROME),
     })
     let root_name = std.path.file_name(ed.tree.root) catch { std.NotFound { .. } => ed.tree.root.clone() }
-    let active_path = match editor_active_buffer_idx(ed) {
-        .Some(bi) => ed.buffers[bi].path.clone().unwrap_or("")
+    let norm_active = match editor_active_buffer_idx(ed) {
+        .Some(bi) => ed.buffers[bi].norm_path.clone()
         .None => match editor_active_image_idx(ed) {
-            .Some(ii) => ed.images[ii].path.clone()
+            .Some(ii) => std.path.normalize(ed.images[ii].path)
             .None => ""
         }
     }
-    let norm_active = if active_path.is_empty() { "" } else { std.path.normalize(active_path) }
 
     v.col("sidebar", ui.Box { w: .Fixed { pt: sw }, h: .Fill, style: side_st }) { mut v =>
         v.row("tree_hdr", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, justify: .SpaceBetween, style: hdr_st }) { mut v =>
@@ -188,10 +187,12 @@ priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
 
         v.col("tree_list", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
             for idx in start..end {
-                let entry = ed.tree.entries[idx].clone()
+                let is_dir = ed.tree.entries[idx].is_dir
+                let is_exp = ed.tree.entries[idx].expanded
+                let is_img = ed.tree.entries[idx].is_image
                 let is_sel = idx == ed.tree.selected
-                let is_open = !entry.is_dir && !norm_active.is_empty() && std.path.normalize(entry.path) == norm_active
-                let indent = entry.depth.to_f32() * 14.0
+                let is_open = !is_dir && !norm_active.is_empty() && ed.tree.entries[idx].norm_path == norm_active
+                let indent = ed.tree.entries[idx].depth.to_f32() * 14.0
                 let row_st = if is_sel && ed.focus == Focus.Tree {
                     row_focus_bg
                 } else if is_open {
@@ -199,10 +200,10 @@ priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
                 } else {
                     row_plain
                 }
-                let git_st = if entry.is_dir {
+                let git_st = if is_dir {
                     FileGitStatus.None
                 } else {
-                    editor_file_git_status(ed, entry.path)
+                    editor_file_git_status_norm(ed, ed.tree.entries[idx].norm_path)
                 }
                 v.row_ix(idx, ui.Box {
                     h: .Fixed { pt: TREE_ROW_H },
@@ -217,16 +218,16 @@ priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
                             v.rect("ind", ui.Box { w: .Fixed { pt: indent }, h: .Fixed { pt: 1.0 } })
                         }
                         v.row("chv_box", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                            if entry.is_dir {
-                                let chv_img = if entry.expanded { ed.icons.chev_down } else { ed.icons.chev_right }
+                            if is_dir {
+                                let chv_img = if is_exp { ed.icons.chev_down } else { ed.icons.chev_right }
                                 if !chv_img.is_none() {
                                     v.image("chv", ui.Size { w: 11.0, h: 11.0 }, chv_img)
                                 }
                             }
                         }
-                        let icon_img = if entry.is_dir {
-                            if entry.expanded { ed.icons.folder_open } else { ed.icons.folder }
-                        } else if is_image_path(entry.path) {
+                        let icon_img = if is_dir {
+                            if is_exp { ed.icons.folder_open } else { ed.icons.folder }
+                        } else if is_img {
                             ed.icons.file_image
                         } else {
                             ed.icons.file
@@ -234,15 +235,18 @@ priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
                         if !icon_img.is_none() {
                             v.image("ico", ui.Size { w: 15.0, h: 15.0 }, icon_img)
                         }
-                        let label = if entry.is_dir { "${entry.name}/" } else { entry.name }
-                        let name_st = if entry.is_dir {
+                        let name_st = if is_dir {
                             dir_txt
                         } else if is_open {
                             open_txt
                         } else {
                             file_txt
                         }
-                        v.text("nm", label, name_st)
+                        if is_dir {
+                            v.text("nm", "${ed.tree.entries[idx].name}/", name_st)
+                        } else {
+                            v.text("nm", ed.tree.entries[idx].name, name_st)
+                        }
                     }
                     if git_st != FileGitStatus.None {
                         let dot_st = match git_st {
@@ -684,12 +688,43 @@ priv fn paint_row_cursor_rect(
     }
 }
 
-priv fn paint_text_rows(
+pub fn row_search_match_cols_into(
+    matches: [SearchMatch],
+    r: VisualRow,
+    mut cursor: u64,
+    mut out: Vec<(u64, u64)>,
+) {
+    out.clear()
+    let n = matches.len()
+    while cursor < n {
+        let sm = matches[cursor]
+        if sm.line > r.line { break }
+        if sm.line == r.line && sm.end_col > r.start_col { break }
+        cursor += 1u64
+    }
+    let mi = cursor
+    while mi < n {
+        let sm = matches[mi]
+        if sm.line > r.line || sm.start_col >= r.end_col { break }
+        let c0 = if sm.start_col > r.start_col { sm.start_col } else { r.start_col }
+        let c1 = if sm.end_col < r.end_col { sm.end_col } else { r.end_col }
+        if c1 > c0 {
+            out.push((c0, c1))
+        }
+        if sm.end_col <= r.end_col {
+            cursor = mi + 1u64
+        }
+        mi += 1u64
+    }
+}
+
+priv fn paint_text_rows_with_matches(
     ed: Editor,
     m: Metrics,
     split_idx: u64,
     bi: u64,
     vrows: [VisualRow],
+    matches: [SearchMatch],
     pane_w: f32,
     pane_h: f32,
     mut v: ui.View<Msg>,
@@ -714,16 +749,13 @@ priv fn paint_text_rows(
     let text_x: f32 = text_gutter_x_cols(cw, num_cols)
     let max_rows = ((pane_h - pad_top) / lh).to_u64() + 1u64
     let end_vr = if max_rows < vrows.len() { max_rows } else { vrows.len() }
-    let matches = if ed.search_highlight && !ed.search_query.is_empty() && end_vr > 0u64 {
-        find_matches_in_range(ed.buffers[bi], ed.search_query, vrows[0u64].line, vrows[end_vr - 1u64].line + 1u64)
-    } else {
-        []
-    }
     let pane_st = v.style(ui.Style {
         bg: .Some(t.bg),
         clip_children: true,
     })
     let coalesced: Vec<CoalescedPaintSpan> = Vec.with_capacity<CoalescedPaintSpan>(16u64)
+    let row_matches: Vec<(u64, u64)> = []
+    let match_cursor = 0u64
     let scratch = std.bytes.Bytes.new()
     v.stack_ix(split_idx, ui.Box { w: .Fixed { pt: pane_w }, h: .Fill, style: pane_st }) { mut v =>
         for vi in 0u64..end_vr {
@@ -787,21 +819,16 @@ priv fn paint_text_rows(
                 })
             }
             if !matches.is_empty() {
-                for mi in 0u64..matches.len() {
-                    let sm = matches[mi]
-                    if sm.line == r.line {
-                        let c0 = if sm.start_col > r.start_col { sm.start_col } else { r.start_col }
-                        let c1 = if sm.end_col < r.end_col { sm.end_col } else { r.end_col }
-                        if c1 > c0 {
-                            let mx = text_x + (c0 - r.start_col).to_f32() * cw
-                            let mw = (c1 - c0).to_f32() * cw
-                            let _ = v.paint_rect(ui.PaintRect {
-                                at: ui.Rect.new(mx, y + 1.0, mw, lh - 2.0),
-                                fill: t.search_bg,
-                                radius: 2.0,
-                            })
-                        }
-                    }
+                row_search_match_cols_into(matches, r, mut match_cursor, mut row_matches)
+                for mi in 0u64..row_matches.len() {
+                    let (c0, c1) = row_matches[mi]
+                    let mx = text_x + (c0 - r.start_col).to_f32() * cw
+                    let mw = (c1 - c0).to_f32() * cw
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(mx, y + 1.0, mw, lh - 2.0),
+                        fill: t.search_bg,
+                        radius: 2.0,
+                    })
                 }
             }
             let hl_spans: Option<[HighlightSpan]> = match hl_idx {
@@ -900,6 +927,37 @@ priv fn paint_text_rows(
                 }
             }
         }
+    }
+}
+
+priv fn paint_text_rows(
+    ed: Editor,
+    m: Metrics,
+    split_idx: u64,
+    bi: u64,
+    vrows: [VisualRow],
+    pane_w: f32,
+    pane_h: f32,
+    mut v: ui.View<Msg>,
+) {
+    let max_rows = ((pane_h - TEXT_PAD_TOP) / m.cell_h).to_u64() + 1u64
+    let end_vr = if max_rows < vrows.len() { max_rows } else { vrows.len() }
+    if ed.search_highlight && !ed.search_query.is_empty() && end_vr > 0u64 {
+        let sid = ed.splits[split_idx].id
+        let sl = vrows[0u64].line
+        let el = vrows[end_vr - 1u64].line + 1u64
+        match editor_find_search_cache_idx(ed, sid, ed.buffers[bi].id, ed.buffers[bi].revision, ed.search_query, sl, el) {
+            .Some(sc) => {
+                paint_text_rows_with_matches(ed, m, split_idx, bi, vrows, ed.search_cache[sc].matches.view_of(), pane_w, pane_h, mut v)
+            }
+            .None => {
+                let fallback = find_matches_in_range(ed.buffers[bi], ed.search_query, sl, el)
+                paint_text_rows_with_matches(ed, m, split_idx, bi, vrows, fallback.view_of(), pane_w, pane_h, mut v)
+            }
+        }
+    } else {
+        let empty: Vec<SearchMatch> = []
+        paint_text_rows_with_matches(ed, m, split_idx, bi, vrows, empty.view_of(), pane_w, pane_h, mut v)
     }
 }
 

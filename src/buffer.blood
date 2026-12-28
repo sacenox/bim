@@ -23,10 +23,11 @@ pub struct LineEdit {
 pub struct Buffer {
     pub id: BufferId,
     pub path: Option<str>,
+    pub norm_path: str = "",
     pub store: TextStore,
     pub dirty: bool = false,
     pub filetype: str = "plain",
-    pub undo_stack: Vec<UndoGroup> = [],
+    pub undo_stack: std.VecDeque<UndoGroup> = std.VecDeque.new(),
     pub redo_stack: Vec<UndoGroup> = [],
     pub revision: u64 = 1u64,
     pub edit_log: Vec<LineEdit> = [],
@@ -196,13 +197,14 @@ pub fn slice_chars(s: str, c0: u64, c1: u64) -> str {
 
 pub fn split_inline_lines(text: str) -> Vec<str> {
     if text.is_empty() { return [""] }
+    let b: [u8] = text
     let out: Vec<str> = []
     let start = 0u64
     let i = 0u64
-    let n = text.len()
+    let n = b.len()
     while i < n {
-        if text.byte(i) == '\n' {
-            let end = if i > start && text.byte(i - 1u64) == '\r' { i - 1u64 } else { i }
+        if b[i] == '\n' {
+            let end = if i > start && b[i - 1u64] == '\r' { i - 1u64 } else { i }
             let seg = ""
             seg.push(text[start..end])
             out.push(move seg)
@@ -210,7 +212,7 @@ pub fn split_inline_lines(text: str) -> Vec<str> {
         }
         i += 1u64
     }
-    let end = if n > start && text.byte(n - 1u64) == '\r' { n - 1u64 } else { n }
+    let end = if n > start && b[n - 1u64] == '\r' { n - 1u64 } else { n }
     let tail = ""
     tail.push(text[start..end])
     out.push(move tail)
@@ -218,16 +220,17 @@ pub fn split_inline_lines(text: str) -> Vec<str> {
 }
 
 pub fn sanitize_single_line(text: str) -> str {
-    let n = text.len()
-    while n > 0u64 && (text.byte(n - 1u64) == '\n' || text.byte(n - 1u64) == '\r') {
+    let src: [u8] = text
+    let n = src.len()
+    while n > 0u64 && (src[n - 1u64] == '\n' || src[n - 1u64] == '\r') {
         n -= 1u64
     }
     let out = std.bytes.Bytes.with_capacity(n)
     let i = 0u64
     while i < n {
-        let b = text.byte(i)
+        let b = src[i]
         if b == '\r' {
-            if i + 1u64 < n && text.byte(i + 1u64) == '\n' {
+            if i + 1u64 < n && src[i + 1u64] == '\n' {
                 i += 1u64
             }
             out.push_byte(' ')
@@ -243,13 +246,14 @@ pub fn sanitize_single_line(text: str) -> str {
 
 pub fn split_lines_preserve(text: str) -> Vec<str> {
     if text.is_empty() { return [""] }
+    let b: [u8] = text
     let out: Vec<str> = []
     let start = 0u64
     let i = 0u64
-    let n = text.len()
+    let n = b.len()
     while i < n {
-        if text.byte(i) == '\n' {
-            let end = if i > start && text.byte(i - 1u64) == '\r' { i - 1u64 } else { i }
+        if b[i] == '\n' {
+            let end = if i > start && b[i - 1u64] == '\r' { i - 1u64 } else { i }
             let seg = ""
             seg.push(text[start..end])
             out.push(move seg)
@@ -258,7 +262,7 @@ pub fn split_lines_preserve(text: str) -> Vec<str> {
         i += 1u64
     }
     if start < n {
-        let end = if n > start && text.byte(n - 1u64) == '\r' { n - 1u64 } else { n }
+        let end = if n > start && b[n - 1u64] == '\r' { n - 1u64 } else { n }
         let seg = ""
         seg.push(text[start..end])
         out.push(move seg)
@@ -270,13 +274,14 @@ pub fn split_lines_preserve(text: str) -> Vec<str> {
 }
 
 priv fn normalize_lf_bytes(text: str) -> Vec<u8> {
-    let n = text.len()
+    let src: [u8] = text
+    let n = src.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let i = 0u64
     while i < n {
-        let c = text.byte(i)
+        let c = src[i]
         if c == '\r' {
-            if i + 1u64 < n && text.byte(i + 1u64) == '\n' {
+            if i + 1u64 < n && src[i + 1u64] == '\n' {
                 i += 1u64
             }
             out.push_byte('\n')
@@ -296,15 +301,39 @@ priv fn trim_trailing_newline_bytes(text: str) -> Vec<u8> {
     raw
 }
 
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+pub fn cmp_ascii_ci(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let alen = ab.len()
+    let blen = bb.len()
+    let min_len = if alen < blen { alen } else { blen }
+    for i in 0u64..min_len {
+        let ca = ascii_lower_byte(ab[i])
+        let cb = ascii_lower_byte(bb[i])
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if alen < blen { return .Less }
+    if alen > blen { return .Greater }
+    for i in 0u64..min_len {
+        let ca = ab[i]
+        let cb = bb[i]
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    .Equal
+}
+
 pub fn lower_ascii(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
-        let c = s.byte(i)
-        if c >= 'A' && c <= 'Z' {
-            b.push_byte(c + 32u8)
-        } else {
-            b.push_byte(c)
-        }
+    let src: [u8] = s
+    let n = src.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        b.push_byte(ascii_lower_byte(src[i]))
     }
     b.to_str() catch { std.Malformed { .. } => s.clone() }
 }
@@ -355,9 +384,14 @@ pub fn buffer_empty(id: BufferId) -> Buffer {
 
 pub fn buffer_from_text(id: BufferId, path: Option<str>, text: str) -> Buffer {
     let ft = detect_filetype(path)
+    let np = match path {
+        .Some(p) => std.path.normalize(p)
+        .None => ""
+    }
     Buffer {
         id,
         path: path.clone(),
+        norm_path: np,
         store: store_from_str(text),
         dirty: false,
         filetype: ft,
@@ -371,6 +405,7 @@ pub fn buffer_open_file(id: BufferId, path: str, mode: OpenMode = .Eager) -> Buf
     Buffer {
         id,
         path: .Some(path.clone()),
+        norm_path: std.path.normalize(path),
         store,
         dirty: false,
         filetype: ft,
@@ -391,6 +426,7 @@ pub fn buffer_save(mut b: Buffer) needs { std.sys.Fs } fails { std.sys.IoError, 
 
 pub fn buffer_save_as(mut b: Buffer, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     b.path = .Some(path.clone())
+    b.norm_path = std.path.normalize(path)
     b.filetype = detect_filetype(.Some(path.clone()))
     let (has_hash, hash) = store_write_atomic(mut b.store, path)?
     b.dirty = false
@@ -437,14 +473,10 @@ pub fn clamp_pos_io(mut b: Buffer, pos: Pos, insert_mode: bool) -> Pos needs { s
 }
 
 pub fn push_undo(mut b: Buffer, cursor: Pos) {
-    if b.undo_stack.len() >= 256u64 {
-        let trimmed: Vec<UndoGroup> = []
-        for i in 1u64..b.undo_stack.len() {
-            trimmed.push(b.undo_stack[i].clone())
-        }
-        b.undo_stack = trimmed
+    while b.undo_stack.len() >= 256u64 {
+        let _ = b.undo_stack.pop_front()
     }
-    b.undo_stack.push(UndoGroup { cursor })
+    b.undo_stack.push_back(UndoGroup { cursor })
     b.redo_stack.clear()
 }
 
@@ -530,26 +562,23 @@ priv fn replace_store_range_tracked(
 
 pub fn buffer_splice_bytes(mut b: Buffer, byte_start: u64, byte_end: u64, replacement: [u8], _edit_line: u64) needs { std.sys.Fs } {
     let (deleted, ed) = replace_store_range_tracked(mut b.store, byte_start, byte_end, replacement)
-    let ulen = b.undo_stack.len()
-    if ulen > 0u64 {
-        b.undo_stack[ulen - 1u64].ops.push(UndoOp {
+    if b.undo_stack.pop_back() is .Some(top) {
+        top.ops.push(UndoOp {
             byte_start,
             old_bytes: deleted,
             new_len: replacement.len(),
         })
+        b.undo_stack.push_back(move top)
     }
     mark_edited_range(mut b, ed.start_line, ed.old_end_line, ed.new_end_line)
 }
 
 pub fn buffer_undo(mut b: Buffer, cursor: Pos) -> Option<Pos> needs { std.sys.Fs } {
-    if b.undo_stack.is_empty() { return .None }
-    let group = b.undo_stack.pop() catch { std.NotFound { .. } => return .None }
+    let .Some(group) = b.undo_stack.pop_back() else { return .None }
     let redo_ops: Vec<UndoOp> = Vec.with_capacity<UndoOp>(group.ops.len())
     let combined: Option<LineEdit> = .None
-    let i = group.ops.len()
-    while i > 0u64 {
-        i -= 1u64
-        let op = group.ops[i].clone()
+    while !group.ops.is_empty() {
+        let op = group.ops.pop() catch { std.NotFound { .. } => break }
         let (cur_bytes, step) = replace_store_range_tracked(mut b.store, op.byte_start, op.byte_start + op.new_len, op.old_bytes.view_of())
         combined = match combined {
             .None => .Some(step)
@@ -577,10 +606,8 @@ pub fn buffer_redo(mut b: Buffer, cursor: Pos) -> Option<Pos> needs { std.sys.Fs
     let group = b.redo_stack.pop() catch { std.NotFound { .. } => return .None }
     let undo_ops: Vec<UndoOp> = Vec.with_capacity<UndoOp>(group.ops.len())
     let combined: Option<LineEdit> = .None
-    let i = group.ops.len()
-    while i > 0u64 {
-        i -= 1u64
-        let op = group.ops[i].clone()
+    while !group.ops.is_empty() {
+        let op = group.ops.pop() catch { std.NotFound { .. } => break }
         let (cur_bytes, step) = replace_store_range_tracked(mut b.store, op.byte_start, op.byte_start + op.new_len, op.old_bytes.view_of())
         combined = match combined {
             .None => .Some(step)
@@ -592,7 +619,10 @@ pub fn buffer_redo(mut b: Buffer, cursor: Pos) -> Option<Pos> needs { std.sys.Fs
             new_len: op.old_bytes.len(),
         })
     }
-    b.undo_stack.push(UndoGroup { cursor, ops: undo_ops })
+    while b.undo_stack.len() >= 256u64 {
+        let _ = b.undo_stack.pop_front()
+    }
+    b.undo_stack.push_back(UndoGroup { cursor, ops: undo_ops })
     match combined {
         .Some(ed) => mark_edited_range(mut b, ed.start_line, ed.old_end_line, ed.new_end_line)
         .None => {
@@ -872,12 +902,14 @@ pub fn dedent_lines(mut b: Buffer, l0: u64, l1: u64, tab_w: u64) needs { std.sys
     let out = std.bytes.Bytes.new()
     for i in lo..=hi {
         let cur = buffer_line(mut b, i)
+        let cb: [u8] = cur
+        let clen = cb.len()
         let cut = 0u64
-        while cut < tab_w && cut < cur.len() && cur.byte(cut) == ' ' {
+        while cut < tab_w && cut < clen && cb[cut] == ' ' {
             cut += 1u64
         }
-        if cut < cur.len() {
-            out.push_str(cur[cut..cur.len()])
+        if cut < clen {
+            out.push_str(cur[cut..clen])
         }
         if i < hi { out.push_byte('\n') }
     }
@@ -1375,9 +1407,10 @@ pub fn paragraph_next(mut b: Buffer, line: u64) -> u64 needs { std.sys.Fs } {
 }
 
 pub fn is_smart_case_sensitive(needle: str) -> bool {
-    for i in 0u64..needle.len() {
-        let b = needle.byte(i)
-        if b >= 'A' && b <= 'Z' { return true }
+    let b: [u8] = needle
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { return true }
     }
     false
 }
@@ -1422,10 +1455,16 @@ priv fn scan_line_matches_into(
     }
 }
 
-pub fn find_matches_in_range(b: Buffer, needle: str, start_line: u64, end_line: u64) -> Vec<SearchMatch> {
-    let out: Vec<SearchMatch> = []
+pub fn find_matches_in_range_into(
+    b: Buffer,
+    needle: str,
+    start_line: u64,
+    end_line: u64,
+    mut out: Vec<SearchMatch>,
+) {
+    out.clear()
     let n = buffer_line_count(b)
-    if needle.is_empty() || n == 0u64 || start_line >= n { return out }
+    if needle.is_empty() || n == 0u64 || start_line >= n { return }
     let hi = if end_line < n { end_line } else { n }
     let sensitive = is_smart_case_sensitive(needle)
     let pat = if sensitive { needle.clone() } else { lower_ascii(needle) }
@@ -1442,6 +1481,11 @@ pub fn find_matches_in_range(b: Buffer, needle: str, start_line: u64, end_line: 
             }
         }
     }
+}
+
+pub fn find_matches_in_range(b: Buffer, needle: str, start_line: u64, end_line: u64) -> Vec<SearchMatch> {
+    let out: Vec<SearchMatch> = []
+    find_matches_in_range_into(b, needle, start_line, end_line, mut out)
     out
 }
 

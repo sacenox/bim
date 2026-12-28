@@ -222,17 +222,16 @@ pub fn screen_to_text_pos(mut ed: Editor, m: Metrics, split_idx: u64, x: f32, y:
     let bounds = split_x_bounds(ed, m)
     if split_idx >= bounds.len() { return .None }
     let (sx, _) = bounds[split_idx]
-    let avail_cols = if ed.splits[split_idx].last_cols < 8u64 { 80u64 } else { ed.splits[split_idx].last_cols }
-    let vis_rows = if ed.splits[split_idx].last_rows < 1u64 { 24u64 } else { ed.splits[split_idx].last_rows + 2u64 }
     let row_off = if y <= TEXT_PAD_TOP {
         0u64
     } else {
         ((y - TEXT_PAD_TOP) / m.cell_h).to_u64()
     }
-    let want_rows = if row_off + 2u64 > vis_rows { row_off + 2u64 } else { vis_rows }
-    let vrows = build_viewport_rows(mut ed.buffers[bi], ed.splits[split_idx].scroll, want_rows, avail_cols, ed.config.soft_wrap)
-    if vrows.is_empty() { return .Some(Pos {}) }
-    let clamped_vi = if row_off >= vrows.len() { vrows.len() - 1u64 } else { row_off }
+    let .Some(wc) = editor_ensure_split_wrap(mut ed, split_idx, row_off + 2u64) else { return .None }
+    let row_count = ed.wrap_cache[wc].rows.len()
+    if row_count == 0u64 { return .Some(Pos {}) }
+    let clamped_vi = if row_off >= row_count { row_count - 1u64 } else { row_off }
+    let vrow = ed.wrap_cache[wc].rows[clamped_vi]
     let local_x = x - sx
     let tx = text_gutter_x_cols(m.cell_w, num_gutter_cols_for(buffer_line_count(ed.buffers[bi])))
     let vcol = if local_x < tx {
@@ -245,7 +244,7 @@ pub fn screen_to_text_pos(mut ed: Editor, m: Metrics, split_idx: u64, x: f32, y:
             (rel / m.cell_w).to_u64()
         }
     }
-    .Some(pos_on_visual_row(vrows[clamped_vi], vcol, insert_mode))
+    .Some(pos_on_visual_row(vrow, vcol, insert_mode))
 }
 
 priv fn double_click_token_cols(bytes: [u8], target_col: u64) -> (Option<u8>, u64, u64) {
@@ -756,20 +755,24 @@ priv fn scroll_text_split(mut ed: Editor, split_idx: u64, delta_rows: i64) -> bo
     let old_scroll = ed.splits[split_idx].scroll
     let new_scroll = step_scroll_anchor(mut ed.buffers[bi], old_scroll, delta_rows, cols, ed.config.soft_wrap)
     ed.splits[split_idx].scroll = new_scroll
-    let vrows = build_viewport_rows(mut ed.buffers[bi], new_scroll, vis_rows, cols, ed.config.soft_wrap)
-    if !vrows.is_empty() {
-        let cur = ed.splits[split_idx].cursor
-        let is_insert = split_idx == ed.active_split && ed.mode == Mode.Insert
-        let desired = ed.splits[split_idx].desired_vcol
-        if viewport_pos_row(vrows.view_of(), cur) is .None {
-            let first = vrows[0u64]
-            let last = vrows[vrows.len() - 1u64]
-            if cur.line < first.line || (cur.line == first.line && cur.col < first.start_col) {
-                let clamped = pos_on_visual_row(first, desired, is_insert)
-                ed.splits[split_idx].cursor = clamp_pos_io(mut ed.buffers[bi], clamped, is_insert)
-            } else if cur.line > last.line || (cur.line == last.line && cur.col > last.end_col) {
-                let clamped = pos_on_visual_row(last, desired, is_insert)
-                ed.splits[split_idx].cursor = clamp_pos_io(mut ed.buffers[bi], clamped, is_insert)
+    if editor_ensure_split_wrap(mut ed, split_idx, vis_rows) is .Some(wc) {
+        let total_cached = ed.wrap_cache[wc].rows.len()
+        let vis_len = if vis_rows < total_cached { vis_rows } else { total_cached }
+        if vis_len > 0u64 {
+            let cur = ed.splits[split_idx].cursor
+            let is_insert = split_idx == ed.active_split && ed.mode == Mode.Insert
+            let desired = ed.splits[split_idx].desired_vcol
+            let cur_visible = viewport_pos_row(ed.wrap_cache[wc].rows.view_of()[0u64..vis_len], cur).is_some()
+            let first = ed.wrap_cache[wc].rows[0u64]
+            let last = ed.wrap_cache[wc].rows[vis_len - 1u64]
+            if !cur_visible {
+                if cur.line < first.line || (cur.line == first.line && cur.col < first.start_col) {
+                    let clamped = pos_on_visual_row(first, desired, is_insert)
+                    ed.splits[split_idx].cursor = clamp_pos_io(mut ed.buffers[bi], clamped, is_insert)
+                } else if cur.line > last.line || (cur.line == last.line && cur.col > last.end_col) {
+                    let clamped = pos_on_visual_row(last, desired, is_insert)
+                    ed.splits[split_idx].cursor = clamp_pos_io(mut ed.buffers[bi], clamped, is_insert)
+                }
             }
         }
     }

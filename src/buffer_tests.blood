@@ -297,3 +297,45 @@ test "byte-stepped motions handle utf8, char find, multiline brackets, and long 
     assert(word_backward(lb, Pos { line: 0u64, col: end_col }) == Pos { line: 0u64, col: end_col - 5u64 })
     assert(find_char_in_line(buffer_line_cached(lb, 0u64), 0u64, CharFind { target: ')', forward: true, till: false }) == .Some(end_col))
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_cmp_ascii_ci_zero_alloc(a: str, b: str) -> Ordering {
+    cmp_ascii_ci(a, b)
+}
+
+test "undo VecDeque caps at 256 with FIFO eviction and cmp_ascii_ci avoids allocations" {
+    provide { std.sys.MemFs } {
+        assert(run_cmp_ascii_ci_zero_alloc("Alpha.blood", "beta.blood") == Ordering.Less)
+        assert(run_cmp_ascii_ci_zero_alloc("alpha.blood", "Alpha.blood") == Ordering.Greater)
+        assert(run_cmp_ascii_ci_zero_alloc("same.txt", "same.txt") == Ordering.Equal)
+        assert(run_cmp_ascii_ci_zero_alloc("ab", "abc") == Ordering.Less)
+
+        let b = buffer_from_text(BufferId { raw: 50u64 }, .Some("/work/./a/../note.txt"), "")
+        assert(b.norm_path == "/work/note.txt")
+        let pos = Pos {}
+        for i in 0u64..270u64 {
+            push_undo(mut b, pos)
+            pos = insert_str(mut b, pos, "x")
+        }
+        assert(b.undo_stack.len() == 256u64)
+        assert(buffer_line_cached(b, 0u64).len() == 270u64)
+
+        let undone = 0u64
+        while buffer_undo(mut b, pos) is .Some(prev) {
+            pos = prev
+            undone += 1u64
+        }
+        assert(undone == 256u64)
+        assert(buffer_line_cached(b, 0u64).len() == 14u64)
+        assert(b.redo_stack.len() == 256u64)
+
+        let redone = 0u64
+        while buffer_redo(mut b, pos) is .Some(next) {
+            pos = next
+            redone += 1u64
+        }
+        assert(redone == 256u64)
+        assert(b.undo_stack.len() == 256u64)
+        assert(buffer_line_cached(b, 0u64).len() == 270u64)
+    }
+}

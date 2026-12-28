@@ -33,37 +33,14 @@ pub fn bundled_fonts() -> Vec<FontFamily> {
     ]
 }
 
-priv fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-}
-
-priv fn cmp_str_ci(a: str, b: str) -> Ordering {
-    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
-    for i in 0u64..min_len {
-        let ba = ascii_lower_byte(a.byte(i))
-        let bb = ascii_lower_byte(b.byte(i))
-        if ba < bb { return .Less }
-        if ba > bb { return .Greater }
-    }
-    if a.len() < b.len() { return .Less }
-    if a.len() > b.len() { return .Greater }
-    for i in 0u64..min_len {
-        let ba = a.byte(i)
-        let bb = b.byte(i)
-        if ba < bb { return .Less }
-        if ba > bb { return .Greater }
-    }
-    .Equal
-}
-
 priv fn cmp_font_family(a: FontFamily, b: FontFamily) -> Ordering {
-    cmp_str_ci(a.name, b.name)
+    cmp_ascii_ci(a.name, b.name)
 }
 
 priv fn cmp_font_picker_item(a: FontPickerItem, b: FontPickerItem) -> Ordering {
     if a.score > b.score { return .Less }
     if a.score < b.score { return .Greater }
-    cmp_str_ci(a.label, b.label)
+    cmp_ascii_ci(a.label, b.label)
 }
 
 priv fn looks_monospace_name(name: str) -> bool {
