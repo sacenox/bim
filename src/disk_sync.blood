@@ -184,7 +184,7 @@ priv fn apply_buffer_reload_bytes(mut ed: Editor, bi: u64, raw: [u8], stamp: Dis
         ed.buffers[bi].dirty = false
         ed.buffers[bi].disk_state = .Synced { stamp, hash: .Fnv1a { value: hash } }
         ed.buffers[bi].revision += 1u64
-        ed.buffers[bi].edit_min_line = 0u64
+        ed.buffers[bi].edit_log.clear()
     }
     clamp_splits_for_buffer(mut ed, bi)
     ed.buffers[bi].git_diff_dirty = true
@@ -202,7 +202,7 @@ priv fn apply_buffer_reload_store(mut ed: Editor, bi: u64, move new_store: TextS
         hash: if has_hash { .Fnv1a { value: hash } } else { .None },
     }
     ed.buffers[bi].revision += 1u64
-    ed.buffers[bi].edit_min_line = 0u64
+    ed.buffers[bi].edit_log.clear()
     clamp_splits_for_buffer(mut ed, bi)
     ed.buffers[bi].git_diff_dirty = true
     ed.buffers[bi].git_diff_immediate = true

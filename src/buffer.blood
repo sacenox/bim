@@ -11,6 +11,15 @@ pub struct UndoGroup {
     pub ops: Vec<UndoOp> = [],
 }
 
+@derive(Copy, Eq, Show)
+pub struct LineEdit {
+    pub from_rev: u64,
+    pub to_rev: u64,
+    pub start_line: u64,
+    pub old_end_line: u64,
+    pub new_end_line: u64,
+}
+
 pub struct Buffer {
     pub id: BufferId,
     pub path: Option<str>,
@@ -20,7 +29,7 @@ pub struct Buffer {
     pub undo_stack: Vec<UndoGroup> = [],
     pub redo_stack: Vec<UndoGroup> = [],
     pub revision: u64 = 1u64,
-    pub edit_min_line: u64 = std.u64.MAX,
+    pub edit_log: Vec<LineEdit> = [],
     pub git_marks: Vec<GitMark> = [],
     pub git_counts: GitCounts = GitCounts {},
     pub git_diff_dirty: bool = false,
@@ -439,16 +448,88 @@ pub fn push_undo(mut b: Buffer, cursor: Pos) {
     b.redo_stack.clear()
 }
 
-priv fn mark_edited(mut b: Buffer, edit_line: u64) {
-    b.dirty = true
-    b.revision += 1u64
-    if edit_line < b.edit_min_line {
-        b.edit_min_line = edit_line
+pub fn compose_line_edit(a: LineEdit, b: LineEdit) -> LineEdit {
+    let m1 = if a.new_end_line > b.old_end_line { a.new_end_line } else { b.old_end_line }
+    let start_line = if a.start_line < b.start_line { a.start_line } else { b.start_line }
+    let old_end_line = a.old_end_line + (m1 - a.new_end_line)
+    let new_end_line = b.new_end_line + (m1 - b.old_end_line)
+    LineEdit {
+        from_rev: a.from_rev,
+        to_rev: b.to_rev,
+        start_line,
+        old_end_line,
+        new_end_line,
     }
 }
 
-pub fn buffer_splice_bytes(mut b: Buffer, byte_start: u64, byte_end: u64, replacement: [u8], edit_line: u64) needs { std.sys.Fs } {
-    let deleted = store_replace_range(mut b.store, byte_start, byte_end, replacement)
+pub fn buffer_edit_range_since(b: Buffer, since_rev: u64) -> Option<LineEdit> {
+    if since_rev == b.revision { return .None }
+    let n = b.edit_log.len()
+    let start_idx: Option<u64> = .None
+    for i in 0u64..n {
+        if b.edit_log[i].from_rev == since_rev {
+            start_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = start_idx else { return .None }
+    let acc = b.edit_log[idx]
+    for i in (idx + 1u64)..n {
+        let next = b.edit_log[i]
+        if next.from_rev != acc.to_rev { return .None }
+        acc = compose_line_edit(acc, next)
+    }
+    if acc.to_rev != b.revision { return .None }
+    .Some(acc)
+}
+
+priv fn mark_edited_range(mut b: Buffer, start_line: u64, old_end_line: u64, new_end_line: u64) {
+    let from_rev = b.revision
+    b.dirty = true
+    b.revision += 1u64
+    let step = LineEdit {
+        from_rev,
+        to_rev: b.revision,
+        start_line,
+        old_end_line,
+        new_end_line,
+    }
+    if b.edit_log.len() >= 64u64 {
+        let acc = b.edit_log[0u64]
+        for i in 1u64..b.edit_log.len() {
+            acc = compose_line_edit(acc, b.edit_log[i])
+        }
+        b.edit_log.clear()
+        b.edit_log.push(acc)
+    }
+    b.edit_log.push(step)
+}
+
+priv fn replace_store_range_tracked(
+    mut store: TextStore,
+    byte_start: u64,
+    byte_end: u64,
+    replacement: [u8],
+) -> (Vec<u8>, LineEdit) needs { std.sys.Fs } {
+    let old_total = store_line_count(store)
+    let start_line = store_line_of_byte(mut store, byte_start)
+    let old_end_l = if byte_end <= byte_start { start_line } else { store_line_of_byte(mut store, byte_end) }
+    let old_end_line = if old_end_l + 1u64 < old_total { old_end_l + 1u64 } else { old_total }
+    let suffix = old_total - old_end_line
+    let deleted = store_replace_range(mut store, byte_start, byte_end, replacement)
+    let new_total = store_line_count(store)
+    let new_end_line = if new_total >= suffix { new_total - suffix } else { new_total }
+    (deleted, LineEdit {
+        from_rev: 0u64,
+        to_rev: 0u64,
+        start_line,
+        old_end_line,
+        new_end_line,
+    })
+}
+
+pub fn buffer_splice_bytes(mut b: Buffer, byte_start: u64, byte_end: u64, replacement: [u8], _edit_line: u64) needs { std.sys.Fs } {
+    let (deleted, ed) = replace_store_range_tracked(mut b.store, byte_start, byte_end, replacement)
     let ulen = b.undo_stack.len()
     if ulen > 0u64 {
         b.undo_stack[ulen - 1u64].ops.push(UndoOp {
@@ -457,20 +538,23 @@ pub fn buffer_splice_bytes(mut b: Buffer, byte_start: u64, byte_end: u64, replac
             new_len: replacement.len(),
         })
     }
-    mark_edited(mut b, edit_line)
+    mark_edited_range(mut b, ed.start_line, ed.old_end_line, ed.new_end_line)
 }
 
 pub fn buffer_undo(mut b: Buffer, cursor: Pos) -> Option<Pos> needs { std.sys.Fs } {
     if b.undo_stack.is_empty() { return .None }
     let group = b.undo_stack.pop() catch { std.NotFound { .. } => return .None }
     let redo_ops: Vec<UndoOp> = Vec.with_capacity<UndoOp>(group.ops.len())
-    let min_byte = std.u64.MAX
+    let combined: Option<LineEdit> = .None
     let i = group.ops.len()
     while i > 0u64 {
         i -= 1u64
         let op = group.ops[i].clone()
-        if op.byte_start < min_byte { min_byte = op.byte_start }
-        let cur_bytes = store_replace_range(mut b.store, op.byte_start, op.byte_start + op.new_len, op.old_bytes.view_of())
+        let (cur_bytes, step) = replace_store_range_tracked(mut b.store, op.byte_start, op.byte_start + op.new_len, op.old_bytes.view_of())
+        combined = match combined {
+            .None => .Some(step)
+            .Some(prev) => .Some(compose_line_edit(prev, step))
+        }
         redo_ops.push(UndoOp {
             byte_start: op.byte_start,
             old_bytes: cur_bytes,
@@ -478,8 +562,13 @@ pub fn buffer_undo(mut b: Buffer, cursor: Pos) -> Option<Pos> needs { std.sys.Fs
         })
     }
     b.redo_stack.push(UndoGroup { cursor, ops: redo_ops })
-    let edit_line = if min_byte == std.u64.MAX { 0u64 } else { store_line_of_byte(mut b.store, min_byte) }
-    mark_edited(mut b, edit_line)
+    match combined {
+        .Some(ed) => mark_edited_range(mut b, ed.start_line, ed.old_end_line, ed.new_end_line)
+        .None => {
+            let n = store_line_count(b.store)
+            mark_edited_range(mut b, 0u64, n, n)
+        }
+    }
     .Some(clamp_pos_io(mut b, group.cursor, false))
 }
 
@@ -487,13 +576,16 @@ pub fn buffer_redo(mut b: Buffer, cursor: Pos) -> Option<Pos> needs { std.sys.Fs
     if b.redo_stack.is_empty() { return .None }
     let group = b.redo_stack.pop() catch { std.NotFound { .. } => return .None }
     let undo_ops: Vec<UndoOp> = Vec.with_capacity<UndoOp>(group.ops.len())
-    let min_byte = std.u64.MAX
+    let combined: Option<LineEdit> = .None
     let i = group.ops.len()
     while i > 0u64 {
         i -= 1u64
         let op = group.ops[i].clone()
-        if op.byte_start < min_byte { min_byte = op.byte_start }
-        let cur_bytes = store_replace_range(mut b.store, op.byte_start, op.byte_start + op.new_len, op.old_bytes.view_of())
+        let (cur_bytes, step) = replace_store_range_tracked(mut b.store, op.byte_start, op.byte_start + op.new_len, op.old_bytes.view_of())
+        combined = match combined {
+            .None => .Some(step)
+            .Some(prev) => .Some(compose_line_edit(prev, step))
+        }
         undo_ops.push(UndoOp {
             byte_start: op.byte_start,
             old_bytes: cur_bytes,
@@ -501,8 +593,13 @@ pub fn buffer_redo(mut b: Buffer, cursor: Pos) -> Option<Pos> needs { std.sys.Fs
         })
     }
     b.undo_stack.push(UndoGroup { cursor, ops: undo_ops })
-    let edit_line = if min_byte == std.u64.MAX { 0u64 } else { store_line_of_byte(mut b.store, min_byte) }
-    mark_edited(mut b, edit_line)
+    match combined {
+        .Some(ed) => mark_edited_range(mut b, ed.start_line, ed.old_end_line, ed.new_end_line)
+        .None => {
+            let n = store_line_count(b.store)
+            mark_edited_range(mut b, 0u64, n, n)
+        }
+    }
     .Some(clamp_pos_io(mut b, group.cursor, false))
 }
 

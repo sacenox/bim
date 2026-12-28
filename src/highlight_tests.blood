@@ -77,3 +77,260 @@ test "viewport highlight checkpoints preserve multiline state across edits and j
         assert(entry.window_spans[2u64][0u64].role == .Keyword)
     }
 }
+
+priv fn assert_spans_match_fresh(mut b: Buffer, entry: HighlightCacheEntry, lo: u64, hi: u64) needs { std.sys.Fs } {
+    let fresh = HighlightCacheEntry {
+        split_id: SplitId { raw: 999u64 },
+        buffer_id: b.id,
+        filetype: b.filetype.clone(),
+    }
+    highlight_viewport_into(mut b, mut fresh, lo, hi)
+    assert(entry.window_start == fresh.window_start)
+    assert(entry.window_end == fresh.window_end)
+    assert(entry.window_spans.len() == fresh.window_spans.len())
+    for i in 0u64..fresh.window_spans.len() {
+        assert(entry.window_spans[i].len() == fresh.window_spans[i].len())
+        for j in 0u64..fresh.window_spans[i].len() {
+            assert(entry.window_spans[i][j] == fresh.window_spans[i][j])
+        }
+    }
+}
+
+priv fn make_rust_lines(count: u64) -> str {
+    let src = std.bytes.Bytes.new()
+    for i in 0u64..count {
+        src.push_str("fn item_")
+        src.push_u64(i)
+        src.push_str("() -> i32 { let v = ")
+        src.push_u64(i)
+        src.push_str("; return v; }\n")
+    }
+    bytes_to_str_lossless(move src)
+}
+
+test "incremental highlight slides window on scroll and viewport resize" {
+    provide { std.sys.MemFs } {
+        assert(HL_CHECKPOINT_STRIDE >= 64u64 && HL_CHECKPOINT_STRIDE <= 128u64)
+        let b = buffer_from_text(BufferId { raw: 10u64 }, .Some("scroll.rs"), make_rust_lines(220u64))
+        let entry = HighlightCacheEntry {
+            split_id: SplitId { raw: 1u64 },
+            buffer_id: b.id,
+            filetype: b.filetype.clone(),
+        }
+        highlight_viewport_into(mut b, mut entry, 0u64, 40u64)
+        assert(entry.last_lexed_lines == 40u64)
+        assert_spans_match_fresh(mut b, entry, 0u64, 40u64)
+
+        highlight_viewport_into(mut b, mut entry, 0u64, 40u64)
+        assert(entry.last_lexed_lines == 0u64)
+
+        highlight_viewport_into(mut b, mut entry, 1u64, 41u64)
+        assert(entry.last_lexed_lines == 1u64)
+        assert_spans_match_fresh(mut b, entry, 1u64, 41u64)
+
+        highlight_viewport_into(mut b, mut entry, 11u64, 51u64)
+        assert(entry.last_lexed_lines == 10u64)
+        assert_spans_match_fresh(mut b, entry, 11u64, 51u64)
+
+        highlight_viewport_into(mut b, mut entry, 51u64, 91u64)
+        assert(entry.last_lexed_lines == 40u64)
+        assert(entry.checkpoints.len() >= 2u64)
+        assert_spans_match_fresh(mut b, entry, 51u64, 91u64)
+
+        highlight_viewport_into(mut b, mut entry, 60u64, 80u64)
+        assert(entry.last_lexed_lines == 0u64)
+        assert_spans_match_fresh(mut b, entry, 60u64, 80u64)
+
+        highlight_viewport_into(mut b, mut entry, 70u64, 110u64)
+        assert_spans_match_fresh(mut b, entry, 70u64, 110u64)
+
+        highlight_viewport_into(mut b, mut entry, 66u64, 106u64)
+        assert(entry.last_lexed_lines == 6u64)
+        assert_spans_match_fresh(mut b, entry, 66u64, 106u64)
+    }
+}
+
+test "incremental highlight converges early after single-line edits and preserves checkpoints" {
+    provide { std.sys.MemFs } {
+        let b = buffer_from_text(BufferId { raw: 11u64 }, .Some("edit.rs"), make_rust_lines(260u64))
+        let entry = HighlightCacheEntry {
+            split_id: SplitId { raw: 1u64 },
+            buffer_id: b.id,
+            filetype: b.filetype.clone(),
+        }
+        highlight_viewport_into(mut b, mut entry, 190u64, 230u64)
+        let cp_count = entry.checkpoints.len()
+        assert(cp_count >= 4u64)
+
+        highlight_viewport_into(mut b, mut entry, 80u64, 120u64)
+        assert_spans_match_fresh(mut b, entry, 80u64, 120u64)
+
+        let _ = insert_str(mut b, Pos { line: 95u64, col: 0u64 }, "pub ")
+        highlight_viewport_into(mut b, mut entry, 80u64, 120u64)
+        assert(entry.last_lexed_lines == 1u64)
+        assert(entry.checkpoints.len() == cp_count)
+        assert_spans_match_fresh(mut b, entry, 80u64, 120u64)
+
+        let _ = insert_str(mut b, Pos { line: 80u64, col: 0u64 }, "pub ")
+        highlight_viewport_into(mut b, mut entry, 80u64, 120u64)
+        assert(entry.last_lexed_lines == 1u64)
+        assert(entry.checkpoints.len() == cp_count)
+        assert_spans_match_fresh(mut b, entry, 80u64, 120u64)
+
+        let _ = insert_str(mut b, Pos { line: 119u64, col: 0u64 }, "pub ")
+        highlight_viewport_into(mut b, mut entry, 80u64, 120u64)
+        assert(entry.last_lexed_lines == 1u64)
+        assert(entry.checkpoints.len() == cp_count)
+        assert_spans_match_fresh(mut b, entry, 80u64, 120u64)
+    }
+}
+
+test "incremental highlight stops at multiline comment convergence and invalidates unclosed comments" {
+    provide { std.sys.MemFs } {
+        let src = std.bytes.Bytes.new()
+        for i in 0u64..220u64 {
+            if i == 92u64 {
+                src.push_str("/* inline comment */ int keep() { return 0; }\n")
+            } else {
+                src.push_str("int row_")
+                src.push_u64(i)
+                src.push_str("() { return 1; }\n")
+            }
+        }
+        let b = buffer_from_text(BufferId { raw: 12u64 }, .Some("comment.c"), bytes_to_str_lossless(move src))
+        let entry = HighlightCacheEntry {
+            split_id: SplitId { raw: 1u64 },
+            buffer_id: b.id,
+            filetype: b.filetype.clone(),
+        }
+        highlight_viewport_into(mut b, mut entry, 180u64, 210u64)
+        let cp_count = entry.checkpoints.len()
+        assert(cp_count >= 3u64)
+
+        highlight_viewport_into(mut b, mut entry, 80u64, 120u64)
+        assert_spans_match_fresh(mut b, entry, 80u64, 120u64)
+
+        let _ = insert_str(mut b, Pos { line: 90u64, col: 0u64 }, "/* ")
+        highlight_viewport_into(mut b, mut entry, 80u64, 120u64)
+        assert(entry.last_lexed_lines == 3u64)
+        assert(entry.checkpoints.len() == cp_count)
+        assert(entry.window_spans[11u64][0u64].role == .Comment)
+        assert(entry.window_spans[13u64][0u64].role == .Type)
+        assert_spans_match_fresh(mut b, entry, 80u64, 120u64)
+
+        let _ = insert_str(mut b, Pos { line: 100u64, col: 0u64 }, "/* ")
+        highlight_viewport_into(mut b, mut entry, 80u64, 120u64)
+        assert(entry.last_lexed_lines == 20u64)
+        assert(entry.checkpoints.len() == 2u64)
+        assert(entry.window_spans[25u64][0u64].role == .Comment)
+        assert_spans_match_fresh(mut b, entry, 80u64, 120u64)
+
+        highlight_viewport_into(mut b, mut entry, 140u64, 180u64)
+        assert(entry.window_spans[0u64][0u64].role == .Comment)
+        assert_spans_match_fresh(mut b, entry, 140u64, 180u64)
+    }
+}
+
+test "incremental highlight handles line insert delete undo and redo" {
+    provide { std.sys.MemFs } {
+        let b = buffer_from_text(BufferId { raw: 13u64 }, .Some("lines.rs"), make_rust_lines(150u64))
+        let entry = HighlightCacheEntry {
+            split_id: SplitId { raw: 1u64 },
+            buffer_id: b.id,
+            filetype: b.filetype.clone(),
+        }
+        highlight_viewport_into(mut b, mut entry, 20u64, 60u64)
+        assert_spans_match_fresh(mut b, entry, 20u64, 60u64)
+
+        push_undo(mut b, Pos { line: 35u64, col: 0u64 })
+        let _ = insert_newline_autoindent(mut b, Pos { line: 35u64, col: 10u64 })
+        highlight_viewport_into(mut b, mut entry, 20u64, 60u64)
+        assert(entry.last_lexed_lines == 2u64)
+        assert_spans_match_fresh(mut b, entry, 20u64, 60u64)
+
+        push_undo(mut b, Pos { line: 35u64, col: 0u64 })
+        let _ = delete_lines(mut b, 35u64, 35u64)
+        highlight_viewport_into(mut b, mut entry, 20u64, 60u64)
+        assert(entry.last_lexed_lines <= 3u64)
+        assert_spans_match_fresh(mut b, entry, 20u64, 60u64)
+
+        let _ = buffer_undo(mut b, Pos { line: 35u64, col: 0u64 })
+        highlight_viewport_into(mut b, mut entry, 20u64, 60u64)
+        assert_spans_match_fresh(mut b, entry, 20u64, 60u64)
+
+        let _ = buffer_redo(mut b, Pos { line: 35u64, col: 0u64 })
+        highlight_viewport_into(mut b, mut entry, 20u64, 60u64)
+        assert_spans_match_fresh(mut b, entry, 20u64, 60u64)
+    }
+}
+
+test "incremental highlight reuses markdown and custom lexer windows" {
+    provide { std.sys.MemFs } {
+        let md = std.bytes.Bytes.new()
+        for i in 0u64..160u64 {
+            if i == 20u64 {
+                md.push_str("```rust\n")
+            } else if i == 24u64 {
+                md.push_str("```\n")
+            } else if i > 20u64 && i < 24u64 {
+                md.push_str("fn inside() -> i32 { return 1; }\n")
+            } else {
+                md.push_str("Paragraph line ")
+                md.push_u64(i)
+                md.push_str(" with `code`\n")
+            }
+        }
+        let md_b = buffer_from_text(BufferId { raw: 14u64 }, .Some("doc.md"), bytes_to_str_lossless(move md))
+        let md_e = HighlightCacheEntry {
+            split_id: SplitId { raw: 1u64 },
+            buffer_id: md_b.id,
+            filetype: md_b.filetype.clone(),
+        }
+        highlight_viewport_into(mut md_b, mut md_e, 10u64, 50u64)
+        assert_spans_match_fresh(mut md_b, md_e, 10u64, 50u64)
+
+        highlight_viewport_into(mut md_b, mut md_e, 11u64, 51u64)
+        assert(md_e.last_lexed_lines == 1u64)
+        assert_spans_match_fresh(mut md_b, md_e, 11u64, 51u64)
+
+        let _ = insert_str(mut md_b, Pos { line: 30u64, col: 0u64 }, "# ")
+        highlight_viewport_into(mut md_b, mut md_e, 11u64, 51u64)
+        assert(md_e.last_lexed_lines == 1u64)
+        assert_spans_match_fresh(mut md_b, md_e, 11u64, 51u64)
+
+        let _ = insert_str(mut md_b, Pos { line: 22u64, col: 0u64 }, "pub ")
+        highlight_viewport_into(mut md_b, mut md_e, 11u64, 51u64)
+        assert(md_e.last_lexed_lines == 1u64)
+        assert_spans_match_fresh(mut md_b, md_e, 11u64, 51u64)
+
+        let go_src = std.bytes.Bytes.new()
+        for i in 0u64..100u64 {
+            go_src.push_str("func f")
+            go_src.push_u64(i)
+            go_src.push_str("() int { return ")
+            go_src.push_u64(i)
+            go_src.push_str(" }\n")
+        }
+        let go_b = buffer_from_text(BufferId { raw: 15u64 }, .Some("app.go"), bytes_to_str_lossless(move go_src))
+        let go_e = HighlightCacheEntry {
+            split_id: SplitId { raw: 2u64 },
+            buffer_id: go_b.id,
+            filetype: go_b.filetype.clone(),
+        }
+        highlight_viewport_into(mut go_b, mut go_e, 10u64, 50u64)
+        assert(go_e.last_lexed_lines == 40u64)
+
+        highlight_viewport_into(mut go_b, mut go_e, 11u64, 51u64)
+        assert(go_e.last_lexed_lines == 1u64)
+        assert_spans_match_fresh(mut go_b, go_e, 11u64, 51u64)
+
+        highlight_viewport_into(mut go_b, mut go_e, 10u64, 50u64)
+        assert(go_e.last_lexed_lines == 1u64)
+        assert_spans_match_fresh(mut go_b, go_e, 10u64, 50u64)
+
+        let _ = insert_str(mut go_b, Pos { line: 25u64, col: 0u64 }, "// ")
+        highlight_viewport_into(mut go_b, mut go_e, 10u64, 50u64)
+        assert(go_e.last_lexed_lines == 1u64)
+        assert_spans_match_fresh(mut go_b, go_e, 10u64, 50u64)
+    }
+}

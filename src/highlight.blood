@@ -1,13 +1,29 @@
 namespace bim
 
-pub const HL_CHECKPOINT_STRIDE: u64 = 1024u64
+pub const HL_CHECKPOINT_STRIDE: u64 = 64u64
 pub const HL_MAX_SCAN_LINES: u64 = 4096u64
 pub const HL_LOOKBACK_LINES: u64 = 256u64
 
+@derive(Eq)
 pub struct MdState {
     pub in_fence: bool = false,
     pub fence_lang: str = "",
     pub fence_lexer: syntax.Lexer,
+}
+
+pub enum HighlightWindowState {
+    Empty,
+    Stateless,
+    Syntax {
+        pub start_lexer: syntax.Lexer,
+        pub end_lexers: Vec<syntax.Lexer>,
+        pub exact: bool,
+    },
+    Markdown {
+        pub start_md: MdState,
+        pub end_md: Vec<MdState>,
+        pub exact: bool,
+    },
 }
 
 pub struct HighlightCacheEntry {
@@ -20,6 +36,8 @@ pub struct HighlightCacheEntry {
     pub window_start: u64 = 0u64,
     pub window_end: u64 = 0u64,
     pub window_spans: Vec<Vec<HighlightSpan>> = [],
+    pub window_state: HighlightWindowState = .Empty,
+    pub last_lexed_lines: u64 = 0u64,
 }
 
 priv fn tone_to_role(t: syntax.Tone) -> SyntaxRole {
@@ -359,12 +377,15 @@ priv fn step_markdown_line(
             }
             let info = std.text.from_utf8_lossy(info_bytes)
             st.fence_lang = lower_ascii(info)
-            if !st.fence_lang.is_empty() {
-                st.fence_lexer = syntax.start(st.fence_lang)
+            st.fence_lexer = if !st.fence_lang.is_empty() {
+                syntax.start(st.fence_lang)
+            } else {
+                syntax.start("plain")
             }
         } else {
             st.in_fence = false
             st.fence_lang = ""
+            st.fence_lexer = syntax.start("plain")
         }
         return out
     }
@@ -509,16 +530,447 @@ priv fn highlight_syntax_line(
     }
 }
 
-priv fn truncate_syntax_checkpoints(mut cps: Vec<syntax.Lexer>, keep: u64) {
-    while cps.len() > keep {
-        let _ = cps.pop() catch { std.NotFound { .. } => break }
+priv fn record_syntax_checkpoint(mut cps: Vec<syntax.Lexer>, idx: u64, lexer: syntax.Lexer) {
+    if idx < cps.len() {
+        cps[idx] = lexer
+    } else if idx == cps.len() {
+        cps.push(lexer)
     }
 }
 
-priv fn truncate_md_checkpoints(mut cps: Vec<MdState>, keep: u64) {
-    while cps.len() > keep {
-        let _ = cps.pop() catch { std.NotFound { .. } => break }
+priv fn record_md_checkpoint(mut cps: Vec<MdState>, idx: u64, st: MdState) {
+    if idx < cps.len() {
+        cps[idx] = st.clone()
+    } else if idx == cps.len() {
+        cps.push(st.clone())
     }
+}
+
+priv fn map_line_to_old(line: u64, has_edit: bool, edit_start: u64, edit_old_end: u64, edit_new_end: u64) -> Option<u64> {
+    if !has_edit || line < edit_start {
+        return .Some(line)
+    }
+    if line < edit_new_end {
+        return .None
+    }
+    .Some(line - edit_new_end + edit_old_end)
+}
+
+priv fn keep_checkpoints_after_line(hi: u64, wrote_hi_cp: bool) -> u64 {
+    if wrote_hi_cp {
+        (hi / HL_CHECKPOINT_STRIDE) + 1u64
+    } else if hi > 0u64 {
+        ((hi - 1u64) / HL_CHECKPOINT_STRIDE) + 1u64
+    } else {
+        1u64
+    }
+}
+
+priv fn old_syntax_state_before(old_lo: u64, start_lexer: syntax.Lexer, end_lexers: Vec<syntax.Lexer>, old_line: u64) -> syntax.Lexer {
+    if old_line <= old_lo {
+        start_lexer
+    } else {
+        end_lexers[old_line - old_lo - 1u64]
+    }
+}
+
+priv fn old_md_state_before(old_lo: u64, start_md: MdState, end_md: Vec<MdState>, old_line: u64) -> MdState {
+    if old_line <= old_lo {
+        start_md.clone()
+    } else {
+        end_md[old_line - old_lo - 1u64].clone()
+    }
+}
+
+priv fn reset_highlight_cache(mut entry: HighlightCacheEntry, buffer_id: BufferId, ft: str) {
+    entry.buffer_id = buffer_id
+    entry.filetype = ft.clone()
+    entry.revision = 0u64
+    entry.checkpoints.clear()
+    entry.md_checkpoints.clear()
+    entry.window_start = 0u64
+    entry.window_end = 0u64
+    entry.window_spans.clear()
+    entry.window_state = .Empty
+}
+
+priv fn highlight_custom_viewport(
+    mut b: Buffer,
+    mut entry: HighlightCacheEntry,
+    ft: str,
+    lo: u64,
+    hi: u64,
+    old_lo: u64,
+    old_hi: u64,
+    mut old_spans: Vec<Vec<HighlightSpan>>,
+    has_old: bool,
+    has_edit: bool,
+    edit_start: u64,
+    edit_old_end: u64,
+    edit_new_end: u64,
+) needs { std.sys.Fs } {
+    let new_spans: Vec<Vec<HighlightSpan>> = Vec.with_capacity<Vec<HighlightSpan>>(hi - lo)
+    let scratch = std.bytes.Bytes.new()
+    for li in lo..hi {
+        let reused = if has_old {
+            match map_line_to_old(li, has_edit, edit_start, edit_old_end, edit_new_end) {
+                .Some(old_l) if old_l >= old_lo && old_l < old_hi => {
+                    new_spans.push(std.mem.replace(mut old_spans[old_l - old_lo], []))
+                    true
+                }
+                _ => false
+            }
+        } else {
+            false
+        }
+        if !reused {
+            new_spans.push(highlight_custom_line(mut b, li, ft, mut scratch))
+            entry.last_lexed_lines += 1u64
+        }
+    }
+    entry.window_start = lo
+    entry.window_end = hi
+    entry.window_spans = new_spans
+    entry.window_state = .Stateless
+    entry.revision = b.revision
+}
+
+priv fn highlight_markdown_viewport(
+    mut b: Buffer,
+    mut entry: HighlightCacheEntry,
+    lo: u64,
+    hi: u64,
+    old_lo: u64,
+    old_hi: u64,
+    mut old_spans: Vec<Vec<HighlightSpan>>,
+    move old_state: HighlightWindowState,
+    has_edit: bool,
+    edit_start: u64,
+    edit_old_end: u64,
+    edit_new_end: u64,
+) needs { std.sys.Fs } {
+    let has_old = false
+    let old_start = MdState { fence_lexer: syntax.start("plain") }
+    let old_ends: Vec<MdState> = []
+    let old_exact = false
+    if old_hi > old_lo && old_spans.len() == (old_hi - old_lo) {
+        if old_state is HighlightWindowState.Markdown { start_md, end_md, exact } {
+            if end_md.len() == (old_hi - old_lo) {
+                has_old = true
+                old_start = start_md
+                old_ends = end_md
+                old_exact = exact
+            }
+        }
+    }
+    let line_delta_zero = !has_edit || (edit_old_end == edit_new_end)
+    let defer_cp_trunc = has_edit && line_delta_zero && has_old && old_exact
+        && edit_start >= old_lo && edit_start < old_hi && edit_start >= lo && edit_start < hi
+    if has_edit && !defer_cp_trunc {
+        let keep = (edit_start / HL_CHECKPOINT_STRIDE) + 1u64
+        entry.md_checkpoints.truncate(keep)
+    }
+    if entry.md_checkpoints.is_empty() {
+        entry.md_checkpoints.push(MdState { fence_lexer: syntax.start("plain") })
+    }
+    let new_spans: Vec<Vec<HighlightSpan>> = Vec.with_capacity<Vec<HighlightSpan>>(hi - lo)
+    let new_ends: Vec<MdState> = Vec.with_capacity<MdState>(hi - lo)
+    let new_start = MdState { fence_lexer: syntax.start("plain") }
+    let cur_line = lo
+    let st = MdState { fence_lexer: syntax.start("plain") }
+    let record_cps = true
+    let pre_limit = if has_edit && edit_start < old_hi { edit_start } else { old_hi }
+    let pre_hi = if hi < pre_limit { hi } else { pre_limit }
+    if has_old && lo >= old_lo && lo < pre_hi {
+        new_start = old_md_state_before(old_lo, old_start, old_ends, lo)
+        for ln in lo..pre_hi {
+            let oi = ln - old_lo
+            new_spans.push(std.mem.replace(mut old_spans[oi], []))
+            new_ends.push(old_ends[oi].clone())
+        }
+        cur_line = pre_hi
+        st = new_ends[new_ends.len() - 1u64].clone()
+        record_cps = old_exact
+    } else {
+        let max_cp_idx = entry.md_checkpoints.len() - 1u64
+        let max_cp_line = max_cp_idx * HL_CHECKPOINT_STRIDE
+        if lo <= max_cp_line {
+            let cp_idx = lo / HL_CHECKPOINT_STRIDE
+            cur_line = cp_idx * HL_CHECKPOINT_STRIDE
+            st = entry.md_checkpoints[cp_idx].clone()
+            record_cps = true
+        } else if lo - max_cp_line <= HL_MAX_SCAN_LINES {
+            cur_line = max_cp_line
+            st = entry.md_checkpoints[max_cp_idx].clone()
+            record_cps = true
+        } else {
+            record_cps = false
+            cur_line = if lo > HL_LOOKBACK_LINES { lo - HL_LOOKBACK_LINES } else { 0u64 }
+        }
+        if has_old && (!has_edit || edit_start >= old_hi) && old_hi <= lo {
+            if old_hi > cur_line && (old_exact || !record_cps) && (lo - old_hi <= HL_MAX_SCAN_LINES) {
+                cur_line = old_hi
+                st = old_ends[old_ends.len() - 1u64].clone()
+                record_cps = old_exact
+            }
+        } else if has_old && has_edit && edit_start >= old_lo && edit_start <= lo && edit_start < old_hi {
+            if edit_start > cur_line && (old_exact || !record_cps) {
+                cur_line = edit_start
+                st = old_md_state_before(old_lo, old_start, old_ends, edit_start)
+                record_cps = old_exact
+            }
+        }
+    }
+    let converged = false
+    if cur_line < hi {
+        buffer_ensure_lines(mut b, cur_line, hi - 1u64)
+        let raw: Vec<syntax.Span> = []
+        let scratch = std.bytes.Bytes.new()
+        while cur_line < hi {
+            let reused = if has_old {
+                match map_line_to_old(cur_line, has_edit, edit_start, edit_old_end, edit_new_end) {
+                    .Some(old_l) if old_l >= old_lo && old_l < old_hi => {
+                        let expected = old_md_state_before(old_lo, old_start, old_ends, old_l)
+                        if st == expected {
+                            let rem_old = old_hi - old_l
+                            let rem_hi = hi - cur_line
+                            let run_len = if rem_old < rem_hi { rem_old } else { rem_hi }
+                            if has_edit && cur_line < edit_start && (edit_start - cur_line) < run_len {
+                                run_len = edit_start - cur_line
+                            }
+                            if has_edit && cur_line >= edit_new_end {
+                                converged = true
+                            }
+                            for k in 0u64..run_len {
+                                let ln = cur_line + k
+                                let oi = (old_l + k) - old_lo
+                                if ln == lo {
+                                    new_start = st.clone()
+                                }
+                                if record_cps && (ln % HL_CHECKPOINT_STRIDE == 0u64) {
+                                    record_md_checkpoint(mut entry.md_checkpoints, ln / HL_CHECKPOINT_STRIDE, st)
+                                }
+                                st = old_ends[oi].clone()
+                                if ln >= lo {
+                                    new_spans.push(std.mem.replace(mut old_spans[oi], []))
+                                    new_ends.push(st.clone())
+                                }
+                            }
+                            cur_line += run_len
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false
+                }
+            } else {
+                false
+            }
+            if reused { continue }
+            if cur_line == lo {
+                new_start = st.clone()
+            }
+            if record_cps && (cur_line % HL_CHECKPOINT_STRIDE == 0u64) {
+                record_md_checkpoint(mut entry.md_checkpoints, cur_line / HL_CHECKPOINT_STRIDE, st)
+            }
+            let collect = cur_line >= lo
+            let spans = highlight_markdown_line(mut b, cur_line, mut st, collect, mut raw, mut scratch)
+            entry.last_lexed_lines += 1u64
+            if collect {
+                new_spans.push(spans)
+                new_ends.push(st.clone())
+            }
+            cur_line += 1u64
+        }
+    }
+    let wrote_hi_cp = false
+    if record_cps && (cur_line % HL_CHECKPOINT_STRIDE == 0u64) {
+        record_md_checkpoint(mut entry.md_checkpoints, cur_line / HL_CHECKPOINT_STRIDE, st)
+        wrote_hi_cp = true
+    }
+    if defer_cp_trunc && !converged && hi >= edit_new_end && hi >= old_lo && hi <= old_hi {
+        if st == old_md_state_before(old_lo, old_start, old_ends, hi) {
+            converged = true
+        }
+    }
+    if defer_cp_trunc && !converged {
+        entry.md_checkpoints.truncate(keep_checkpoints_after_line(hi, wrote_hi_cp))
+    }
+    entry.window_start = lo
+    entry.window_end = hi
+    entry.window_spans = new_spans
+    entry.window_state = .Markdown { start_md: new_start, end_md: new_ends, exact: record_cps }
+    entry.revision = b.revision
+}
+
+priv fn highlight_syntax_viewport(
+    mut b: Buffer,
+    mut entry: HighlightCacheEntry,
+    ft: str,
+    lo: u64,
+    hi: u64,
+    old_lo: u64,
+    old_hi: u64,
+    mut old_spans: Vec<Vec<HighlightSpan>>,
+    move old_state: HighlightWindowState,
+    has_edit: bool,
+    edit_start: u64,
+    edit_old_end: u64,
+    edit_new_end: u64,
+) needs { std.sys.Fs } {
+    let has_old = false
+    let old_start = syntax.start(ft)
+    let old_ends: Vec<syntax.Lexer> = []
+    let old_exact = false
+    if old_hi > old_lo && old_spans.len() == (old_hi - old_lo) {
+        if old_state is HighlightWindowState.Syntax { start_lexer, end_lexers, exact } {
+            if end_lexers.len() == (old_hi - old_lo) {
+                has_old = true
+                old_start = start_lexer
+                old_ends = end_lexers
+                old_exact = exact
+            }
+        }
+    }
+    let line_delta_zero = !has_edit || (edit_old_end == edit_new_end)
+    let defer_cp_trunc = has_edit && line_delta_zero && has_old && old_exact
+        && edit_start >= old_lo && edit_start < old_hi && edit_start >= lo && edit_start < hi
+    if has_edit && !defer_cp_trunc {
+        let keep = (edit_start / HL_CHECKPOINT_STRIDE) + 1u64
+        entry.checkpoints.truncate(keep)
+    }
+    if entry.checkpoints.is_empty() {
+        entry.checkpoints.push(syntax.start(ft))
+    }
+    let new_spans: Vec<Vec<HighlightSpan>> = Vec.with_capacity<Vec<HighlightSpan>>(hi - lo)
+    let new_ends: Vec<syntax.Lexer> = Vec.with_capacity<syntax.Lexer>(hi - lo)
+    let new_start = syntax.start(ft)
+    let cur_line = lo
+    let lexer = syntax.start(ft)
+    let record_cps = true
+    let pre_limit = if has_edit && edit_start < old_hi { edit_start } else { old_hi }
+    let pre_hi = if hi < pre_limit { hi } else { pre_limit }
+    if has_old && lo >= old_lo && lo < pre_hi {
+        new_start = old_syntax_state_before(old_lo, old_start, old_ends, lo)
+        for ln in lo..pre_hi {
+            let oi = ln - old_lo
+            new_spans.push(std.mem.replace(mut old_spans[oi], []))
+            new_ends.push(old_ends[oi])
+        }
+        cur_line = pre_hi
+        lexer = new_ends[new_ends.len() - 1u64]
+        record_cps = old_exact
+    } else {
+        let max_cp_idx = entry.checkpoints.len() - 1u64
+        let max_cp_line = max_cp_idx * HL_CHECKPOINT_STRIDE
+        if lo <= max_cp_line {
+            let cp_idx = lo / HL_CHECKPOINT_STRIDE
+            cur_line = cp_idx * HL_CHECKPOINT_STRIDE
+            lexer = entry.checkpoints[cp_idx]
+            record_cps = true
+        } else if lo - max_cp_line <= HL_MAX_SCAN_LINES {
+            cur_line = max_cp_line
+            lexer = entry.checkpoints[max_cp_idx]
+            record_cps = true
+        } else {
+            record_cps = false
+            cur_line = if lo > HL_LOOKBACK_LINES { lo - HL_LOOKBACK_LINES } else { 0u64 }
+        }
+        if has_old && (!has_edit || edit_start >= old_hi) && old_hi <= lo {
+            if old_hi > cur_line && (old_exact || !record_cps) && (lo - old_hi <= HL_MAX_SCAN_LINES) {
+                cur_line = old_hi
+                lexer = old_ends[old_ends.len() - 1u64]
+                record_cps = old_exact
+            }
+        } else if has_old && has_edit && edit_start >= old_lo && edit_start <= lo && edit_start < old_hi {
+            if edit_start > cur_line && (old_exact || !record_cps) {
+                cur_line = edit_start
+                lexer = old_syntax_state_before(old_lo, old_start, old_ends, edit_start)
+                record_cps = old_exact
+            }
+        }
+    }
+    let converged = false
+    if cur_line < hi {
+        buffer_ensure_lines(mut b, cur_line, hi - 1u64)
+        let raw: Vec<syntax.Span> = []
+        while cur_line < hi {
+            let reused = if has_old {
+                match map_line_to_old(cur_line, has_edit, edit_start, edit_old_end, edit_new_end) {
+                    .Some(old_l) if old_l >= old_lo && old_l < old_hi => {
+                        let expected = old_syntax_state_before(old_lo, old_start, old_ends, old_l)
+                        if lexer == expected {
+                            let rem_old = old_hi - old_l
+                            let rem_hi = hi - cur_line
+                            let run_len = if rem_old < rem_hi { rem_old } else { rem_hi }
+                            if has_edit && cur_line < edit_start && (edit_start - cur_line) < run_len {
+                                run_len = edit_start - cur_line
+                            }
+                            if has_edit && cur_line >= edit_new_end {
+                                converged = true
+                            }
+                            for k in 0u64..run_len {
+                                let ln = cur_line + k
+                                let oi = (old_l + k) - old_lo
+                                if ln == lo {
+                                    new_start = lexer
+                                }
+                                if record_cps && (ln % HL_CHECKPOINT_STRIDE == 0u64) {
+                                    record_syntax_checkpoint(mut entry.checkpoints, ln / HL_CHECKPOINT_STRIDE, lexer)
+                                }
+                                lexer = old_ends[oi]
+                                if ln >= lo {
+                                    new_spans.push(std.mem.replace(mut old_spans[oi], []))
+                                    new_ends.push(lexer)
+                                }
+                            }
+                            cur_line += run_len
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false
+                }
+            } else {
+                false
+            }
+            if reused { continue }
+            if cur_line == lo {
+                new_start = lexer
+            }
+            if record_cps && (cur_line % HL_CHECKPOINT_STRIDE == 0u64) {
+                record_syntax_checkpoint(mut entry.checkpoints, cur_line / HL_CHECKPOINT_STRIDE, lexer)
+            }
+            let collect = cur_line >= lo
+            let spans = highlight_syntax_line(mut b, cur_line, mut lexer, collect, mut raw)
+            entry.last_lexed_lines += 1u64
+            if collect {
+                new_spans.push(spans)
+                new_ends.push(lexer)
+            }
+            cur_line += 1u64
+        }
+    }
+    let wrote_hi_cp = false
+    if record_cps && (cur_line % HL_CHECKPOINT_STRIDE == 0u64) {
+        record_syntax_checkpoint(mut entry.checkpoints, cur_line / HL_CHECKPOINT_STRIDE, lexer)
+        wrote_hi_cp = true
+    }
+    if defer_cp_trunc && !converged && hi >= edit_new_end && hi >= old_lo && hi <= old_hi {
+        if lexer == old_syntax_state_before(old_lo, old_start, old_ends, hi) {
+            converged = true
+        }
+    }
+    if defer_cp_trunc && !converged {
+        entry.checkpoints.truncate(keep_checkpoints_after_line(hi, wrote_hi_cp))
+    }
+    entry.window_start = lo
+    entry.window_end = hi
+    entry.window_spans = new_spans
+    entry.window_state = .Syntax { start_lexer: new_start, end_lexers: new_ends, exact: record_cps }
+    entry.revision = b.revision
 }
 
 pub fn highlight_viewport_into(
@@ -531,133 +983,108 @@ pub fn highlight_viewport_into(
     let lo = if start_line > total { total } else { start_line }
     let hi = if end_line > total { total } else { end_line }
     let ft = b.filetype.clone()
+    entry.last_lexed_lines = 0u64
     if entry.buffer_id != b.id || entry.filetype != ft {
-        entry.buffer_id = b.id
-        entry.filetype = ft.clone()
-        entry.revision = 0u64
-        entry.checkpoints.clear()
-        entry.md_checkpoints.clear()
-        entry.window_start = 0u64
-        entry.window_end = 0u64
-        entry.window_spans.clear()
+        reset_highlight_cache(mut entry, b.id, ft)
     }
     if ft == "plain" || ft == "image" {
         entry.revision = b.revision
         entry.window_start = lo
         entry.window_end = hi
         entry.window_spans.clear()
+        entry.window_state = .Empty
         return
     }
+    let has_edit = false
+    let edit_start = total
+    let edit_old_end = total
+    let edit_new_end = total
     if entry.revision != b.revision {
-        let keep = if b.edit_min_line == std.u64.MAX {
-            0u64
-        } else {
-            (b.edit_min_line / HL_CHECKPOINT_STRIDE) + 1u64
+        match buffer_edit_range_since(b, entry.revision) {
+            .Some(ed) => {
+                has_edit = true
+                edit_start = ed.start_line
+                edit_old_end = ed.old_end_line
+                edit_new_end = ed.new_end_line
+            }
+            .None => {
+                entry.checkpoints.clear()
+                entry.md_checkpoints.clear()
+                entry.window_start = 0u64
+                entry.window_end = 0u64
+                entry.window_spans.clear()
+                entry.window_state = .Empty
+            }
         }
-        truncate_syntax_checkpoints(mut entry.checkpoints, keep)
-        truncate_md_checkpoints(mut entry.md_checkpoints, keep)
-        entry.window_start = 0u64
-        entry.window_end = 0u64
-        entry.window_spans.clear()
-        entry.revision = b.revision
     } else if entry.window_start == lo && entry.window_end == hi {
         return
     }
-    entry.window_start = lo
-    entry.window_end = hi
-    entry.window_spans.clear()
-    if hi <= lo { return }
+    if hi <= lo {
+        if has_edit {
+            let keep = (edit_start / HL_CHECKPOINT_STRIDE) + 1u64
+            entry.checkpoints.truncate(keep)
+            entry.md_checkpoints.truncate(keep)
+        }
+        entry.window_start = lo
+        entry.window_end = hi
+        entry.window_spans.clear()
+        entry.window_state = .Empty
+        entry.revision = b.revision
+        return
+    }
+    let old_lo = entry.window_start
+    let old_hi = entry.window_end
+    let old_spans = std.mem.replace(mut entry.window_spans, [])
+    let old_state = std.mem.replace(mut entry.window_state, .Empty)
     if ft == "go" || ft == "zig" || ft == "html" || ft == "css" {
-        buffer_ensure_lines(mut b, lo, hi - 1u64)
-        let scratch = std.bytes.Bytes.new()
-        for li in lo..hi {
-            entry.window_spans.push(highlight_custom_line(mut b, li, ft, mut scratch))
-        }
+        let has_old = old_hi > old_lo && old_spans.len() == (old_hi - old_lo) && (old_state is HighlightWindowState.Stateless)
+        highlight_custom_viewport(
+            mut b,
+            mut entry,
+            ft,
+            lo,
+            hi,
+            old_lo,
+            old_hi,
+            mut old_spans,
+            has_old,
+            has_edit,
+            edit_start,
+            edit_old_end,
+            edit_new_end,
+        )
         return
     }
-    let raw: Vec<syntax.Span> = []
     if ft == "markdown" {
-        if entry.md_checkpoints.is_empty() {
-            entry.md_checkpoints.push(MdState { fence_lexer: syntax.start("plain") })
-        }
-        let max_cp_idx = entry.md_checkpoints.len() - 1u64
-        let max_cp_line = max_cp_idx * HL_CHECKPOINT_STRIDE
-        let record_cps = true
-        let cur_line = 0u64
-        let st = MdState { fence_lexer: syntax.start("plain") }
-        if lo <= max_cp_line {
-            let cp_idx = lo / HL_CHECKPOINT_STRIDE
-            cur_line = cp_idx * HL_CHECKPOINT_STRIDE
-            st = entry.md_checkpoints[cp_idx].clone()
-        } else if lo - max_cp_line <= HL_MAX_SCAN_LINES {
-            cur_line = max_cp_line
-            st = entry.md_checkpoints[max_cp_idx].clone()
-        } else {
-            record_cps = false
-            cur_line = if lo > HL_LOOKBACK_LINES { lo - HL_LOOKBACK_LINES } else { 0u64 }
-        }
-        buffer_ensure_lines(mut b, cur_line, hi - 1u64)
-        let scratch = std.bytes.Bytes.new()
-        while cur_line < hi {
-            if record_cps && (cur_line % HL_CHECKPOINT_STRIDE == 0u64) {
-                let idx = cur_line / HL_CHECKPOINT_STRIDE
-                if idx == entry.md_checkpoints.len() {
-                    entry.md_checkpoints.push(st.clone())
-                }
-            }
-            let collect = cur_line >= lo
-            let spans = highlight_markdown_line(mut b, cur_line, mut st, collect, mut raw, mut scratch)
-            if collect {
-                entry.window_spans.push(spans)
-            }
-            cur_line += 1u64
-        }
-        if record_cps && (cur_line % HL_CHECKPOINT_STRIDE == 0u64) {
-            let idx = cur_line / HL_CHECKPOINT_STRIDE
-            if idx == entry.md_checkpoints.len() {
-                entry.md_checkpoints.push(st)
-            }
-        }
+        highlight_markdown_viewport(
+            mut b,
+            mut entry,
+            lo,
+            hi,
+            old_lo,
+            old_hi,
+            mut old_spans,
+            move old_state,
+            has_edit,
+            edit_start,
+            edit_old_end,
+            edit_new_end,
+        )
         return
     }
-    if entry.checkpoints.is_empty() {
-        entry.checkpoints.push(syntax.start(ft))
-    }
-    let max_cp_idx = entry.checkpoints.len() - 1u64
-    let max_cp_line = max_cp_idx * HL_CHECKPOINT_STRIDE
-    let record_cps = true
-    let cur_line = 0u64
-    let lexer = syntax.start(ft)
-    if lo <= max_cp_line {
-        let cp_idx = lo / HL_CHECKPOINT_STRIDE
-        cur_line = cp_idx * HL_CHECKPOINT_STRIDE
-        lexer = entry.checkpoints[cp_idx]
-    } else if lo - max_cp_line <= HL_MAX_SCAN_LINES {
-        cur_line = max_cp_line
-        lexer = entry.checkpoints[max_cp_idx]
-    } else {
-        record_cps = false
-        cur_line = if lo > HL_LOOKBACK_LINES { lo - HL_LOOKBACK_LINES } else { 0u64 }
-    }
-    buffer_ensure_lines(mut b, cur_line, hi - 1u64)
-    while cur_line < hi {
-        if record_cps && (cur_line % HL_CHECKPOINT_STRIDE == 0u64) {
-            let idx = cur_line / HL_CHECKPOINT_STRIDE
-            if idx == entry.checkpoints.len() {
-                entry.checkpoints.push(lexer)
-            }
-        }
-        let collect = cur_line >= lo
-        let spans = highlight_syntax_line(mut b, cur_line, mut lexer, collect, mut raw)
-        if collect {
-            entry.window_spans.push(spans)
-        }
-        cur_line += 1u64
-    }
-    if record_cps && (cur_line % HL_CHECKPOINT_STRIDE == 0u64) {
-        let idx = cur_line / HL_CHECKPOINT_STRIDE
-        if idx == entry.checkpoints.len() {
-            entry.checkpoints.push(lexer)
-        }
-    }
+    highlight_syntax_viewport(
+        mut b,
+        mut entry,
+        ft,
+        lo,
+        hi,
+        old_lo,
+        old_hi,
+        mut old_spans,
+        move old_state,
+        has_edit,
+        edit_start,
+        edit_old_end,
+        edit_new_end,
+    )
 }

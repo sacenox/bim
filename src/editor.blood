@@ -596,7 +596,7 @@ pub fn editor_ensure_highlights(mut ed: Editor) needs { std.sys.Fs } {
         }
     }
     for bi in 0u64..ed.buffers.len() {
-        ed.buffers[bi].edit_min_line = std.u64.MAX
+        ed.buffers[bi].edit_log.clear()
     }
 }
 
