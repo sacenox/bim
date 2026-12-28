@@ -1,5 +1,27 @@
 namespace bim
 
+pub const HL_CHECKPOINT_STRIDE: u64 = 1024u64
+pub const HL_MAX_SCAN_LINES: u64 = 4096u64
+pub const HL_LOOKBACK_LINES: u64 = 256u64
+
+pub struct MdState {
+    pub in_fence: bool = false,
+    pub fence_lang: str = "",
+    pub fence_lexer: syntax.Lexer,
+}
+
+pub struct HighlightCacheEntry {
+    pub split_id: SplitId,
+    pub buffer_id: BufferId,
+    pub filetype: str = "plain",
+    pub revision: u64 = 0u64,
+    pub checkpoints: Vec<syntax.Lexer> = [],
+    pub md_checkpoints: Vec<MdState> = [],
+    pub window_start: u64 = 0u64,
+    pub window_end: u64 = 0u64,
+    pub window_spans: Vec<Vec<HighlightSpan>> = [],
+}
+
 priv fn tone_to_role(t: syntax.Tone) -> SyntaxRole {
     match t {
         .Plain => .Plain
@@ -303,132 +325,247 @@ priv fn lex_markdown_inline(line: str, start_at: u64, mut out: Vec<HighlightSpan
     push_span(mut out, plain_start, n, .Plain)
 }
 
-priv fn highlight_markdown(lines: [str]) -> Vec<Vec<HighlightSpan>> {
-    let result: Vec<Vec<HighlightSpan>> = []
-    let in_fence = false
-    let fence_lang = ""
-    let fence_lexer = syntax.start("plain")
-    let raw_spans: Vec<syntax.Span> = []
-    for li in 0u64..lines.len() {
-        let line = lines[li].clone()
-        let out: Vec<HighlightSpan> = []
-        let trimmed = line.trim()
-        if trimmed.starts_with("```") {
+priv fn step_markdown_line(mut st: MdState, line: str, collect: bool, mut raw_spans: Vec<syntax.Span>) -> Vec<HighlightSpan> {
+    let out: Vec<HighlightSpan> = []
+    let trimmed = line.trim()
+    if trimmed.starts_with("```") {
+        if collect {
             push_span(mut out, 0u64, line.len(), .Comment)
-            if !in_fence {
-                in_fence = true
-                let info = ""
-                if trimmed.len() > 3u64 {
-                    info.push(trimmed[3u64..trimmed.len()])
-                }
-                fence_lang = lower_ascii(info.trim())
-                if !fence_lang.is_empty() {
-                    fence_lexer = syntax.start(fence_lang)
-                }
-            } else {
-                in_fence = false
-                fence_lang = ""
-            }
-            result.push(out)
-            continue
         }
-        if in_fence {
-            if fence_lang == "go" {
-                result.push(lex_go_or_zig_line(line, false))
-            } else if fence_lang == "zig" {
-                result.push(lex_go_or_zig_line(line, true))
-            } else if fence_lang == "html" || fence_lang == "xml" {
-                result.push(lex_html_line(line))
-            } else if fence_lang == "css" {
-                result.push(lex_css_line(line))
-            } else if !fence_lang.is_empty() && !(syntax.lang_from_name(fence_lang) is syntax.Lang.Plain) {
-                raw_spans.clear()
-                syntax.lex_line(mut fence_lexer, line, mut raw_spans)
+        if !st.in_fence {
+            st.in_fence = true
+            let info = ""
+            if trimmed.len() > 3u64 {
+                info.push(trimmed[3u64..trimmed.len()])
+            }
+            st.fence_lang = lower_ascii(info.trim())
+            if !st.fence_lang.is_empty() {
+                st.fence_lexer = syntax.start(st.fence_lang)
+            }
+        } else {
+            st.in_fence = false
+            st.fence_lang = ""
+        }
+        return out
+    }
+    if st.in_fence {
+        if st.fence_lang == "go" {
+            return if collect { lex_go_or_zig_line(line, false) } else { out }
+        }
+        if st.fence_lang == "zig" {
+            return if collect { lex_go_or_zig_line(line, true) } else { out }
+        }
+        if st.fence_lang == "html" || st.fence_lang == "xml" {
+            return if collect { lex_html_line(line) } else { out }
+        }
+        if st.fence_lang == "css" {
+            return if collect { lex_css_line(line) } else { out }
+        }
+        if !st.fence_lang.is_empty() && !(syntax.lang_from_name(st.fence_lang) is syntax.Lang.Plain) {
+            raw_spans.clear()
+            syntax.lex_line(mut st.fence_lexer, line, mut raw_spans)
+            if collect {
                 for si in 0u64..raw_spans.len() {
                     let sp = raw_spans[si]
                     push_span(mut out, sp.start, sp.end, tone_to_role(sp.tone))
                 }
-                result.push(out)
-            } else {
-                push_span(mut out, 0u64, line.len(), .Code)
-                result.push(out)
             }
-            continue
+            return out
         }
-        let lead = leading_spaces(line)
-        if trimmed.starts_with("#") {
-            push_span(mut out, 0u64, line.len(), .Heading)
-        } else if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-            push_span(mut out, 0u64, line.len(), .Comment)
-        } else if trimmed.starts_with(">") {
-            push_span(mut out, 0u64, line.len(), .Comment)
-        } else if lead + 2u64 <= line.len()
-            && (line.byte(lead) == '-' || line.byte(lead) == '*' || line.byte(lead) == '+')
-            && line.byte(lead + 1u64) == ' '
-        {
-            push_span(mut out, 0u64, lead + 2u64, .Operator)
-            lex_markdown_inline(line, lead + 2u64, mut out)
-        } else {
-            lex_markdown_inline(line, 0u64, mut out)
+        if collect {
+            push_span(mut out, 0u64, line.len(), .Code)
         }
-        result.push(out)
+        return out
     }
-    result
+    if !collect { return out }
+    let lead = leading_spaces(line)
+    if trimmed.starts_with("#") {
+        push_span(mut out, 0u64, line.len(), .Heading)
+    } else if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+        push_span(mut out, 0u64, line.len(), .Comment)
+    } else if trimmed.starts_with(">") {
+        push_span(mut out, 0u64, line.len(), .Comment)
+    } else if lead + 2u64 <= line.len()
+        && (line.byte(lead) == '-' || line.byte(lead) == '*' || line.byte(lead) == '+')
+        && line.byte(lead + 1u64) == ' '
+    {
+        push_span(mut out, 0u64, lead + 2u64, .Operator)
+        lex_markdown_inline(line, lead + 2u64, mut out)
+    } else {
+        lex_markdown_inline(line, 0u64, mut out)
+    }
+    out
 }
 
-pub fn highlight_buffer(lines: [str], filetype: str) -> Vec<Vec<HighlightSpan>> {
-    if filetype == "markdown" {
-        return highlight_markdown(lines)
-    }
-    if filetype == "go" {
-        let result: Vec<Vec<HighlightSpan>> = []
-        for i in 0u64..lines.len() {
-            result.push(lex_go_or_zig_line(lines[i], false))
-        }
-        return result
-    }
-    if filetype == "zig" {
-        let result: Vec<Vec<HighlightSpan>> = []
-        for i in 0u64..lines.len() {
-            result.push(lex_go_or_zig_line(lines[i], true))
-        }
-        return result
-    }
-    if filetype == "html" {
-        let result: Vec<Vec<HighlightSpan>> = []
-        for i in 0u64..lines.len() {
-            result.push(lex_html_line(lines[i]))
-        }
-        return result
-    }
-    if filetype == "css" {
-        let result: Vec<Vec<HighlightSpan>> = []
-        for i in 0u64..lines.len() {
-            result.push(lex_css_line(lines[i]))
-        }
-        return result
-    }
-    if filetype == "plain" || filetype == "image" {
-        let result: Vec<Vec<HighlightSpan>> = []
-        for i in 0u64..lines.len() {
-            let out: Vec<HighlightSpan> = []
-            push_span(mut out, 0u64, lines[i].len(), .Plain)
-            result.push(out)
-        }
-        return result
-    }
-    let lexer = syntax.start(filetype)
-    let raw: Vec<syntax.Span> = []
-    let result: Vec<Vec<HighlightSpan>> = []
-    for i in 0u64..lines.len() {
-        raw.clear()
-        syntax.lex_line(mut lexer, lines[i], mut raw)
-        let out: Vec<HighlightSpan> = []
+priv fn step_syntax_line(mut lexer: syntax.Lexer, line: str, collect: bool, mut raw: Vec<syntax.Span>) -> Vec<HighlightSpan> {
+    raw.clear()
+    syntax.lex_line(mut lexer, line, mut raw)
+    let out: Vec<HighlightSpan> = []
+    if collect {
         for k in 0u64..raw.len() {
             let sp = raw[k]
             push_span(mut out, sp.start, sp.end, tone_to_role(sp.tone))
         }
-        result.push(out)
     }
-    result
+    out
+}
+
+priv fn truncate_syntax_checkpoints(mut cps: Vec<syntax.Lexer>, keep: u64) {
+    while cps.len() > keep {
+        let _ = cps.pop() catch { std.NotFound { .. } => break }
+    }
+}
+
+priv fn truncate_md_checkpoints(mut cps: Vec<MdState>, keep: u64) {
+    while cps.len() > keep {
+        let _ = cps.pop() catch { std.NotFound { .. } => break }
+    }
+}
+
+pub fn highlight_viewport_into(
+    mut b: Buffer,
+    mut entry: HighlightCacheEntry,
+    start_line: u64,
+    end_line: u64,
+) needs { std.sys.Fs } {
+    let total = buffer_line_count(b)
+    let lo = if start_line > total { total } else { start_line }
+    let hi = if end_line > total { total } else { end_line }
+    let ft = b.filetype.clone()
+    if entry.buffer_id != b.id || entry.filetype != ft {
+        entry.buffer_id = b.id
+        entry.filetype = ft.clone()
+        entry.revision = 0u64
+        entry.checkpoints.clear()
+        entry.md_checkpoints.clear()
+        entry.window_start = 0u64
+        entry.window_end = 0u64
+        entry.window_spans.clear()
+    }
+    if ft == "plain" || ft == "image" {
+        entry.revision = b.revision
+        entry.window_start = lo
+        entry.window_end = hi
+        entry.window_spans.clear()
+        return
+    }
+    if entry.revision != b.revision {
+        let keep = if b.edit_min_line == std.u64.MAX {
+            0u64
+        } else {
+            (b.edit_min_line / HL_CHECKPOINT_STRIDE) + 1u64
+        }
+        truncate_syntax_checkpoints(mut entry.checkpoints, keep)
+        truncate_md_checkpoints(mut entry.md_checkpoints, keep)
+        entry.window_start = 0u64
+        entry.window_end = 0u64
+        entry.window_spans.clear()
+        entry.revision = b.revision
+    } else if entry.window_start == lo && entry.window_end == hi {
+        return
+    }
+    entry.window_start = lo
+    entry.window_end = hi
+    entry.window_spans.clear()
+    if hi <= lo { return }
+    if ft == "go" || ft == "zig" || ft == "html" || ft == "css" {
+        buffer_ensure_lines(mut b, lo, hi - 1u64)
+        for li in lo..hi {
+            let line = buffer_line(mut b, li)
+            if ft == "go" {
+                entry.window_spans.push(lex_go_or_zig_line(line, false))
+            } else if ft == "zig" {
+                entry.window_spans.push(lex_go_or_zig_line(line, true))
+            } else if ft == "html" {
+                entry.window_spans.push(lex_html_line(line))
+            } else {
+                entry.window_spans.push(lex_css_line(line))
+            }
+        }
+        return
+    }
+    let raw: Vec<syntax.Span> = []
+    if ft == "markdown" {
+        if entry.md_checkpoints.is_empty() {
+            entry.md_checkpoints.push(MdState { fence_lexer: syntax.start("plain") })
+        }
+        let max_cp_idx = entry.md_checkpoints.len() - 1u64
+        let max_cp_line = max_cp_idx * HL_CHECKPOINT_STRIDE
+        let record_cps = true
+        let cur_line = 0u64
+        let st = MdState { fence_lexer: syntax.start("plain") }
+        if lo <= max_cp_line {
+            let cp_idx = lo / HL_CHECKPOINT_STRIDE
+            cur_line = cp_idx * HL_CHECKPOINT_STRIDE
+            st = entry.md_checkpoints[cp_idx].clone()
+        } else if lo - max_cp_line <= HL_MAX_SCAN_LINES {
+            cur_line = max_cp_line
+            st = entry.md_checkpoints[max_cp_idx].clone()
+        } else {
+            record_cps = false
+            cur_line = if lo > HL_LOOKBACK_LINES { lo - HL_LOOKBACK_LINES } else { 0u64 }
+        }
+        buffer_ensure_lines(mut b, cur_line, hi - 1u64)
+        while cur_line < hi {
+            if record_cps && (cur_line % HL_CHECKPOINT_STRIDE == 0u64) {
+                let idx = cur_line / HL_CHECKPOINT_STRIDE
+                if idx == entry.md_checkpoints.len() {
+                    entry.md_checkpoints.push(st.clone())
+                }
+            }
+            let collect = cur_line >= lo
+            let spans = step_markdown_line(mut st, buffer_line(mut b, cur_line), collect, mut raw)
+            if collect {
+                entry.window_spans.push(spans)
+            }
+            cur_line += 1u64
+        }
+        if record_cps && (cur_line % HL_CHECKPOINT_STRIDE == 0u64) {
+            let idx = cur_line / HL_CHECKPOINT_STRIDE
+            if idx == entry.md_checkpoints.len() {
+                entry.md_checkpoints.push(st)
+            }
+        }
+        return
+    }
+    if entry.checkpoints.is_empty() {
+        entry.checkpoints.push(syntax.start(ft))
+    }
+    let max_cp_idx = entry.checkpoints.len() - 1u64
+    let max_cp_line = max_cp_idx * HL_CHECKPOINT_STRIDE
+    let record_cps = true
+    let cur_line = 0u64
+    let lexer = syntax.start(ft)
+    if lo <= max_cp_line {
+        let cp_idx = lo / HL_CHECKPOINT_STRIDE
+        cur_line = cp_idx * HL_CHECKPOINT_STRIDE
+        lexer = entry.checkpoints[cp_idx]
+    } else if lo - max_cp_line <= HL_MAX_SCAN_LINES {
+        cur_line = max_cp_line
+        lexer = entry.checkpoints[max_cp_idx]
+    } else {
+        record_cps = false
+        cur_line = if lo > HL_LOOKBACK_LINES { lo - HL_LOOKBACK_LINES } else { 0u64 }
+    }
+    buffer_ensure_lines(mut b, cur_line, hi - 1u64)
+    while cur_line < hi {
+        if record_cps && (cur_line % HL_CHECKPOINT_STRIDE == 0u64) {
+            let idx = cur_line / HL_CHECKPOINT_STRIDE
+            if idx == entry.checkpoints.len() {
+                entry.checkpoints.push(lexer)
+            }
+        }
+        let collect = cur_line >= lo
+        let spans = step_syntax_line(mut lexer, buffer_line(mut b, cur_line), collect, mut raw)
+        if collect {
+            entry.window_spans.push(spans)
+        }
+        cur_line += 1u64
+    }
+    if record_cps && (cur_line % HL_CHECKPOINT_STRIDE == 0u64) {
+        let idx = cur_line / HL_CHECKPOINT_STRIDE
+        if idx == entry.checkpoints.len() {
+            entry.checkpoints.push(lexer)
+        }
+    }
 }

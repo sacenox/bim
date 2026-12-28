@@ -1,6 +1,12 @@
 namespace bim
 
 @derive(Copy, Eq, Show)
+pub struct ScrollAnchor {
+    pub line: u64 = 0u64,
+    pub subrow: u64 = 0u64,
+}
+
+@derive(Copy, Eq, Show)
 pub struct VisualRow {
     pub line: u64,
     pub start_col: u64,
@@ -8,6 +14,7 @@ pub struct VisualRow {
     pub start_byte: u64 = 0u64,
     pub end_byte: u64 = 0u64,
     pub is_first: bool,
+    pub is_last: bool = true,
 }
 
 priv fn is_wrap_break_byte(b: u8) -> bool {
@@ -25,6 +32,7 @@ pub fn wrap_line_into(line_idx: u64, line: str, max_cols: u64, enabled: bool, mu
             start_byte: 0u64,
             end_byte: len,
             is_first: true,
+            is_last: true,
         })
         return
     }
@@ -59,6 +67,7 @@ pub fn wrap_line_into(line_idx: u64, line: str, max_cols: u64, enabled: bool, mu
                 start_byte: row_start_byte,
                 end_byte: len,
                 is_first: first,
+                is_last: true,
             })
             return
         }
@@ -71,6 +80,7 @@ pub fn wrap_line_into(line_idx: u64, line: str, max_cols: u64, enabled: bool, mu
             start_byte: row_start_byte,
             end_byte,
             is_first: first,
+            is_last: end_byte >= len,
         })
         row_start_col = end_col
         row_start_byte = end_byte
@@ -78,10 +88,226 @@ pub fn wrap_line_into(line_idx: u64, line: str, max_cols: u64, enabled: bool, mu
     }
 }
 
-pub fn build_visual_rows_into(lines: [str], max_cols: u64, enabled: bool, mut out: Vec<VisualRow>) {
+pub fn wrap_line_rows(line_idx: u64, line: str, max_cols: u64, enabled: bool) -> Vec<VisualRow> {
+    let out: Vec<VisualRow> = []
+    wrap_line_into(line_idx, line, max_cols, enabled, mut out)
+    out
+}
+
+pub fn pos_subrow_and_vcol(rows: [VisualRow], col: u64) -> (u64, u64) {
+    if rows.len() == 0u64 { return (0u64, 0u64) }
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let is_last = i + 1u64 >= rows.len()
+        if col >= r.start_col && (col < r.end_col || (is_last && col <= r.end_col)) {
+            return (i, col - r.start_col)
+        }
+    }
+    let last_i = rows.len() - 1u64
+    let r = rows[last_i]
+    let span = if r.end_col > r.start_col { r.end_col - r.start_col } else { 0u64 }
+    (last_i, span)
+}
+
+pub fn pos_on_visual_row(r: VisualRow, desired_vcol: u64, insert_mode: bool) -> Pos {
+    let span = if r.end_col > r.start_col { r.end_col - r.start_col } else { 0u64 }
+    let max_off = if span == 0u64 {
+        0u64
+    } else if insert_mode && r.is_last {
+        span
+    } else {
+        span - 1u64
+    }
+    let off = if desired_vcol > max_off { max_off } else { desired_vcol }
+    Pos { line: r.line, col: r.start_col + off }
+}
+
+pub fn pos_vcol_in_buffer(mut b: Buffer, pos: Pos, max_cols: u64, soft_wrap: bool) -> u64 needs { std.sys.Fs } {
+    let line = buffer_line(mut b, pos.line)
+    let rows = wrap_line_rows(pos.line, line, max_cols, soft_wrap)
+    let (_, vc) = pos_subrow_and_vcol(rows.view_of(), pos.col)
+    vc
+}
+
+pub fn clamp_scroll_anchor(mut b: Buffer, anchor: ScrollAnchor, max_cols: u64, soft_wrap: bool) -> ScrollAnchor needs { std.sys.Fs } {
+    let n = buffer_line_count(b)
+    if n == 0u64 { return ScrollAnchor {} }
+    let line = if anchor.line >= n { n - 1u64 } else { anchor.line }
+    if !soft_wrap {
+        return ScrollAnchor { line, subrow: 0u64 }
+    }
+    let rows = wrap_line_rows(line, buffer_line(mut b, line), max_cols, soft_wrap)
+    let max_sub = if rows.len() > 0u64 { rows.len() - 1u64 } else { 0u64 }
+    let sub = if anchor.subrow > max_sub { max_sub } else { anchor.subrow }
+    ScrollAnchor { line, subrow: sub }
+}
+
+pub fn step_scroll_anchor(mut b: Buffer, anchor: ScrollAnchor, delta: i64, max_cols: u64, soft_wrap: bool) -> ScrollAnchor needs { std.sys.Fs } {
+    let n = buffer_line_count(b)
+    if n == 0u64 { return ScrollAnchor {} }
+    let cur = clamp_scroll_anchor(mut b, anchor, max_cols, soft_wrap)
+    if delta == 0 { return cur }
+    if !soft_wrap {
+        let next_i = cur.line.to_i64() + delta
+        let line = if next_i < 0 { 0u64 } else if next_i.to_u64() >= n { n - 1u64 } else { next_i.to_u64() }
+        return ScrollAnchor { line, subrow: 0u64 }
+    }
+    if delta > 0 {
+        let rem = delta.to_u64()
+        let line = cur.line
+        let sub = cur.subrow
+        let rows: Vec<VisualRow> = []
+        while rem > 0u64 {
+            rows.clear()
+            wrap_line_into(line, buffer_line(mut b, line), max_cols, soft_wrap, mut rows)
+            let last_sub = if rows.len() > 0u64 { rows.len() - 1u64 } else { 0u64 }
+            let avail = if last_sub > sub { last_sub - sub } else { 0u64 }
+            if rem <= avail {
+                return ScrollAnchor { line, subrow: sub + rem }
+            }
+            if line + 1u64 >= n {
+                return ScrollAnchor { line, subrow: last_sub }
+            }
+            rem -= avail + 1u64
+            line += 1u64
+            sub = 0u64
+        }
+        return ScrollAnchor { line, subrow: sub }
+    }
+    let rem = (-delta).to_u64()
+    let line = cur.line
+    let sub = cur.subrow
+    let rows: Vec<VisualRow> = []
+    while rem > 0u64 {
+        if rem <= sub {
+            return ScrollAnchor { line, subrow: sub - rem }
+        }
+        if line == 0u64 {
+            return ScrollAnchor { line: 0u64, subrow: 0u64 }
+        }
+        rem -= sub + 1u64
+        line -= 1u64
+        rows.clear()
+        wrap_line_into(line, buffer_line(mut b, line), max_cols, soft_wrap, mut rows)
+        sub = if rows.len() > 0u64 { rows.len() - 1u64 } else { 0u64 }
+    }
+    ScrollAnchor { line, subrow: sub }
+}
+
+@derive(Copy, Eq)
+pub struct VerticalMoveOpts {
+    pub max_cols: u64,
+    pub soft_wrap: bool,
+    pub insert_mode: bool,
+}
+
+pub fn move_visual_vertical_in_buffer(
+    mut b: Buffer,
+    pos: Pos,
+    desired_vcol: u64,
+    delta: i64,
+    opts: VerticalMoveOpts,
+) -> Pos needs { std.sys.Fs } {
+    let n = buffer_line_count(b)
+    if n == 0u64 { return Pos {} }
+    let line = if pos.line >= n { n - 1u64 } else { pos.line }
+    let cur_rows = wrap_line_rows(line, buffer_line(mut b, line), opts.max_cols, opts.soft_wrap)
+    let (sub, _) = pos_subrow_and_vcol(cur_rows.view_of(), pos.col)
+    let dst = step_scroll_anchor(mut b, ScrollAnchor { line, subrow: sub }, delta, opts.max_cols, opts.soft_wrap)
+    let dst_rows = if dst.line == line {
+        cur_rows
+    } else {
+        wrap_line_rows(dst.line, buffer_line(mut b, dst.line), opts.max_cols, opts.soft_wrap)
+    }
+    let idx = if dst.subrow < dst_rows.len() { dst.subrow } else { dst_rows.len() - 1u64 }
+    pos_on_visual_row(dst_rows[idx], desired_vcol, opts.insert_mode)
+}
+
+pub fn ensure_cursor_scroll_anchor(
+    mut b: Buffer,
+    scroll: ScrollAnchor,
+    cursor: Pos,
+    vis_rows: u64,
+    max_cols: u64,
+    soft_wrap: bool,
+) -> ScrollAnchor needs { std.sys.Fs } {
+    let n = buffer_line_count(b)
+    if n == 0u64 { return ScrollAnchor {} }
+    let rows_h = if vis_rows < 1u64 { 1u64 } else { vis_rows }
+    let top = clamp_scroll_anchor(mut b, scroll, max_cols, soft_wrap)
+    let cur_line = if cursor.line >= n { n - 1u64 } else { cursor.line }
+    let cur_rows = wrap_line_rows(cur_line, buffer_line(mut b, cur_line), max_cols, soft_wrap)
+    let (cur_sub, _) = pos_subrow_and_vcol(cur_rows.view_of(), cursor.col)
+    let cur_anchor = ScrollAnchor { line: cur_line, subrow: cur_sub }
+    if cur_line < top.line || (cur_line == top.line && cur_sub < top.subrow) {
+        return cur_anchor
+    }
+    if cur_line >= top.line + rows_h {
+        return step_scroll_anchor(mut b, cur_anchor, -(rows_h - 1u64).to_i64(), max_cols, soft_wrap)
+    }
+    let dist = 0u64
+    let l = top.line
+    let tmp: Vec<VisualRow> = []
+    while l < cur_line && dist < rows_h {
+        tmp.clear()
+        wrap_line_into(l, buffer_line(mut b, l), max_cols, soft_wrap, mut tmp)
+        let cnt = tmp.len()
+        if l == top.line {
+            dist += if cnt > top.subrow { cnt - top.subrow } else { 0u64 }
+        } else {
+            dist += cnt
+        }
+        l += 1u64
+    }
+    if cur_line == top.line {
+        dist = if cur_sub >= top.subrow { cur_sub - top.subrow } else { 0u64 }
+    } else {
+        dist += cur_sub
+    }
+    if dist < rows_h {
+        return top
+    }
+    step_scroll_anchor(mut b, cur_anchor, -(rows_h - 1u64).to_i64(), max_cols, soft_wrap)
+}
+
+pub fn build_viewport_rows_into(
+    mut b: Buffer,
+    anchor: ScrollAnchor,
+    max_rows: u64,
+    max_cols: u64,
+    soft_wrap: bool,
+    mut out: Vec<VisualRow>,
+) needs { std.sys.Fs } {
     out.clear()
-    for i in 0u64..lines.len() {
-        wrap_line_into(i, lines[i], max_cols, enabled, mut out)
+    let n = buffer_line_count(b)
+    if n == 0u64 {
+        out.push(VisualRow {
+            line: 0u64,
+            start_col: 0u64,
+            end_col: 0u64,
+            start_byte: 0u64,
+            end_byte: 0u64,
+            is_first: true,
+            is_last: true,
+        })
+        return
+    }
+    let top = clamp_scroll_anchor(mut b, anchor, max_cols, soft_wrap)
+    let want = if max_rows < 1u64 { 1u64 } else { max_rows }
+    let preload_end = if top.line + want + 4u64 < n { top.line + want + 4u64 } else { n - 1u64 }
+    buffer_ensure_lines(mut b, top.line, preload_end)
+    let line = top.line
+    let tmp: Vec<VisualRow> = []
+    while line < n && out.len() < want {
+        tmp.clear()
+        wrap_line_into(line, buffer_line(mut b, line), max_cols, soft_wrap, mut tmp)
+        let start_sub = if line == top.line { top.subrow } else { 0u64 }
+        let s = start_sub
+        while s < tmp.len() && out.len() < want {
+            out.push(tmp[s])
+            s += 1u64
+        }
+        line += 1u64
     }
     if out.is_empty() {
         out.push(VisualRow {
@@ -91,62 +317,33 @@ pub fn build_visual_rows_into(lines: [str], max_cols: u64, enabled: bool, mut ou
             start_byte: 0u64,
             end_byte: 0u64,
             is_first: true,
+            is_last: true,
         })
     }
 }
 
-pub fn build_visual_rows(lines: [str], max_cols: u64, enabled: bool) -> Vec<VisualRow> {
-    let out = Vec.with_capacity<VisualRow>(if lines.len() > 0u64 { lines.len() } else { 1u64 })
-    build_visual_rows_into(lines, max_cols, enabled, mut out)
+pub fn build_viewport_rows(
+    mut b: Buffer,
+    anchor: ScrollAnchor,
+    max_rows: u64,
+    max_cols: u64,
+    soft_wrap: bool,
+) -> Vec<VisualRow> needs { std.sys.Fs } {
+    let out = Vec.with_capacity<VisualRow>(if max_rows > 0u64 { max_rows } else { 1u64 })
+    build_viewport_rows_into(mut b, anchor, max_rows, max_cols, soft_wrap, mut out)
     out
 }
 
-pub fn pos_to_visual(rows: [VisualRow], pos: Pos) -> (u64, u64) {
-    let fallback_row = 0u64
-    let fallback_col = 0u64
-    for i in 0u64..rows.len() {
-        let r = rows[i]
+pub fn viewport_pos_row(vrows: [VisualRow], pos: Pos) -> Option<u64> {
+    for i in 0u64..vrows.len() {
+        let r = vrows[i]
         if r.line == pos.line {
-            fallback_row = i
-            let span = if r.end_col > r.start_col { r.end_col - r.start_col } else { 0u64 }
-            fallback_col = if pos.col >= r.start_col {
-                let d = pos.col - r.start_col
-                if d > span { span } else { d }
-            } else {
-                0u64
-            }
-            let is_last_of_line = (i + 1u64 >= rows.len()) || (rows[i + 1u64].line != pos.line)
-            if pos.col >= r.start_col && (pos.col < r.end_col || (is_last_of_line && pos.col <= r.end_col)) {
-                return (i, pos.col - r.start_col)
+            if pos.col >= r.start_col && (pos.col < r.end_col || (r.is_last && pos.col <= r.end_col)) {
+                return .Some(i)
             }
         } else if r.line > pos.line {
             break
         }
     }
-    (fallback_row, fallback_col)
-}
-
-pub fn move_visual_vertical(rows: [VisualRow], pos: Pos, desired_vcol: u64, delta: i64, insert_mode: bool) -> Pos {
-    if rows.len() == 0u64 { return pos }
-    let (vrow, _) = pos_to_visual(rows, pos)
-    let next_i = vrow.to_i64() + delta
-    let target_idx = if next_i < 0 {
-        0u64
-    } else if next_i.to_u64() >= rows.len() {
-        rows.len() - 1u64
-    } else {
-        next_i.to_u64()
-    }
-    let r = rows[target_idx]
-    let span = if r.end_col > r.start_col { r.end_col - r.start_col } else { 0u64 }
-    let is_last_of_line = (target_idx + 1u64 >= rows.len()) || (rows[target_idx + 1u64].line != r.line)
-    let max_off = if span == 0u64 {
-        0u64
-    } else if insert_mode && is_last_of_line {
-        span
-    } else {
-        span - 1u64
-    }
-    let off = if desired_vcol > max_off { max_off } else { desired_vcol }
-    Pos { line: r.line, col: r.start_col + off }
+    .None
 }

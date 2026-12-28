@@ -1,29 +1,38 @@
 namespace bim
 
 test "buffer edit undo redo and search" {
-    let b = buffer_from_text(BufferId { raw: 1u64 }, .Some("notes.md"), "Hello world\nhello again")
-    assert(b.filetype == "markdown")
-    assert(b.lines.len() == 2u64)
+    provide { std.sys.MemFs } {
+        let b = buffer_from_text(BufferId { raw: 1u64 }, .Some("notes.md"), "Hello world\nhello again")
+        assert(b.filetype == "markdown")
+        assert(buffer_line_count(b) == 2u64)
 
-    push_undo(mut b, Pos { line: 0u64, col: 5u64 })
-    let p = insert_str(mut b, Pos { line: 0u64, col: 5u64 }, " bim")
-    assert(b.lines[0u64] == "Hello bim world")
-    assert(p == Pos { line: 0u64, col: 9u64 })
-    assert(b.dirty)
+        push_undo(mut b, Pos { line: 0u64, col: 5u64 })
+        let p = insert_str(mut b, Pos { line: 0u64, col: 5u64 }, " bim")
+        assert(buffer_line_cached(b, 0u64) == "Hello bim world")
+        assert(p == Pos { line: 0u64, col: 9u64 })
+        assert(b.dirty)
 
-    let restored = buffer_undo(mut b, p)
-    assert(restored == .Some(Pos { line: 0u64, col: 5u64 }))
-    assert(b.lines[0u64] == "Hello world")
+        let restored = buffer_undo(mut b, p)
+        assert(restored == .Some(Pos { line: 0u64, col: 5u64 }))
+        assert(buffer_line_cached(b, 0u64) == "Hello world")
 
-    let redone = buffer_redo(mut b, Pos { line: 0u64, col: 5u64 })
-    assert(redone is .Some(_))
-    assert(b.lines[0u64] == "Hello bim world")
+        let redone = buffer_redo(mut b, Pos { line: 0u64, col: 5u64 })
+        assert(redone is .Some(_))
+        assert(buffer_line_cached(b, 0u64) == "Hello bim world")
 
-    let ins = find_all_matches(b, "hello")
-    assert(ins.len() == 2u64)
-    let sens = find_all_matches(b, "Hello")
-    assert(sens.len() == 1u64)
-    assert(sens[0u64].line == 0u64)
+        let ins = find_matches_in_range(b, "hello", 0u64, buffer_line_count(b))
+        assert(ins.len() == 2u64)
+        let sens = find_matches_in_range(b, "Hello", 0u64, buffer_line_count(b))
+        assert(sens.len() == 1u64)
+        assert(sens[0u64].line == 0u64)
+
+        let m1 = find_next_match(mut b, "hello", Pos { line: 0u64, col: 0u64 }, true)
+        assert(m1 == .Some(Pos { line: 1u64, col: 0u64 }))
+        let m2 = find_next_match(mut b, "hello", Pos { line: 1u64, col: 0u64 }, true)
+        assert(m2 == .Some(Pos { line: 0u64, col: 0u64 }))
+        let m3 = find_next_match(mut b, "hello", Pos { line: 0u64, col: 0u64 }, false)
+        assert(m3 == .Some(Pos { line: 1u64, col: 0u64 }))
+    }
 }
 
 test "buffer word under cursor and motions" {
@@ -38,22 +47,68 @@ test "buffer word under cursor and motions" {
 }
 
 test "buffer inline multiline insert replace_lines and sanitize" {
-    let b = buffer_from_text(BufferId { raw: 3u64 }, .None, "abcd")
-    let end = insert_str(mut b, Pos { line: 0u64, col: 2u64 }, "XY\n")
-    assert(b.lines.len() == 2u64)
-    assert(b.lines[0u64] == "abXY")
-    assert(b.lines[1u64] == "cd")
-    assert(end == Pos { line: 1u64, col: 0u64 })
+    provide { std.sys.MemFs } {
+        let b = buffer_from_text(BufferId { raw: 3u64 }, .None, "abcd")
+        let end = insert_str(mut b, Pos { line: 0u64, col: 2u64 }, "XY\n")
+        assert(buffer_line_count(b) == 2u64)
+        assert(buffer_line_cached(b, 0u64) == "abXY")
+        assert(buffer_line_cached(b, 1u64) == "cd")
+        assert(end == Pos { line: 1u64, col: 0u64 })
 
-    let b2 = buffer_from_text(BufferId { raw: 4u64 }, .None, "one\ntwo\nthree")
-    let p_last = replace_lines(mut b2, 2u64, 2u64, "THREE\nFOUR")
-    assert(b2.lines.len() == 4u64)
-    assert(b2.lines[0u64] == "one")
-    assert(b2.lines[1u64] == "two")
-    assert(b2.lines[2u64] == "THREE")
-    assert(b2.lines[3u64] == "FOUR")
-    assert(p_last == Pos { line: 2u64, col: 0u64 })
+        let b2 = buffer_from_text(BufferId { raw: 4u64 }, .None, "one\ntwo\nthree")
+        let p_last = replace_lines(mut b2, 2u64, 2u64, "THREE\nFOUR")
+        assert(buffer_line_count(b2) == 4u64)
+        assert(buffer_line_cached(b2, 0u64) == "one")
+        assert(buffer_line_cached(b2, 1u64) == "two")
+        assert(buffer_line_cached(b2, 2u64) == "THREE")
+        assert(buffer_line_cached(b2, 3u64) == "FOUR")
+        assert(p_last == Pos { line: 2u64, col: 0u64 })
 
-    assert(sanitize_single_line("hello\n") == "hello")
-    assert(sanitize_single_line("foo\r\nbar\tbaz\r\n") == "foo bar baz")
+        assert(sanitize_single_line("hello\n") == "hello")
+        assert(sanitize_single_line("foo\r\nbar\tbaz\r\n") == "foo bar baz")
+    }
+}
+
+test "chunked file-backed store open edit undo search and save" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bim_chunks") catch { std.sys.IoError { .. } => { assert(false); return } }
+        defer tmp.close_quiet()
+        let fpath = std.path.join(tmp.path(), "big.txt")
+        let data = std.bytes.Bytes.with_capacity(420000u64)
+        let n_lines = 8000u64
+        for i in 0u64..n_lines {
+            data.push_str("row ")
+            data.push_u64(i)
+            data.push_str(" payload alpha beta gamma delta epsilon zeta\n")
+        }
+        std.sys.Fs.write_atomic(fpath, data.view_of()) catch { std.sys.IoError { .. } => assert(false) }
+
+        let b = buffer_open_file(BufferId { raw: 9u64 }, fpath) catch { _ => { assert(false); return } }
+        assert(buffer_line_count(b) == n_lines)
+        assert(b.store.chunks.len() > 4u64)
+        assert(b.store.chunks[0u64].data is ChunkData.File { .. })
+        assert(buffer_line(mut b, 0u64) == "row 0 payload alpha beta gamma delta epsilon zeta")
+        assert(buffer_line(mut b, 7999u64) == "row 7999 payload alpha beta gamma delta epsilon zeta")
+
+        let hit = find_next_match(mut b, "row 6543", Pos { line: 0u64, col: 0u64 }, true)
+        assert(hit == .Some(Pos { line: 6543u64, col: 0u64 }))
+
+        push_undo(mut b, Pos { line: 6543u64, col: 0u64 })
+        let _ = insert_str(mut b, Pos { line: 6543u64, col: 0u64 }, "EDITED ")
+        assert(buffer_line(mut b, 6543u64) == "EDITED row 6543 payload alpha beta gamma delta epsilon zeta")
+        assert(buffer_line(mut b, 0u64) == "row 0 payload alpha beta gamma delta epsilon zeta")
+
+        let _ = buffer_undo(mut b, Pos { line: 6543u64, col: 7u64 })
+        assert(buffer_line(mut b, 6543u64) == "row 6543 payload alpha beta gamma delta epsilon zeta")
+
+        let _ = buffer_redo(mut b, Pos { line: 6543u64, col: 0u64 })
+        assert(buffer_line(mut b, 6543u64) == "EDITED row 6543 payload alpha beta gamma delta epsilon zeta")
+
+        buffer_save(mut b) catch { _ => assert(false) }
+        assert(!b.dirty)
+        let reopened = buffer_open_file(BufferId { raw: 10u64 }, fpath) catch { _ => { assert(false); return } }
+        assert(buffer_line_count(reopened) == n_lines)
+        assert(buffer_line(mut reopened, 6543u64) == "EDITED row 6543 payload alpha beta gamma delta epsilon zeta")
+        assert(buffer_line(mut reopened, 7999u64) == "row 7999 payload alpha beta gamma delta epsilon zeta")
+    }
 }

@@ -11,23 +11,19 @@ pub struct Split {
     pub content: SplitContent,
     pub cursor: Pos = Pos {},
     pub desired_vcol: u64 = 0u64,
-    pub scroll_vrow: u64 = 0u64,
+    pub scroll: ScrollAnchor = ScrollAnchor {},
     pub weight: f32 = 1.0,
     pub last_cols: u64 = 80u64,
     pub last_rows: u64 = 30u64,
-}
-
-pub struct HighlightCacheEntry {
-    pub buffer_id: BufferId,
-    pub revision: u64,
-    pub spans: Vec<Vec<HighlightSpan>>,
 }
 
 pub struct WrapCacheEntry {
     pub split_id: SplitId,
     pub buffer_id: BufferId,
     pub revision: u64,
+    pub scroll: ScrollAnchor,
     pub cols: u64,
+    pub vis_rows: u64,
     pub soft_wrap: bool,
     pub rows: Vec<VisualRow>,
 }
@@ -169,7 +165,7 @@ pub fn editor_file_git_status(ed: Editor, path: str) -> FileGitStatus {
                 let c = ed.buffers[i].git_counts
                 if c.added + c.modified + c.deleted > 0u64 {
                     if disk == FileGitStatus.Added { return .Added }
-                    if c.modified == 0u64 && c.deleted == 0u64 && c.added == ed.buffers[i].lines.len() {
+                    if c.modified == 0u64 && c.deleted == 0u64 && c.added == buffer_line_count(ed.buffers[i]) {
                         return .Added
                     }
                     return .Modified
@@ -237,7 +233,7 @@ pub fn editor_open_path(mut ed: Editor, raw_path: str, in_vsplit: bool) needs { 
                 } else {
                     ed.splits[ed.active_split].content = .Text { buffer_id: bid }
                     ed.splits[ed.active_split].cursor = Pos {}
-                    ed.splits[ed.active_split].scroll_vrow = 0u64
+                    ed.splits[ed.active_split].scroll = ScrollAnchor {}
                 }
                 ed.focus = .Editor
                 ed.mode = .Normal
@@ -266,14 +262,13 @@ pub fn editor_open_path(mut ed: Editor, raw_path: str, in_vsplit: bool) needs { 
     let replace_scratch = ed.buffers.len() == 1u64
         && ed.buffers[0u64].path is .None
         && !ed.buffers[0u64].dirty
-        && ed.buffers[0u64].lines.len() == 1u64
-        && ed.buffers[0u64].lines[0u64].is_empty()
+        && ed.buffers[0u64].store.total_bytes == 0u64
         && !in_vsplit
     if replace_scratch {
         ed.buffers[0u64] = buf
         ed.splits[ed.active_split].content = .Text { buffer_id: bid }
         ed.splits[ed.active_split].cursor = Pos {}
-        ed.splits[ed.active_split].scroll_vrow = 0u64
+        ed.splits[ed.active_split].scroll = ScrollAnchor {}
     } else {
         ed.buffers.push(buf)
         if in_vsplit {
@@ -287,7 +282,7 @@ pub fn editor_open_path(mut ed: Editor, raw_path: str, in_vsplit: bool) needs { 
         } else {
             ed.splits[ed.active_split].content = .Text { buffer_id: bid }
             ed.splits[ed.active_split].cursor = Pos {}
-            ed.splits[ed.active_split].scroll_vrow = 0u64
+            ed.splits[ed.active_split].scroll = ScrollAnchor {}
         }
     }
     ed.focus = .Editor
@@ -305,14 +300,14 @@ pub fn editor_vsplit(mut ed: Editor, opt_path: Option<str>) needs { std.sys.Fs }
     }
     let cur = ed.splits[ed.active_split].content
     let cur_cursor = ed.splits[ed.active_split].cursor
-    let cur_scroll = ed.splits[ed.active_split].scroll_vrow
+    let cur_scroll = ed.splits[ed.active_split].scroll
     let sid = SplitId { raw: ed.next_split_id }
     ed.next_split_id += 1u64
     ed.splits.push(Split {
         id: sid,
         content: cur,
         cursor: cur_cursor,
-        scroll_vrow: cur_scroll,
+        scroll: cur_scroll,
     })
     ed.active_split = ed.splits.len() - 1u64
     ed.focus = .Editor
@@ -407,15 +402,19 @@ pub fn editor_close_split_or_buffer(mut ed: Editor, force: bool) {
             return
         }
         if ed.buffers.len() > 1u64 {
-            let next_bufs: Vec<Buffer> = []
-            for i in 0u64..ed.buffers.len() {
-                if i != bi { next_bufs.push(ed.buffers[i].clone()) }
+            let next_bufs: Vec<Buffer> = Vec.with_capacity<Buffer>(ed.buffers.len() - 1u64)
+            let old_bufs = std.mem.replace(mut ed.buffers, [])
+            for i in 0u64..old_bufs.len() {
+                if i != bi {
+                    let b = std.mem.replace(mut old_bufs[i], buffer_empty(BufferId { raw: 0u64 }))
+                    next_bufs.push(move b)
+                }
             }
             ed.buffers = next_bufs
             let replacement = ed.buffers[0u64].id
             ed.splits[0u64].content = .Text { buffer_id: replacement }
             ed.splits[0u64].cursor = Pos {}
-            ed.splits[0u64].scroll_vrow = 0u64
+            ed.splits[0u64].scroll = ScrollAnchor {}
             return
         }
     }
@@ -430,52 +429,22 @@ pub fn editor_quit_all(mut ed: Editor, force: bool) {
     ed.should_quit = true
 }
 
-pub fn editor_ensure_cursor_visible(mut ed: Editor) {
+pub fn editor_ensure_cursor_visible(mut ed: Editor) needs { std.sys.Fs } {
     let .Some(bi) = editor_active_buffer_idx(ed) else { return }
     let sp_idx = ed.active_split
     let cols = if ed.splits[sp_idx].last_cols < 8u64 { 80u64 } else { ed.splits[sp_idx].last_cols }
     let vis_rows = if ed.splits[sp_idx].last_rows < 2u64 { 24u64 } else { ed.splits[sp_idx].last_rows }
-    let vrows = build_visual_rows(ed.buffers[bi].lines.view_of(), cols, ed.config.soft_wrap)
-    let (vr, _) = pos_to_visual(vrows.view_of(), ed.splits[sp_idx].cursor)
-    let top = ed.splits[sp_idx].scroll_vrow
-    if vr < top {
-        ed.splits[sp_idx].scroll_vrow = vr
-    } else if vr >= top + vis_rows {
-        ed.splits[sp_idx].scroll_vrow = vr - vis_rows + 1u64
-    }
+    ed.splits[sp_idx].scroll = ensure_cursor_scroll_anchor(
+        mut ed.buffers[bi],
+        ed.splits[sp_idx].scroll,
+        ed.splits[sp_idx].cursor,
+        vis_rows,
+        cols,
+        ed.config.soft_wrap,
+    )
 }
 
-pub fn editor_ensure_highlights(mut ed: Editor) {
-    for bi in 0u64..ed.buffers.len() {
-        let bid = ed.buffers[bi].id
-        let rev = ed.buffers[bi].revision
-        let found_idx: Option<u64> = .None
-        for ci in 0u64..ed.hl_cache.len() {
-            if ed.hl_cache[ci].buffer_id == bid {
-                found_idx = .Some(ci)
-                break
-            }
-        }
-        match found_idx {
-            .Some(ci) => {
-                if ed.hl_cache[ci].revision != rev {
-                    ed.hl_cache[ci].spans = highlight_buffer(ed.buffers[bi].lines.view_of(), ed.buffers[bi].filetype)
-                    ed.hl_cache[ci].revision = rev
-                }
-            }
-            .None => {
-                let spans = highlight_buffer(ed.buffers[bi].lines.view_of(), ed.buffers[bi].filetype)
-                ed.hl_cache.push(HighlightCacheEntry {
-                    buffer_id: bid,
-                    revision: rev,
-                    spans,
-                })
-            }
-        }
-    }
-}
-
-pub fn editor_ensure_wraps(mut ed: Editor) {
+pub fn editor_ensure_wraps(mut ed: Editor) needs { std.sys.Fs } {
     if ed.wrap_cache.len() > ed.splits.len() {
         let kept: Vec<WrapCacheEntry> = []
         for ci in 0u64..ed.wrap_cache.len() {
@@ -496,6 +465,11 @@ pub fn editor_ensure_wraps(mut ed: Editor) {
         let sid = ed.splits[si].id
         let rev = ed.buffers[bi].revision
         let cols = if ed.splits[si].last_cols < 8u64 { 80u64 } else { ed.splits[si].last_cols }
+        let vis_rows = if ed.splits[si].last_rows < 1u64 { 30u64 } else { ed.splits[si].last_rows + 2u64 }
+        let scroll = clamp_scroll_anchor(mut ed.buffers[bi], ed.splits[si].scroll, cols, soft_wrap)
+        ed.splits[si].scroll = scroll
+        let cur_line = ed.splits[si].cursor.line
+        buffer_ensure_lines(mut ed.buffers[bi], cur_line, cur_line)
         let found_idx: Option<u64> = .None
         for ci in 0u64..ed.wrap_cache.len() {
             if ed.wrap_cache[ci].split_id == sid {
@@ -507,23 +481,33 @@ pub fn editor_ensure_wraps(mut ed: Editor) {
             .Some(ci) => {
                 if ed.wrap_cache[ci].buffer_id != buffer_id
                     || ed.wrap_cache[ci].revision != rev
+                    || ed.wrap_cache[ci].scroll != scroll
                     || ed.wrap_cache[ci].cols != cols
+                    || ed.wrap_cache[ci].vis_rows != vis_rows
                     || ed.wrap_cache[ci].soft_wrap != soft_wrap
                 {
-                    build_visual_rows_into(ed.buffers[bi].lines.view_of(), cols, soft_wrap, mut ed.wrap_cache[ci].rows)
+                    build_viewport_rows_into(mut ed.buffers[bi], scroll, vis_rows, cols, soft_wrap, mut ed.wrap_cache[ci].rows)
                     ed.wrap_cache[ci].buffer_id = buffer_id
                     ed.wrap_cache[ci].revision = rev
+                    ed.wrap_cache[ci].scroll = scroll
                     ed.wrap_cache[ci].cols = cols
+                    ed.wrap_cache[ci].vis_rows = vis_rows
                     ed.wrap_cache[ci].soft_wrap = soft_wrap
+                } else if !ed.wrap_cache[ci].rows.is_empty() {
+                    let lo = ed.wrap_cache[ci].rows[0u64].line
+                    let hi = ed.wrap_cache[ci].rows[ed.wrap_cache[ci].rows.len() - 1u64].line
+                    buffer_ensure_lines(mut ed.buffers[bi], lo, hi)
                 }
             }
             .None => {
-                let rows = build_visual_rows(ed.buffers[bi].lines.view_of(), cols, soft_wrap)
+                let rows = build_viewport_rows(mut ed.buffers[bi], scroll, vis_rows, cols, soft_wrap)
                 ed.wrap_cache.push(WrapCacheEntry {
                     split_id: sid,
                     buffer_id,
                     revision: rev,
+                    scroll,
                     cols,
+                    vis_rows,
                     soft_wrap,
                     rows,
                 })
@@ -532,12 +516,83 @@ pub fn editor_ensure_wraps(mut ed: Editor) {
     }
 }
 
-pub fn editor_find_wrap_cache_idx(ed: Editor, sid: SplitId, bid: BufferId, rev: u64, cols: u64, soft_wrap: bool) -> Option<u64> {
+pub fn editor_ensure_highlights(mut ed: Editor) needs { std.sys.Fs } {
+    if ed.hl_cache.len() > ed.splits.len() {
+        let kept: Vec<HighlightCacheEntry> = []
+        for ci in 0u64..ed.hl_cache.len() {
+            let sid = ed.hl_cache[ci].split_id
+            let alive = for si in 0u64..ed.splits.len() {
+                if ed.splits[si].id == sid { break true }
+            } else { false }
+            if alive {
+                kept.push(ed.hl_cache[ci].clone())
+            }
+        }
+        ed.hl_cache = kept
+    }
+    for si in 0u64..ed.splits.len() {
+        let SplitContent.Text { buffer_id } = ed.splits[si].content else { continue }
+        let .Some(bi) = editor_find_buffer_idx(ed, buffer_id) else { continue }
+        let sid = ed.splits[si].id
+        let total = buffer_line_count(ed.buffers[bi])
+        let start_line = ed.splits[si].scroll.line
+        let end_line = if start_line + ed.splits[si].last_rows + 3u64 < total {
+            start_line + ed.splits[si].last_rows + 3u64
+        } else {
+            total
+        }
+        for wc in 0u64..ed.wrap_cache.len() {
+            if ed.wrap_cache[wc].split_id == sid && !ed.wrap_cache[wc].rows.is_empty() {
+                start_line = ed.wrap_cache[wc].rows[0u64].line
+                let last_l = ed.wrap_cache[wc].rows[ed.wrap_cache[wc].rows.len() - 1u64].line + 1u64
+                end_line = if last_l < total { last_l } else { total }
+                break
+            }
+        }
+        let found_idx: Option<u64> = .None
+        for ci in 0u64..ed.hl_cache.len() {
+            if ed.hl_cache[ci].split_id == sid {
+                found_idx = .Some(ci)
+                break
+            }
+        }
+        match found_idx {
+            .Some(ci) => {
+                highlight_viewport_into(mut ed.buffers[bi], mut ed.hl_cache[ci], start_line, end_line)
+            }
+            .None => {
+                let entry = HighlightCacheEntry {
+                    split_id: sid,
+                    buffer_id,
+                    filetype: ed.buffers[bi].filetype.clone(),
+                }
+                highlight_viewport_into(mut ed.buffers[bi], mut entry, start_line, end_line)
+                ed.hl_cache.push(entry)
+            }
+        }
+    }
+    for bi in 0u64..ed.buffers.len() {
+        ed.buffers[bi].edit_min_line = std.u64.MAX
+    }
+}
+
+pub fn editor_find_wrap_cache_idx(
+    ed: Editor,
+    sid: SplitId,
+    bid: BufferId,
+    rev: u64,
+    scroll: ScrollAnchor,
+    cols: u64,
+    vis_rows: u64,
+    soft_wrap: bool,
+) -> Option<u64> {
     for ci in 0u64..ed.wrap_cache.len() {
         if ed.wrap_cache[ci].split_id == sid
             && ed.wrap_cache[ci].buffer_id == bid
             && ed.wrap_cache[ci].revision == rev
+            && ed.wrap_cache[ci].scroll == scroll
             && ed.wrap_cache[ci].cols == cols
+            && ed.wrap_cache[ci].vis_rows == vis_rows
             && ed.wrap_cache[ci].soft_wrap == soft_wrap
         {
             return .Some(ci)
@@ -546,24 +601,13 @@ pub fn editor_find_wrap_cache_idx(ed: Editor, sid: SplitId, bid: BufferId, rev: 
     .None
 }
 
-pub fn editor_find_hl_cache_idx(ed: Editor, bid: BufferId) -> Option<u64> {
+pub fn editor_find_hl_cache_idx(ed: Editor, sid: SplitId) -> Option<u64> {
     for ci in 0u64..ed.hl_cache.len() {
-        if ed.hl_cache[ci].buffer_id == bid {
+        if ed.hl_cache[ci].split_id == sid {
             return .Some(ci)
         }
     }
     .None
-}
-
-pub fn editor_spans_for_line(ed: Editor, bid: BufferId, line: u64) -> Vec<HighlightSpan> {
-    for ci in 0u64..ed.hl_cache.len() {
-        if ed.hl_cache[ci].buffer_id == bid {
-            if line < ed.hl_cache[ci].spans.len() {
-                return ed.hl_cache[ci].spans[line].clone()
-            }
-        }
-    }
-    []
 }
 
 pub fn editor_open_picker(mut ed: Editor, kind: PickerKind, initial_query: str) needs { std.sys.Fs } {
@@ -612,7 +656,7 @@ pub fn editor_open_picker_item(mut ed: Editor, idx: u64, in_vsplit: bool) needs 
             editor_open_path(mut ed, item.path, in_vsplit)
             if item.line > 0u64 {
                 if editor_active_buffer_idx(ed) is .Some(bi) {
-                    ed.splits[ed.active_split].cursor = clamp_pos(ed.buffers[bi], Pos { line: item.line, col: 0u64 }, false)
+                    ed.splits[ed.active_split].cursor = clamp_pos_io(mut ed.buffers[bi], Pos { line: item.line, col: 0u64 }, false)
                     editor_ensure_cursor_visible(mut ed)
                 }
             }

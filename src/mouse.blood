@@ -84,8 +84,29 @@ pub enum MouseRoute {
     ForwardToScene,
 }
 
-pub fn text_gutter_x(cell_w: f32) -> f32 {
-    TEXT_PAD_LEFT + GIT_GUTTER_W + NUM_GUTTER_GAP + NUM_GUTTER_COLS.to_f32() * cell_w + TEXT_GUTTER_GAP
+pub fn num_gutter_cols_for(line_count: u64) -> u64 {
+    let d = 1u64
+    let v = line_count
+    while v >= 10u64 {
+        v /= 10u64
+        d += 1u64
+    }
+    if d > NUM_GUTTER_COLS { d } else { NUM_GUTTER_COLS }
+}
+
+pub fn text_gutter_x_cols(cell_w: f32, num_cols: u64) -> f32 {
+    TEXT_PAD_LEFT + GIT_GUTTER_W + NUM_GUTTER_GAP + num_cols.to_f32() * cell_w + TEXT_GUTTER_GAP
+}
+
+pub fn split_gutter_cols(ed: Editor, split_idx: u64) -> u64 {
+    if split_idx < ed.splits.len() {
+        if ed.splits[split_idx].content is SplitContent.Text { buffer_id } {
+            if editor_find_buffer_idx(ed, buffer_id) is .Some(bi) {
+                return num_gutter_cols_for(buffer_line_count(ed.buffers[bi]))
+            }
+        }
+    }
+    NUM_GUTTER_COLS
 }
 
 pub fn workspace_body_h(ed: Editor, m: Metrics) -> f32 {
@@ -142,12 +163,12 @@ pub fn hit_test_zone(ed: Editor, m: Metrics, x: f32, y: f32) -> PointerZone {
             return .Divider { id: .Split { idx: i - 1u64 } }
         }
     }
-    let tx = text_gutter_x(m.cell_w)
     for i in 0u64..bounds.len() {
         let (sx, sw) = bounds[i]
         if (x >= sx && x < sx + sw) || (i + 1u64 == bounds.len() && x >= sx) {
             match ed.splits[i].content {
                 .Text { .. } => {
+                    let tx = text_gutter_x_cols(m.cell_w, split_gutter_cols(ed, i))
                     return .SplitText { idx: i, in_gutter: (x - sx) < tx }
                 }
                 .Image { .. } => {
@@ -196,40 +217,24 @@ priv fn split_buffer_idx(ed: Editor, split_idx: u64) -> Option<u64> {
     }
 }
 
-priv fn pos_on_visual_row(vrows: [VisualRow], vrow_idx: u64, desired_vcol: u64, insert_mode: bool) -> Pos {
-    if vrows.len() == 0u64 { return Pos {} }
-    let idx = if vrow_idx >= vrows.len() { vrows.len() - 1u64 } else { vrow_idx }
-    let r = vrows[idx]
-    let span = if r.end_col > r.start_col { r.end_col - r.start_col } else { 0u64 }
-    let is_last = (idx + 1u64 >= vrows.len()) || (vrows[idx + 1u64].line != r.line)
-    let max_off = if span == 0u64 {
-        0u64
-    } else if insert_mode && is_last {
-        span
-    } else {
-        span - 1u64
-    }
-    let off = if desired_vcol > max_off { max_off } else { desired_vcol }
-    Pos { line: r.line, col: r.start_col + off }
-}
-
-pub fn screen_to_text_pos(ed: Editor, m: Metrics, split_idx: u64, x: f32, y: f32, insert_mode: bool) -> Option<Pos> {
+pub fn screen_to_text_pos(mut ed: Editor, m: Metrics, split_idx: u64, x: f32, y: f32, insert_mode: bool) -> Option<Pos> needs { std.sys.Fs } {
     let .Some(bi) = split_buffer_idx(ed, split_idx) else { return .None }
     let bounds = split_x_bounds(ed, m)
     if split_idx >= bounds.len() { return .None }
     let (sx, _) = bounds[split_idx]
-    let sp = ed.splits[split_idx].clone()
-    let avail_cols = if sp.last_cols < 8u64 { 80u64 } else { sp.last_cols }
-    let vrows = build_visual_rows(ed.buffers[bi].lines.view_of(), avail_cols, ed.config.soft_wrap)
+    let avail_cols = if ed.splits[split_idx].last_cols < 8u64 { 80u64 } else { ed.splits[split_idx].last_cols }
+    let vis_rows = if ed.splits[split_idx].last_rows < 1u64 { 24u64 } else { ed.splits[split_idx].last_rows + 2u64 }
     let row_off = if y <= TEXT_PAD_TOP {
         0u64
     } else {
         ((y - TEXT_PAD_TOP) / m.cell_h).to_u64()
     }
-    let vi = sp.scroll_vrow + row_off
-    let clamped_vi = if vi >= vrows.len() { vrows.len() - 1u64 } else { vi }
+    let want_rows = if row_off + 2u64 > vis_rows { row_off + 2u64 } else { vis_rows }
+    let vrows = build_viewport_rows(mut ed.buffers[bi], ed.splits[split_idx].scroll, want_rows, avail_cols, ed.config.soft_wrap)
+    if vrows.is_empty() { return .Some(Pos {}) }
+    let clamped_vi = if row_off >= vrows.len() { vrows.len() - 1u64 } else { row_off }
     let local_x = x - sx
-    let tx = text_gutter_x(m.cell_w)
+    let tx = text_gutter_x_cols(m.cell_w, num_gutter_cols_for(buffer_line_count(ed.buffers[bi])))
     let vcol = if local_x < tx {
         0u64
     } else {
@@ -240,7 +245,7 @@ pub fn screen_to_text_pos(ed: Editor, m: Metrics, split_idx: u64, x: f32, y: f32
             (rel / m.cell_w).to_u64()
         }
     }
-    .Some(pos_on_visual_row(vrows.view_of(), clamped_vi, vcol, insert_mode))
+    .Some(pos_on_visual_row(vrows[clamped_vi], vcol, insert_mode))
 }
 
 priv fn token_class(ch: u32) -> u8 {
@@ -249,13 +254,15 @@ priv fn token_class(ch: u32) -> u8 {
     2u8
 }
 
-pub fn double_click_range(b: Buffer, pos: Pos) -> (Pos, Pos) {
-    let p = clamp_pos(b, pos, false)
-    let line = b.lines[p.line].clone()
+pub fn double_click_range(mut b: Buffer, pos: Pos) -> (Pos, Pos) needs { std.sys.Fs } {
+    let p = clamp_pos_io(mut b, pos, false)
+    let line = buffer_line(mut b, p.line)
     let len = char_count(line)
     if len == 0u64 { return (p, p) }
     let .Some(ch) = char_at(line, p.col) else { return (p, p) }
     if ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == '{' || ch == '}' {
+        let lo = if p.line > 256u64 { p.line - 256u64 } else { 0u64 }
+        buffer_ensure_lines(mut b, lo, p.line + 256u64)
         if match_bracket(b, p) is .Some(other) {
             return order_pos(p, other)
         }
@@ -301,24 +308,22 @@ priv fn pos_in_visual_selection(ed: Editor, split_idx: u64, p: Pos) -> bool {
     }
 }
 
-priv fn update_desired_vcol_for(mut ed: Editor, split_idx: u64, bi: u64) {
+priv fn update_desired_vcol_for(mut ed: Editor, split_idx: u64, bi: u64) needs { std.sys.Fs } {
     let cols = if ed.splits[split_idx].last_cols < 8u64 { 80u64 } else { ed.splits[split_idx].last_cols }
-    let vrows = build_visual_rows(ed.buffers[bi].lines.view_of(), cols, ed.config.soft_wrap)
-    let (_, vc) = pos_to_visual(vrows.view_of(), ed.splits[split_idx].cursor)
-    ed.splits[split_idx].desired_vcol = vc
+    ed.splits[split_idx].desired_vcol = pos_vcol_in_buffer(mut ed.buffers[bi], ed.splits[split_idx].cursor, cols, ed.config.soft_wrap)
 }
 
-priv fn ensure_split_cursor_visible(mut ed: Editor, split_idx: u64, bi: u64) {
+priv fn ensure_split_cursor_visible(mut ed: Editor, split_idx: u64, bi: u64) needs { std.sys.Fs } {
     let cols = if ed.splits[split_idx].last_cols < 8u64 { 80u64 } else { ed.splits[split_idx].last_cols }
     let vis_rows = if ed.splits[split_idx].last_rows < 2u64 { 24u64 } else { ed.splits[split_idx].last_rows }
-    let vrows = build_visual_rows(ed.buffers[bi].lines.view_of(), cols, ed.config.soft_wrap)
-    let (vr, _) = pos_to_visual(vrows.view_of(), ed.splits[split_idx].cursor)
-    let top = ed.splits[split_idx].scroll_vrow
-    if vr < top {
-        ed.splits[split_idx].scroll_vrow = vr
-    } else if vr >= top + vis_rows {
-        ed.splits[split_idx].scroll_vrow = vr - vis_rows + 1u64
-    }
+    ed.splits[split_idx].scroll = ensure_cursor_scroll_anchor(
+        mut ed.buffers[bi],
+        ed.splits[split_idx].scroll,
+        ed.splits[split_idx].cursor,
+        vis_rows,
+        cols,
+        ed.config.soft_wrap,
+    )
 }
 
 priv fn register_click_count(mut ms: MouseState, split_idx: u64, button: ui.Button, x: f32, y: f32, t_ns: u64, cell_w: f32) -> u8 {
@@ -347,12 +352,12 @@ priv fn register_click_count(mut ms: MouseState, split_idx: u64, button: ui.Butt
 priv fn middle_paste_in_split(mut ed: Editor, split_idx: u64, bi: u64, clicked_pos: Pos) needs { std.sys.Fs } {
     let pre_clip = ed.clipboard_in.clone()
     if ed.mode is Mode.Visual { anchor } {
-        let y = extract_range(ed.buffers[bi], anchor, ed.splits[ed.active_split].cursor, true)
+        let y = extract_range(mut ed.buffers[bi], anchor, ed.splits[ed.active_split].cursor, true)
         editor_set_yank(mut ed, y, .Charwise)
         ed.mode = .Normal
         ed.visual_return_insert = false
     } else if ed.mode is Mode.VisualLine { anchor_line } {
-        let y = extract_lines(ed.buffers[bi], anchor_line, ed.splits[ed.active_split].cursor.line)
+        let y = extract_lines(mut ed.buffers[bi], anchor_line, ed.splits[ed.active_split].cursor.line)
         editor_set_yank(mut ed, y, .Linewise)
         ed.mode = .Normal
         ed.visual_return_insert = false
@@ -377,14 +382,14 @@ priv fn middle_paste_in_split(mut ed: Editor, split_idx: u64, bi: u64, clicked_p
     }
     ed.active_split = split_idx
     ed.focus = .Editor
-    let pos = clamp_pos(ed.buffers[bi], clicked_pos, false)
+    let pos = clamp_pos_io(mut ed.buffers[bi], clicked_pos, false)
     push_undo(mut ed.buffers[bi], pos)
     if payload.kind == RegisterKind.Linewise {
         ed.splits[split_idx].cursor = insert_lines_before(mut ed.buffers[bi], pos.line, payload.text)
     } else {
         let end = insert_str(mut ed.buffers[bi], pos, payload.text)
         let col = if end.col > 0u64 { end.col - 1u64 } else { 0u64 }
-        ed.splits[split_idx].cursor = clamp_pos(ed.buffers[bi], Pos { line: end.line, col }, false)
+        ed.splits[split_idx].cursor = clamp_pos_io(mut ed.buffers[bi], Pos { line: end.line, col }, false)
     }
     update_desired_vcol_for(mut ed, split_idx, bi)
     ensure_split_cursor_visible(mut ed, split_idx, bi)
@@ -465,14 +470,14 @@ pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.But
             let old_cursor = ed.splits[ed.active_split].cursor
 
             if button == ui.Button.Middle {
-                if screen_to_text_pos(ed, m, idx, x, y, false) is .Some(pos) {
+                if screen_to_text_pos(mut ed, m, idx, x, y, false) is .Some(pos) {
                     middle_paste_in_split(mut ed, idx, bi, pos)
                 }
                 return .Handled
             }
 
             if button == ui.Button.Right {
-                if screen_to_text_pos(ed, m, idx, x, y, was_insert) is .Some(pos) {
+                if screen_to_text_pos(mut ed, m, idx, x, y, was_insert) is .Some(pos) {
                     if pos_in_visual_selection(ed, idx, pos) {
                         return .Handled
                     }
@@ -482,7 +487,7 @@ pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.But
                         ed.mode = .Normal
                         ed.visual_return_insert = false
                     }
-                    ed.splits[idx].cursor = clamp_pos(ed.buffers[bi], pos, ed.mode == Mode.Insert)
+                    ed.splits[idx].cursor = clamp_pos_io(mut ed.buffers[bi], pos, ed.mode == Mode.Insert)
                     update_desired_vcol_for(mut ed, idx, bi)
                 }
                 return .Handled
@@ -490,31 +495,31 @@ pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.But
 
             let clicks = register_click_count(mut ms, idx, button, x, y, t_ns, m.cell_w)
             let target_insert = was_insert && clicks == 1u8 && !mods.shift
-            let .Some(pos) = screen_to_text_pos(ed, m, idx, x, y, target_insert) else { return .Handled }
+            let .Some(pos) = screen_to_text_pos(mut ed, m, idx, x, y, target_insert) else { return .Handled }
 
             if mods.shift && same_split {
                 ed.focus = .Editor
                 match ed.mode {
                     .Normal => {
-                        let anc = clamp_pos(ed.buffers[bi], old_cursor, false)
+                        let anc = clamp_pos_io(mut ed.buffers[bi], old_cursor, false)
                         ed.mode = .Visual { anchor: anc }
                         ed.visual_return_insert = false
-                        ed.splits[idx].cursor = clamp_pos(ed.buffers[bi], pos, false)
+                        ed.splits[idx].cursor = clamp_pos_io(mut ed.buffers[bi], pos, false)
                         ms.drag = .TextChar { split_idx: idx, anchor: anc, from_insert: false, moved: true }
                     }
                     .Insert => {
-                        let anc = clamp_pos(ed.buffers[bi], old_cursor, false)
+                        let anc = clamp_pos_io(mut ed.buffers[bi], old_cursor, false)
                         ed.mode = .Visual { anchor: anc }
                         ed.visual_return_insert = true
-                        ed.splits[idx].cursor = clamp_pos(ed.buffers[bi], pos, false)
+                        ed.splits[idx].cursor = clamp_pos_io(mut ed.buffers[bi], pos, false)
                         ms.drag = .TextChar { split_idx: idx, anchor: anc, from_insert: true, moved: true }
                     }
                     .Visual { anchor } => {
-                        ed.splits[idx].cursor = clamp_pos(ed.buffers[bi], pos, false)
+                        ed.splits[idx].cursor = clamp_pos_io(mut ed.buffers[bi], pos, false)
                         ms.drag = .TextChar { split_idx: idx, anchor, from_insert: ed.visual_return_insert, moved: true }
                     }
                     .VisualLine { anchor_line } => {
-                        ed.splits[idx].cursor = clamp_pos(ed.buffers[bi], pos, false)
+                        ed.splits[idx].cursor = clamp_pos_io(mut ed.buffers[bi], pos, false)
                         ms.drag = .TextLine { split_idx: idx, anchor_line, from_insert: ed.visual_return_insert }
                     }
                     _ => ()
@@ -527,7 +532,7 @@ pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.But
             ed.focus = .Editor
 
             if clicks == 2u8 {
-                let (w0, w1) = double_click_range(ed.buffers[bi], pos)
+                let (w0, w1) = double_click_range(mut ed.buffers[bi], pos)
                 ed.mode = .Visual { anchor: w0 }
                 ed.visual_return_insert = was_insert || ed.visual_return_insert
                 ed.splits[idx].cursor = w1
@@ -537,7 +542,7 @@ pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.But
             }
 
             if clicks >= 3u8 {
-                let cpos = clamp_pos(ed.buffers[bi], pos, false)
+                let cpos = clamp_pos_io(mut ed.buffers[bi], pos, false)
                 ed.mode = .VisualLine { anchor_line: cpos.line }
                 ed.visual_return_insert = was_insert || ed.visual_return_insert
                 ed.splits[idx].cursor = cpos
@@ -551,12 +556,12 @@ pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.But
                 ed.visual_return_insert = false
             }
             let stay_insert = ed.mode == Mode.Insert
-            let clamped = clamp_pos(ed.buffers[bi], pos, stay_insert)
+            let clamped = clamp_pos_io(mut ed.buffers[bi], pos, stay_insert)
             ed.splits[idx].cursor = clamped
             update_desired_vcol_for(mut ed, idx, bi)
             ms.drag = .TextChar {
                 split_idx: idx,
-                anchor: clamp_pos(ed.buffers[bi], clamped, false),
+                anchor: clamp_pos_io(mut ed.buffers[bi], clamped, false),
                 from_insert: stay_insert,
                 moved: false,
             }
@@ -565,7 +570,7 @@ pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.But
     }
 }
 
-priv fn apply_text_drag(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f32) {
+priv fn apply_text_drag(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f32) needs { std.sys.Fs } {
     let body_h = workspace_body_h(ed, m)
     let top_y = TEXT_PAD_TOP
     let bot_y = body_h
@@ -579,8 +584,8 @@ priv fn apply_text_drag(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, 
     match ms.drag {
         .TextChar { split_idx, anchor, from_insert, moved } => {
             let .Some(bi) = split_buffer_idx(ed, split_idx) else { return }
-            let .Some(pos) = screen_to_text_pos(ed, m, split_idx, x, clamped_y, false) else { return }
-            let cpos = clamp_pos(ed.buffers[bi], pos, false)
+            let .Some(pos) = screen_to_text_pos(mut ed, m, split_idx, x, clamped_y, false) else { return }
+            let cpos = clamp_pos_io(mut ed.buffers[bi], pos, false)
             if moved || cpos != anchor {
                 ed.mode = .Visual { anchor }
                 ed.visual_return_insert = from_insert
@@ -591,8 +596,8 @@ priv fn apply_text_drag(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, 
         }
         .TextWord { split_idx, base_start, base_end, from_insert } => {
             let .Some(bi) = split_buffer_idx(ed, split_idx) else { return }
-            let .Some(pos) = screen_to_text_pos(ed, m, split_idx, x, clamped_y, false) else { return }
-            let (w0, w1) = double_click_range(ed.buffers[bi], pos)
+            let .Some(pos) = screen_to_text_pos(mut ed, m, split_idx, x, clamped_y, false) else { return }
+            let (w0, w1) = double_click_range(mut ed.buffers[bi], pos)
             if pos_lt(w0, base_start) {
                 ed.mode = .Visual { anchor: base_end }
                 ed.splits[split_idx].cursor = w0
@@ -608,17 +613,17 @@ priv fn apply_text_drag(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, 
         }
         .TextLine { split_idx, anchor_line, from_insert } => {
             let .Some(bi) = split_buffer_idx(ed, split_idx) else { return }
-            let .Some(pos) = screen_to_text_pos(ed, m, split_idx, x, clamped_y, false) else { return }
+            let .Some(pos) = screen_to_text_pos(mut ed, m, split_idx, x, clamped_y, false) else { return }
             ed.mode = .VisualLine { anchor_line }
             ed.visual_return_insert = from_insert
-            ed.splits[split_idx].cursor = clamp_pos(ed.buffers[bi], pos, false)
+            ed.splits[split_idx].cursor = clamp_pos_io(mut ed.buffers[bi], pos, false)
             update_desired_vcol_for(mut ed, split_idx, bi)
         }
         _ => ()
     }
 }
 
-pub fn mouse_move(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f32) -> (MouseRoute, bool) {
+pub fn mouse_move(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f32) -> (MouseRoute, bool) needs { std.sys.Fs } {
     ms.x = x
     ms.y = y
     match ms.drag {
@@ -700,7 +705,7 @@ pub fn mouse_cancel(mut ms: MouseState) {
     ms.hover_divider = .None
 }
 
-pub fn mouse_tick_autoscroll(mut ed: Editor, m: Metrics, mut ms: MouseState, now_ns: u64) -> bool {
+pub fn mouse_tick_autoscroll(mut ed: Editor, m: Metrics, mut ms: MouseState, now_ns: u64) -> bool needs { std.sys.Fs } {
     let split_idx_opt: Option<u64> = match ms.drag {
         .TextChar { split_idx, .. } => .Some(split_idx)
         .TextWord { split_idx, .. } => .Some(split_idx)
@@ -720,51 +725,39 @@ pub fn mouse_tick_autoscroll(mut ed: Editor, m: Metrics, mut ms: MouseState, now
     if dir == 0 { return false }
     let .Some(bi) = split_buffer_idx(ed, split_idx) else { return false }
     let cols = if ed.splits[split_idx].last_cols < 8u64 { 80u64 } else { ed.splits[split_idx].last_cols }
-    let vrows = build_visual_rows(ed.buffers[bi].lines.view_of(), cols, ed.config.soft_wrap)
-    let max_scroll = if vrows.len() > 0u64 { vrows.len() - 1u64 } else { 0u64 }
-    let cur_scroll = ed.splits[split_idx].scroll_vrow.to_i64()
-    let next_i = cur_scroll + dir
-    let next_scroll = if next_i < 0 {
-        0u64
-    } else if next_i.to_u64() > max_scroll {
-        max_scroll
-    } else {
-        next_i.to_u64()
-    }
-    if next_scroll == ed.splits[split_idx].scroll_vrow { return false }
+    let old_scroll = ed.splits[split_idx].scroll
+    let next_scroll = step_scroll_anchor(mut ed.buffers[bi], old_scroll, dir, cols, ed.config.soft_wrap)
+    if next_scroll == old_scroll { return false }
     ms.last_autoscroll_ns = now_ns
-    ed.splits[split_idx].scroll_vrow = next_scroll
+    ed.splits[split_idx].scroll = next_scroll
     apply_text_drag(mut ed, m, mut ms, ms.x, ms.y)
     true
 }
 
-priv fn scroll_text_split(mut ed: Editor, split_idx: u64, delta_rows: i64) -> bool {
+priv fn scroll_text_split(mut ed: Editor, split_idx: u64, delta_rows: i64) -> bool needs { std.sys.Fs } {
     if delta_rows == 0 { return false }
     let .Some(bi) = split_buffer_idx(ed, split_idx) else { return false }
     let cols = if ed.splits[split_idx].last_cols < 8u64 { 80u64 } else { ed.splits[split_idx].last_cols }
     let vis_rows = if ed.splits[split_idx].last_rows < 1u64 { 1u64 } else { ed.splits[split_idx].last_rows }
-    let vrows = build_visual_rows(ed.buffers[bi].lines.view_of(), cols, ed.config.soft_wrap)
-    let max_scroll = if vrows.len() > 0u64 { vrows.len() - 1u64 } else { 0u64 }
-    let next_i = ed.splits[split_idx].scroll_vrow.to_i64() + delta_rows
-    let new_scroll = if next_i < 0 {
-        0u64
-    } else if next_i.to_u64() > max_scroll {
-        max_scroll
-    } else {
-        next_i.to_u64()
-    }
-    let old_scroll = ed.splits[split_idx].scroll_vrow
-    ed.splits[split_idx].scroll_vrow = new_scroll
-    let (cur_vr, _) = pos_to_visual(vrows.view_of(), ed.splits[split_idx].cursor)
-    let is_insert = split_idx == ed.active_split && ed.mode == Mode.Insert
-    let desired = ed.splits[split_idx].desired_vcol
-    if cur_vr < new_scroll {
-        let clamped = pos_on_visual_row(vrows.view_of(), new_scroll, desired, is_insert)
-        ed.splits[split_idx].cursor = clamp_pos(ed.buffers[bi], clamped, is_insert)
-    } else if cur_vr >= new_scroll + vis_rows {
-        let bottom = new_scroll + vis_rows - 1u64
-        let clamped = pos_on_visual_row(vrows.view_of(), bottom, desired, is_insert)
-        ed.splits[split_idx].cursor = clamp_pos(ed.buffers[bi], clamped, is_insert)
+    let old_scroll = ed.splits[split_idx].scroll
+    let new_scroll = step_scroll_anchor(mut ed.buffers[bi], old_scroll, delta_rows, cols, ed.config.soft_wrap)
+    ed.splits[split_idx].scroll = new_scroll
+    let vrows = build_viewport_rows(mut ed.buffers[bi], new_scroll, vis_rows, cols, ed.config.soft_wrap)
+    if !vrows.is_empty() {
+        let cur = ed.splits[split_idx].cursor
+        let is_insert = split_idx == ed.active_split && ed.mode == Mode.Insert
+        let desired = ed.splits[split_idx].desired_vcol
+        if viewport_pos_row(vrows.view_of(), cur) is .None {
+            let first = vrows[0u64]
+            let last = vrows[vrows.len() - 1u64]
+            if cur.line < first.line || (cur.line == first.line && cur.col < first.start_col) {
+                let clamped = pos_on_visual_row(first, desired, is_insert)
+                ed.splits[split_idx].cursor = clamp_pos_io(mut ed.buffers[bi], clamped, is_insert)
+            } else if cur.line > last.line || (cur.line == last.line && cur.col > last.end_col) {
+                let clamped = pos_on_visual_row(last, desired, is_insert)
+                ed.splits[split_idx].cursor = clamp_pos_io(mut ed.buffers[bi], clamped, is_insert)
+            }
+        }
     }
     new_scroll != old_scroll
 }
@@ -792,7 +785,7 @@ priv fn scroll_sidebar(mut ed: Editor, delta_rows: i64) -> bool {
     new_scroll != old_scroll
 }
 
-pub fn mouse_wheel(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f32, dy: f32, precise: bool) -> bool {
+pub fn mouse_wheel(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f32, dy: f32, precise: bool) -> bool needs { std.sys.Fs } {
     ms.x = x
     ms.y = y
     if dy == 0.0 { return false }

@@ -25,8 +25,8 @@ test "disk sync reloads clean buffer, clamps splits, and keeps undo" {
         let hints: Vec<str> = [fpath.clone()]
         let changed = editor_sync_workspace(mut ed, hints.view_of(), SyncOptions { refresh_tree: true })
         assert(changed)
-        assert(ed.buffers[0u64].lines.len() == 1u64)
-        assert(ed.buffers[0u64].lines[0u64] == "short")
+        assert(buffer_line_count(ed.buffers[0u64]) == 1u64)
+        assert(buffer_line_cached(ed.buffers[0u64], 0u64) == "short")
         assert(!ed.buffers[0u64].dirty)
         assert(ed.buffers[0u64].revision > rev0)
         assert(ed.splits[0u64].cursor == Pos { line: 0u64, col: 4u64 })
@@ -35,8 +35,8 @@ test "disk sync reloads clean buffer, clamps splits, and keeps undo" {
 
         let undone = buffer_undo(mut ed.buffers[0u64], ed.splits[1u64].cursor)
         assert(undone is .Some(_))
-        assert(ed.buffers[0u64].lines.len() == 4u64)
-        assert(ed.buffers[0u64].lines[3u64] == "line four")
+        assert(buffer_line_count(ed.buffers[0u64]) == 4u64)
+        assert(buffer_line_cached(ed.buffers[0u64], 3u64) == "line four")
     }
 }
 
@@ -57,7 +57,7 @@ test "disk sync protects dirty buffer and supports :e!" {
         let hints: Vec<str> = [fpath.clone()]
         let changed = editor_sync_workspace(mut ed, hints.view_of(), SyncOptions {})
         assert(changed)
-        assert(ed.buffers[0u64].lines[0u64] == "local initial")
+        assert(buffer_line_cached(ed.buffers[0u64], 0u64) == "local initial")
         assert(ed.buffers[0u64].dirty)
         assert(ed.status_is_error)
         assert(ed.status_msg.contains(":e!"))
@@ -66,11 +66,11 @@ test "disk sync protects dirty buffer and supports :e!" {
         assert(!repeat)
 
         exec_ex_command(mut ed, "e")
-        assert(ed.buffers[0u64].lines[0u64] == "local initial")
+        assert(buffer_line_cached(ed.buffers[0u64], 0u64) == "local initial")
         assert(ed.status_is_error)
 
         exec_ex_command(mut ed, "e!")
-        assert(ed.buffers[0u64].lines[0u64] == "external edit")
+        assert(buffer_line_cached(ed.buffers[0u64], 0u64) == "external edit")
         assert(!ed.buffers[0u64].dirty)
         assert(!ed.status_is_error)
     }
@@ -97,7 +97,7 @@ test "disk sync ignores own save even after immediate typing" {
         let hints: Vec<str> = [fpath.clone()]
         let changed = editor_sync_workspace(mut ed, hints.view_of(), SyncOptions { force_read_all: true })
         assert(!changed)
-        assert(ed.buffers[0u64].lines[0u64] == "alpha beta!")
+        assert(buffer_line_cached(ed.buffers[0u64], 0u64) == "alpha beta!")
         assert(ed.buffers[0u64].revision == rev_after_save + 1u64)
     }
 }
@@ -118,7 +118,7 @@ test "disk sync handles external deletion and recreation" {
         let removed_ch = editor_sync_workspace(mut ed, hints.view_of(), SyncOptions { refresh_tree: true })
         assert(removed_ch)
         assert(ed.buffers[0u64].disk_state == DiskState.Missing)
-        assert(ed.buffers[0u64].lines[0u64] == "still here")
+        assert(buffer_line_cached(ed.buffers[0u64], 0u64) == "still here")
         assert(ed.status_msg.contains("removed"))
 
         let repeat = editor_sync_workspace(mut ed, hints.view_of(), SyncOptions { refresh_tree: true })
@@ -127,7 +127,7 @@ test "disk sync handles external deletion and recreation" {
         write_file_str(fpath, "back again\n")
         let back_ch = editor_sync_workspace(mut ed, hints.view_of(), SyncOptions { refresh_tree: true })
         assert(back_ch)
-        assert(ed.buffers[0u64].lines[0u64] == "back again")
+        assert(buffer_line_cached(ed.buffers[0u64], 0u64) == "back again")
     }
 }
 
@@ -200,7 +200,7 @@ test "live watch updates tree and open buffer on disk changes" {
 
         let changed = editor_sync_workspace(mut ed, collected.view_of(), SyncOptions { refresh_tree: true })
         assert(changed)
-        assert(ed.buffers[0u64].lines[0u64] == "updated from disk")
+        assert(buffer_line_cached(ed.buffers[0u64], 0u64) == "updated from disk")
 
         let saw_b = false
         for i in 0u64..ed.tree.entries.len() {

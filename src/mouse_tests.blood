@@ -13,7 +13,7 @@ priv fn test_metrics() -> Metrics {
 priv fn cell_xy(ed: Editor, m: Metrics, split_idx: u64, vrow_off: u64, vcol: u64) -> (f32, f32) {
     let bounds = split_x_bounds(ed, m)
     let (sx, _) = bounds[split_idx]
-    let x = sx + text_gutter_x(m.cell_w) + vcol.to_f32() * m.cell_w + 2.0
+    let x = sx + text_gutter_x_cols(m.cell_w, NUM_GUTTER_COLS) + vcol.to_f32() * m.cell_w + 2.0
     let y = TEXT_PAD_TOP + vrow_off.to_f32() * m.cell_h + 4.0
     (x, y)
 }
@@ -172,13 +172,13 @@ test "mouse wheel inactive split cursor clamping and divider drag" {
         let changed = mouse_wheel(mut ed, m, mut ms, rx, ry, 1.0, false)
         assert(changed)
         assert(ed.active_split == 0u64)
-        assert(ed.splits[0u64].scroll_vrow == 0u64)
-        assert(ed.splits[1u64].scroll_vrow == 3u64)
+        assert(ed.splits[0u64].scroll.line == 0u64)
+        assert(ed.splits[1u64].scroll.line == 3u64)
         assert(ed.splits[1u64].cursor == Pos { line: 3u64, col: 1u64 })
 
         let changed_up = mouse_wheel(mut ed, m, mut ms, rx, ry, -1.0, false)
         assert(changed_up)
-        assert(ed.splits[1u64].scroll_vrow == 0u64)
+        assert(ed.splits[1u64].scroll.line == 0u64)
         assert(ed.splits[1u64].cursor == Pos { line: 3u64, col: 1u64 })
 
         ed.mode = .Visual { anchor: Pos { line: 0u64, col: 0u64 } }
@@ -227,7 +227,7 @@ test "mouse middle paste right popup_setpos and cmdline guard" {
         ed.clipboard_in = .Some("XYZ")
         let (x2, y0) = cell_xy(ed, m, 0u64, 0u64, 2u64)
         let _ = mouse_down(mut ed, m, mut ms, .Middle, ui.Mods {}, x2, y0, 100u64)
-        assert(ed.buffers[0u64].lines[0u64] == "seXYZcond line")
+        assert(buffer_line_cached(ed.buffers[0u64], 0u64) == "seXYZcond line")
 
         ed.mode = .Visual { anchor: Pos { line: 0u64, col: 0u64 } }
         ed.splits[0u64].cursor = Pos { line: 0u64, col: 4u64 }

@@ -253,10 +253,12 @@ pub fn main() -> u8 {
         if start_line is .Some(ln) {
             if editor_active_buffer_idx(ed) is .Some(bi) {
                 let target_line = if ln > 0u64 { ln - 1u64 } else { 0u64 }
-                let max_line = if ed.buffers[bi].lines.len() > 0u64 { ed.buffers[bi].lines.len() - 1u64 } else { 0u64 }
+                let total_l = buffer_line_count(ed.buffers[bi])
+                let max_line = if total_l > 0u64 { total_l - 1u64 } else { 0u64 }
                 let clamped_line = if target_line > max_line { max_line } else { target_line }
-                let col = first_non_blank_col(ed.buffers[bi].lines[clamped_line])
-                ed.splits[ed.active_split].cursor = clamp_pos(ed.buffers[bi], Pos { line: clamped_line, col }, false)
+                let line_txt = buffer_line(mut ed.buffers[bi], clamped_line)
+                let col = first_non_blank_col(line_txt)
+                ed.splits[ed.active_split].cursor = clamp_pos_io(mut ed.buffers[bi], Pos { line: clamped_line, col }, false)
             }
         }
         if open_config {
@@ -265,8 +267,8 @@ pub fn main() -> u8 {
 
         update_split_geometry(mut ed, metrics)
         editor_ensure_cursor_visible(mut ed)
-        editor_ensure_highlights(mut ed)
         editor_ensure_wraps(mut ed)
+        editor_ensure_highlights(mut ed)
         for ii in 0u64..ed.images.len() {
             sync_image_gpu(mut ed.images[ii], mut sh)
         }
@@ -581,8 +583,8 @@ pub fn main() -> u8 {
 
             if dirty {
                 update_split_geometry(mut app.ed, app.m)
-                editor_ensure_highlights(mut app.ed)
                 editor_ensure_wraps(mut app.ed)
+                editor_ensure_highlights(mut app.ed)
                 scene.invalidate()
                 let title_now = match editor_active_buffer_idx(app.ed) {
                     .Some(bi) => {

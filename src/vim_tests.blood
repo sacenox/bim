@@ -14,19 +14,19 @@ test "vim normal insert delete yank paste and undo" {
         send_ch(mut ed, 'X')
         handle_key(mut ed, ui.KeyIn.Escape, ui.Mods {}, .None)
         assert(ed.mode == Mode.Normal)
-        assert(ed.buffers[0u64].lines[0u64] == "Xalpha beta")
+        assert(buffer_line_cached(ed.buffers[0u64], 0u64) == "Xalpha beta")
 
         send_ch(mut ed, 'u')
-        assert(ed.buffers[0u64].lines[0u64] == "alpha beta")
+        assert(buffer_line_cached(ed.buffers[0u64], 0u64) == "alpha beta")
 
         send_ch(mut ed, 'd')
         send_ch(mut ed, 'd')
-        assert(ed.buffers[0u64].lines.len() == 1u64)
-        assert(ed.buffers[0u64].lines[0u64] == "gamma delta")
+        assert(buffer_line_count(ed.buffers[0u64]) == 1u64)
+        assert(buffer_line_cached(ed.buffers[0u64], 0u64) == "gamma delta")
 
         send_ch(mut ed, 'p')
-        assert(ed.buffers[0u64].lines.len() == 2u64)
-        assert(ed.buffers[0u64].lines[1u64] == "alpha beta")
+        assert(buffer_line_count(ed.buffers[0u64]) == 2u64)
+        assert(buffer_line_cached(ed.buffers[0u64], 1u64) == "alpha beta")
     }
 }
 
@@ -97,8 +97,8 @@ test "clipboard copy cut paste across modes and registers" {
 
         ed.clipboard_in = .Some("EXT")
         send_ch(mut ed, 'p')
-        assert(ed.buffers[0u64].lines.len() == 2u64)
-        assert(ed.buffers[0u64].lines[0u64] == "aEXTlpha beta")
+        assert(buffer_line_count(ed.buffers[0u64]) == 2u64)
+        assert(buffer_line_cached(ed.buffers[0u64], 0u64) == "aEXTlpha beta")
 
         ed.buffers[0u64] = buffer_from_text(BufferId { raw: 1u64 }, .None, "alpha beta\ngamma delta")
         ed.splits[0u64].cursor = Pos { line: 0u64, col: 0u64 }
@@ -106,7 +106,7 @@ test "clipboard copy cut paste across modes and registers" {
         ed.clipboard_in = .Some("NEW ")
         handle_key(mut ed, ui.KeyIn.Char { ch: 'v' }, cmd_m, .None)
         assert(ed.mode == Mode.Insert)
-        assert(ed.buffers[0u64].lines[0u64] == "NEW alpha beta")
+        assert(buffer_line_cached(ed.buffers[0u64], 0u64) == "NEW alpha beta")
         assert(ed.splits[0u64].cursor == Pos { line: 0u64, col: 4u64 })
         handle_key(mut ed, ui.KeyIn.Char { ch: 'c' }, cmd_m, .None)
         assert(ed.mode == Mode.Normal)
@@ -124,7 +124,7 @@ test "clipboard copy cut paste across modes and registers" {
         ed.clipboard_in = .Some("BETA")
         handle_key(mut ed, ui.KeyIn.Char { ch: 'v' }, cmd_m, .None)
         assert(ed.mode == Mode.Normal)
-        assert(ed.buffers[0u64].lines[0u64] == "NEW BETA beta")
+        assert(buffer_line_cached(ed.buffers[0u64], 0u64) == "NEW BETA beta")
 
         ed.mode = .Visual { anchor: Pos { line: 0u64, col: 0u64 } }
         ed.splits[0u64].cursor = Pos { line: 0u64, col: 3u64 }
@@ -132,7 +132,7 @@ test "clipboard copy cut paste across modes and registers" {
         handle_key(mut ed, ui.KeyIn.Char { ch: 'x' }, cmd_m, .None)
         assert(ed.mode == Mode.Insert)
         assert(ed.clipboard_out == .Some("NEW "))
-        assert(ed.buffers[0u64].lines[0u64] == "BETA beta")
+        assert(buffer_line_cached(ed.buffers[0u64], 0u64) == "BETA beta")
         handle_key(mut ed, ui.KeyIn.Escape, ui.Mods {}, .None)
 
         ed.splits[0u64].cursor = Pos { line: 1u64, col: 0u64 }
@@ -140,18 +140,18 @@ test "clipboard copy cut paste across modes and registers" {
         ed.clipboard_in = .Some("replaced\nline")
         send_ch(mut ed, 'p')
         assert(ed.mode == Mode.Normal)
-        assert(ed.buffers[0u64].lines.len() == 3u64)
-        assert(ed.buffers[0u64].lines[1u64] == "replaced")
-        assert(ed.buffers[0u64].lines[2u64] == "line")
+        assert(buffer_line_count(ed.buffers[0u64]) == 3u64)
+        assert(buffer_line_cached(ed.buffers[0u64], 1u64) == "replaced")
+        assert(buffer_line_cached(ed.buffers[0u64], 2u64) == "line")
 
         ed.splits[0u64].cursor = Pos { line: 0u64, col: 0u64 }
         handle_key(mut ed, ui.KeyIn.Char { ch: 'c' }, cmd_m, .None)
         assert(ed.clipboard_out == .Some("BETA beta"))
         handle_key(mut ed, ui.KeyIn.Char { ch: 'x' }, cmd_m, .None)
-        assert(ed.buffers[0u64].lines.len() == 2u64)
+        assert(buffer_line_count(ed.buffers[0u64]) == 2u64)
         handle_key(mut ed, ui.KeyIn.Char { ch: 'v' }, cmd_m, .None)
-        assert(ed.buffers[0u64].lines.len() == 3u64)
-        assert(ed.buffers[0u64].lines[1u64] == "BETA beta")
+        assert(buffer_line_count(ed.buffers[0u64]) == 3u64)
+        assert(buffer_line_cached(ed.buffers[0u64], 1u64) == "BETA beta")
 
         ed.search_query = ""
         ed.search_highlight = false

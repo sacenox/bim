@@ -1,22 +1,49 @@
 namespace bim
 
-pub struct BufferSnapshot {
-    pub lines: Vec<str>,
+pub struct UndoOp {
+    pub byte_start: u64,
+    pub old_bytes: Vec<u8>,
+    pub new_len: u64,
+}
+
+pub struct UndoGroup {
     pub cursor: Pos,
+    pub ops: Vec<UndoOp> = [],
 }
 
 pub struct Buffer {
     pub id: BufferId,
     pub path: Option<str>,
-    pub lines: Vec<str>,
+    pub store: TextStore,
     pub dirty: bool = false,
     pub filetype: str = "plain",
-    pub undo_stack: Vec<BufferSnapshot> = [],
-    pub redo_stack: Vec<BufferSnapshot> = [],
+    pub undo_stack: Vec<UndoGroup> = [],
+    pub redo_stack: Vec<UndoGroup> = [],
     pub revision: u64 = 1u64,
+    pub edit_min_line: u64 = std.u64.MAX,
     pub git_marks: Vec<GitMark> = [],
     pub git_counts: GitCounts = GitCounts {},
     pub disk_state: DiskState = .Untracked,
+}
+
+pub fn buffer_line_count(b: Buffer) -> u64 {
+    store_line_count(b.store)
+}
+
+pub fn buffer_byte_len(b: Buffer) -> u64 {
+    b.store.total_bytes
+}
+
+pub fn buffer_line_cached(b: Buffer, line: u64) -> str {
+    store_line_cached(b.store, line)
+}
+
+pub fn buffer_line(mut b: Buffer, line: u64) -> str needs { std.sys.Fs } {
+    store_line(mut b.store, line)
+}
+
+pub fn buffer_ensure_lines(mut b: Buffer, start_line: u64, end_line: u64) needs { std.sys.Fs } {
+    store_ensure_lines(mut b.store, start_line, end_line)
 }
 
 pub fn char_count(s: str) -> u64 {
@@ -85,7 +112,7 @@ pub fn char_at(s: str, char_idx: u64) -> Option<u32> {
     .Some(dec.c)
 }
 
-priv fn bytes_to_str_lossless(b: std.bytes.Bytes) -> str {
+pub fn bytes_to_str_lossless(b: std.bytes.Bytes) -> str {
     match try b.to_str() {
         .Ok(s) => s
         .Err(_) => ""
@@ -203,6 +230,33 @@ pub fn split_lines_preserve(text: str) -> Vec<str> {
     out
 }
 
+priv fn normalize_lf_bytes(text: str) -> Vec<u8> {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let c = text.byte(i)
+        if c == '\r' {
+            if i + 1u64 < n && text.byte(i + 1u64) == '\n' {
+                i += 1u64
+            }
+            out.push_byte('\n')
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn trim_trailing_newline_bytes(text: str) -> Vec<u8> {
+    let raw = normalize_lf_bytes(text)
+    if !raw.is_empty() && raw[raw.len() - 1u64] == '\n' {
+        let _ = raw.pop() catch { std.NotFound { .. } => 0u8 }
+    }
+    raw
+}
+
 pub fn lower_ascii(s: str) -> str {
     let b = std.bytes.Bytes.with_capacity(s.len())
     for i in 0u64..s.len() {
@@ -254,7 +308,7 @@ pub fn buffer_empty(id: BufferId) -> Buffer {
     Buffer {
         id,
         path: .None,
-        lines: [""],
+        store: store_empty(),
         dirty: false,
         filetype: "plain",
     }
@@ -265,47 +319,43 @@ pub fn buffer_from_text(id: BufferId, path: Option<str>, text: str) -> Buffer {
     Buffer {
         id,
         path: path.clone(),
-        lines: split_lines_preserve(text),
+        store: store_from_str(text),
         dirty: false,
         filetype: ft,
     }
 }
 
 pub fn buffer_open_file(id: BufferId, path: str) -> Buffer needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let raw = std.sys.Fs.read(path)?
-    let text = std.text.from_utf8_slice(raw.view_of())?
-    let b = buffer_from_text(id, .Some(path.clone()), text)
-    b.disk_state = disk_state_from_bytes(path, raw.view_of())
-    b
+    let (store, has_hash, hash) = store_open_file(path)?
+    let ft = detect_filetype(.Some(path.clone()))
+    let ds = disk_state_from_open(path, has_hash, hash)
+    Buffer {
+        id,
+        path: .Some(path.clone()),
+        store,
+        dirty: false,
+        filetype: ft,
+        disk_state: ds,
+    }
 }
 
 pub fn buffer_to_text(b: Buffer) -> str {
-    let out = std.bytes.Bytes.new()
-    let n = b.lines.len()
-    for i in 0u64..n {
-        out.push_str(b.lines[i])
-        out.push_byte('\n')
-    }
-    bytes_to_str_lossless(out)
+    store_to_text_cached(b.store)
 }
 
 pub fn buffer_save(mut b: Buffer) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
     let .Some(p) = b.path.clone() else { fail std.NotFound {} }
-    let text = buffer_to_text(b)
-    let raw = std.bytes.of_str(text)
-    std.sys.Fs.write_atomic(p, raw.view_of())?
+    let (has_hash, hash) = store_write_atomic(mut b.store, p)?
     b.dirty = false
-    b.disk_state = disk_state_from_bytes(p, raw.view_of())
+    b.disk_state = disk_state_from_open(p, has_hash, hash)
 }
 
 pub fn buffer_save_as(mut b: Buffer, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     b.path = .Some(path.clone())
     b.filetype = detect_filetype(.Some(path.clone()))
-    let text = buffer_to_text(b)
-    let raw = std.bytes.of_str(text)
-    std.sys.Fs.write_atomic(path, raw.view_of())?
+    let (has_hash, hash) = store_write_atomic(mut b.store, path)?
     b.dirty = false
-    b.disk_state = disk_state_from_bytes(path, raw.view_of())
+    b.disk_state = disk_state_from_open(path, has_hash, hash)
 }
 
 pub fn buffer_display_name(b: Buffer, cwd: str) -> str {
@@ -315,10 +365,11 @@ pub fn buffer_display_name(b: Buffer, cwd: str) -> str {
 }
 
 pub fn clamp_pos(b: Buffer, pos: Pos, insert_mode: bool) -> Pos {
-    if b.lines.is_empty() { return Pos {} }
-    let max_line = b.lines.len() - 1u64
+    let n = buffer_line_count(b)
+    if n == 0u64 { return Pos {} }
+    let max_line = n - 1u64
     let line = if pos.line > max_line { max_line } else { pos.line }
-    let len = char_count(b.lines[line])
+    let len = char_count(buffer_line_cached(b, line))
     let max_col = if insert_mode {
         len
     } else if len == 0u64 {
@@ -330,94 +381,111 @@ pub fn clamp_pos(b: Buffer, pos: Pos, insert_mode: bool) -> Pos {
     Pos { line, col }
 }
 
+pub fn clamp_pos_io(mut b: Buffer, pos: Pos, insert_mode: bool) -> Pos needs { std.sys.Fs } {
+    let n = buffer_line_count(b)
+    if n == 0u64 { return Pos {} }
+    let max_line = n - 1u64
+    let line = if pos.line > max_line { max_line } else { pos.line }
+    buffer_ensure_lines(mut b, line, line)
+    clamp_pos(b, pos, insert_mode)
+}
+
 pub fn push_undo(mut b: Buffer, cursor: Pos) {
     if b.undo_stack.len() >= 256u64 {
-        let trimmed: Vec<BufferSnapshot> = []
+        let trimmed: Vec<UndoGroup> = []
         for i in 1u64..b.undo_stack.len() {
             trimmed.push(b.undo_stack[i].clone())
         }
         b.undo_stack = trimmed
     }
-    b.undo_stack.push(BufferSnapshot {
-        lines: b.lines.clone(),
-        cursor,
-    })
+    b.undo_stack.push(UndoGroup { cursor })
     b.redo_stack.clear()
 }
 
-pub fn buffer_undo(mut b: Buffer, cursor: Pos) -> Option<Pos> {
+priv fn mark_edited(mut b: Buffer, edit_line: u64) {
+    b.dirty = true
+    b.revision += 1u64
+    if edit_line < b.edit_min_line {
+        b.edit_min_line = edit_line
+    }
+}
+
+pub fn buffer_splice_bytes(mut b: Buffer, byte_start: u64, byte_end: u64, replacement: [u8], edit_line: u64) needs { std.sys.Fs } {
+    let deleted = store_replace_range(mut b.store, byte_start, byte_end, replacement)
+    let ulen = b.undo_stack.len()
+    if ulen > 0u64 {
+        b.undo_stack[ulen - 1u64].ops.push(UndoOp {
+            byte_start,
+            old_bytes: deleted,
+            new_len: replacement.len(),
+        })
+    }
+    mark_edited(mut b, edit_line)
+}
+
+pub fn buffer_undo(mut b: Buffer, cursor: Pos) -> Option<Pos> needs { std.sys.Fs } {
     if b.undo_stack.is_empty() { return .None }
-    let snap = b.undo_stack.pop() catch { std.NotFound { .. } => return .None }
-    b.redo_stack.push(BufferSnapshot {
-        lines: b.lines.clone(),
-        cursor,
-    })
-    b.lines = snap.lines
-    b.dirty = true
-    b.revision += 1u64
-    .Some(clamp_pos(b, snap.cursor, false))
+    let group = b.undo_stack.pop() catch { std.NotFound { .. } => return .None }
+    let redo_ops: Vec<UndoOp> = Vec.with_capacity<UndoOp>(group.ops.len())
+    let min_byte = std.u64.MAX
+    let i = group.ops.len()
+    while i > 0u64 {
+        i -= 1u64
+        let op = group.ops[i].clone()
+        if op.byte_start < min_byte { min_byte = op.byte_start }
+        let cur_bytes = store_replace_range(mut b.store, op.byte_start, op.byte_start + op.new_len, op.old_bytes.view_of())
+        redo_ops.push(UndoOp {
+            byte_start: op.byte_start,
+            old_bytes: cur_bytes,
+            new_len: op.old_bytes.len(),
+        })
+    }
+    b.redo_stack.push(UndoGroup { cursor, ops: redo_ops })
+    let edit_line = if min_byte == std.u64.MAX { 0u64 } else { store_line_of_byte(mut b.store, min_byte) }
+    mark_edited(mut b, edit_line)
+    .Some(clamp_pos_io(mut b, group.cursor, false))
 }
 
-pub fn buffer_redo(mut b: Buffer, cursor: Pos) -> Option<Pos> {
+pub fn buffer_redo(mut b: Buffer, cursor: Pos) -> Option<Pos> needs { std.sys.Fs } {
     if b.redo_stack.is_empty() { return .None }
-    let snap = b.redo_stack.pop() catch { std.NotFound { .. } => return .None }
-    b.undo_stack.push(BufferSnapshot {
-        lines: b.lines.clone(),
-        cursor,
-    })
-    b.lines = snap.lines
-    b.dirty = true
-    b.revision += 1u64
-    .Some(clamp_pos(b, snap.cursor, false))
+    let group = b.redo_stack.pop() catch { std.NotFound { .. } => return .None }
+    let undo_ops: Vec<UndoOp> = Vec.with_capacity<UndoOp>(group.ops.len())
+    let min_byte = std.u64.MAX
+    let i = group.ops.len()
+    while i > 0u64 {
+        i -= 1u64
+        let op = group.ops[i].clone()
+        if op.byte_start < min_byte { min_byte = op.byte_start }
+        let cur_bytes = store_replace_range(mut b.store, op.byte_start, op.byte_start + op.new_len, op.old_bytes.view_of())
+        undo_ops.push(UndoOp {
+            byte_start: op.byte_start,
+            old_bytes: cur_bytes,
+            new_len: op.old_bytes.len(),
+        })
+    }
+    b.undo_stack.push(UndoGroup { cursor, ops: undo_ops })
+    let edit_line = if min_byte == std.u64.MAX { 0u64 } else { store_line_of_byte(mut b.store, min_byte) }
+    mark_edited(mut b, edit_line)
+    .Some(clamp_pos_io(mut b, group.cursor, false))
 }
 
-priv fn mark_edited(mut b: Buffer) {
-    b.dirty = true
-    b.revision += 1u64
-}
-
-pub fn insert_str(mut b: Buffer, pos: Pos, text: str) -> Pos {
-    let p = clamp_pos(b, pos, true)
-    let cur = b.lines[p.line].clone()
+pub fn insert_str(mut b: Buffer, pos: Pos, text: str) -> Pos needs { std.sys.Fs } {
+    let p = clamp_pos_io(mut b, pos, true)
+    let cur = buffer_line(mut b, p.line)
+    let lb = store_line_bounds(mut b.store, p.line)
     let split_b = byte_of_char(cur, p.col)
-    let left = ""
-    left.push(cur[0u64..split_b])
-    let right = ""
-    right.push(cur[split_b..cur.len()])
+    let at = lb.start + split_b
+    let ins = normalize_lf_bytes(text)
     let parts = split_inline_lines(text)
+    buffer_splice_bytes(mut b, at, at, ins.view_of(), p.line)
     if parts.len() == 1u64 {
-        let added_chars = char_count(parts[0u64])
-        let merged = left
-        merged.push(parts[0u64])
-        merged.push(right)
-        b.lines[p.line] = merged
-        mark_edited(mut b)
-        return Pos { line: p.line, col: p.col + added_chars }
-    }
-    let next_lines: Vec<str> = []
-    for i in 0u64..p.line {
-        next_lines.push(b.lines[i].clone())
-    }
-    let first = left
-    first.push(parts[0u64])
-    next_lines.push(first)
-    for k in 1u64..(parts.len() - 1u64) {
-        next_lines.push(parts[k].clone())
+        return Pos { line: p.line, col: p.col + char_count(parts[0u64]) }
     }
     let last_part = parts[parts.len() - 1u64].clone()
-    let end_col = char_count(last_part)
-    let last_line = last_part
-    last_line.push(right)
-    next_lines.push(last_line)
-    for i in (p.line + 1u64)..b.lines.len() {
-        next_lines.push(b.lines[i].clone())
-    }
-    b.lines = next_lines
-    mark_edited(mut b)
-    Pos { line: p.line + parts.len() - 1u64, col: end_col }
+    Pos { line: p.line + parts.len() - 1u64, col: char_count(last_part) }
 }
 
-pub fn insert_char(mut b: Buffer, pos: Pos, ch: u32) -> Pos {
+pub fn insert_char(mut b: Buffer, pos: Pos, ch: u32) -> Pos needs { std.sys.Fs } {
     insert_str(mut b, pos, encode_char(ch))
 }
 
@@ -437,134 +505,108 @@ pub fn repeat_spaces(count: u64) -> str {
     bytes_to_str_lossless(b)
 }
 
-pub fn insert_newline_autoindent(mut b: Buffer, pos: Pos) -> Pos {
-    let p = clamp_pos(b, pos, true)
-    let cur = b.lines[p.line].clone()
+pub fn insert_newline_autoindent(mut b: Buffer, pos: Pos) -> Pos needs { std.sys.Fs } {
+    let p = clamp_pos_io(mut b, pos, true)
+    let cur = buffer_line(mut b, p.line)
     let indent = leading_spaces(cur)
     let use_indent = if indent > p.col { p.col } else { indent }
-    let split_b = byte_of_char(cur, p.col)
-    let left = ""
-    left.push(cur[0u64..split_b])
-    let right = repeat_spaces(use_indent)
-    right.push(cur[split_b..cur.len()])
-    let next_lines: Vec<str> = []
-    for i in 0u64..p.line {
-        next_lines.push(b.lines[i].clone())
-    }
-    next_lines.push(left)
-    next_lines.push(right)
-    for i in (p.line + 1u64)..b.lines.len() {
-        next_lines.push(b.lines[i].clone())
-    }
-    b.lines = next_lines
-    mark_edited(mut b)
+    let lb = store_line_bounds(mut b.store, p.line)
+    let at = lb.start + byte_of_char(cur, p.col)
+    let ins = std.bytes.Bytes.with_capacity(use_indent + 1u64)
+    ins.push_byte('\n')
+    for _ in 0u64..use_indent { ins.push_byte(' ') }
+    buffer_splice_bytes(mut b, at, at, ins.view_of(), p.line)
     Pos { line: p.line + 1u64, col: use_indent }
 }
 
-pub fn backspace(mut b: Buffer, pos: Pos) -> Pos {
-    let p = clamp_pos(b, pos, true)
+pub fn backspace(mut b: Buffer, pos: Pos) -> Pos needs { std.sys.Fs } {
+    let p = clamp_pos_io(mut b, pos, true)
     if p.col > 0u64 {
-        let cur = b.lines[p.line].clone()
+        let cur = buffer_line(mut b, p.line)
+        let lb = store_line_bounds(mut b.store, p.line)
         let b0 = byte_of_char(cur, p.col - 1u64)
         let b1 = byte_of_char(cur, p.col)
-        let out = ""
-        out.push(cur[0u64..b0])
-        out.push(cur[b1..cur.len()])
-        b.lines[p.line] = out
-        mark_edited(mut b)
+        let empty: Vec<u8> = []
+        buffer_splice_bytes(mut b, lb.start + b0, lb.start + b1, empty.view_of(), p.line)
         return Pos { line: p.line, col: p.col - 1u64 }
     }
     if p.line == 0u64 { return p }
-    let prev = b.lines[p.line - 1u64].clone()
+    let prev = buffer_line(mut b, p.line - 1u64)
     let join_col = char_count(prev)
-    let merged = prev
-    merged.push(b.lines[p.line])
-    let next_lines: Vec<str> = []
-    for i in 0u64..(p.line - 1u64) {
-        next_lines.push(b.lines[i].clone())
-    }
-    next_lines.push(merged)
-    for i in (p.line + 1u64)..b.lines.len() {
-        next_lines.push(b.lines[i].clone())
-    }
-    b.lines = next_lines
-    mark_edited(mut b)
+    let prev_lb = store_line_bounds(mut b.store, p.line - 1u64)
+    let empty: Vec<u8> = []
+    buffer_splice_bytes(mut b, prev_lb.content_end, prev_lb.full_end, empty.view_of(), p.line - 1u64)
     Pos { line: p.line - 1u64, col: join_col }
 }
 
-pub fn delete_char_at(mut b: Buffer, pos: Pos) -> (str, Pos) {
-    let p = clamp_pos(b, pos, false)
-    let cur = b.lines[p.line].clone()
+pub fn delete_char_at(mut b: Buffer, pos: Pos) -> (str, Pos) needs { std.sys.Fs } {
+    let p = clamp_pos_io(mut b, pos, false)
+    let cur = buffer_line(mut b, p.line)
     let len = char_count(cur)
     if len == 0u64 { return ("", p) }
+    let lb = store_line_bounds(mut b.store, p.line)
     let b0 = byte_of_char(cur, p.col)
     let b1 = byte_of_char(cur, p.col + 1u64)
     let removed = ""
     removed.push(cur[b0..b1])
-    let out = ""
-    out.push(cur[0u64..b0])
-    out.push(cur[b1..cur.len()])
-    b.lines[p.line] = out
-    mark_edited(mut b)
-    (removed, clamp_pos(b, p, false))
+    let empty: Vec<u8> = []
+    buffer_splice_bytes(mut b, lb.start + b0, lb.start + b1, empty.view_of(), p.line)
+    (removed, clamp_pos_io(mut b, p, false))
 }
 
-pub fn replace_char_at(mut b: Buffer, pos: Pos, ch: u32) -> Pos {
-    let p = clamp_pos(b, pos, false)
-    let cur = b.lines[p.line].clone()
+pub fn replace_char_at(mut b: Buffer, pos: Pos, ch: u32) -> Pos needs { std.sys.Fs } {
+    let p = clamp_pos_io(mut b, pos, false)
+    let cur = buffer_line(mut b, p.line)
     let len = char_count(cur)
     if len == 0u64 { return p }
+    let lb = store_line_bounds(mut b.store, p.line)
     let b0 = byte_of_char(cur, p.col)
     let b1 = byte_of_char(cur, p.col + 1u64)
-    let out = ""
-    out.push(cur[0u64..b0])
-    out.push(encode_char(ch))
-    out.push(cur[b1..cur.len()])
-    b.lines[p.line] = out
-    mark_edited(mut b)
+    let rep = std.bytes.of_str(encode_char(ch))
+    buffer_splice_bytes(mut b, lb.start + b0, lb.start + b1, rep.view_of(), p.line)
     p
 }
 
-pub fn delete_lines(mut b: Buffer, l0: u64, l1: u64) -> (str, Pos) {
-    let n = b.lines.len()
-    if n == 0u64 { return ("", Pos {}) }
-    let start = if l0 >= n { n - 1u64 } else { l0 }
-    let end = if l1 >= n { n - 1u64 } else { l1 }
-    let lo = if start <= end { start } else { end }
-    let hi = if start <= end { end } else { start }
-    let yanked = std.bytes.Bytes.new()
-    for i in lo..=hi {
-        yanked.push_str(b.lines[i])
-        if i < hi { yanked.push_byte('\n') }
-    }
-    let next_lines: Vec<str> = []
-    for i in 0u64..n {
-        if i < lo || i > hi {
-            next_lines.push(b.lines[i].clone())
-        }
-    }
-    if next_lines.is_empty() {
-        next_lines.push("")
-    }
-    b.lines = next_lines
-    mark_edited(mut b)
-    let target_line = if lo >= b.lines.len() { b.lines.len() - 1u64 } else { lo }
-    let text = bytes_to_str_lossless(yanked)
-    (text, Pos { line: target_line, col: first_non_blank(b.lines[target_line]) })
-}
-
-pub fn extract_lines(b: Buffer, l0: u64, l1: u64) -> str {
-    let n = b.lines.len()
+pub fn extract_lines(mut b: Buffer, l0: u64, l1: u64) -> str needs { std.sys.Fs } {
+    let n = buffer_line_count(b)
     if n == 0u64 { return "" }
     let lo = if l0 <= l1 { l0 } else { l1 }
     let hi0 = if l0 <= l1 { l1 } else { l0 }
     let hi = if hi0 >= n { n - 1u64 } else { hi0 }
     let out = std.bytes.Bytes.new()
     for i in lo..=hi {
-        out.push_str(b.lines[i])
+        out.push_str(buffer_line(mut b, i))
         if i < hi { out.push_byte('\n') }
     }
     bytes_to_str_lossless(out)
+}
+
+pub fn delete_lines(mut b: Buffer, l0: u64, l1: u64) -> (str, Pos) needs { std.sys.Fs } {
+    let n = buffer_line_count(b)
+    if n == 0u64 { return ("", Pos {}) }
+    let start = if l0 >= n { n - 1u64 } else { l0 }
+    let end = if l1 >= n { n - 1u64 } else { l1 }
+    let lo = if start <= end { start } else { end }
+    let hi = if start <= end { end } else { start }
+    let yanked = extract_lines(mut b, lo, hi)
+    let lb0 = store_line_bounds(mut b.store, lo)
+    let lb1 = store_line_bounds(mut b.store, hi)
+    let del_start = lb0.start
+    let del_end = lb1.full_end
+    if lo == 0u64 && hi + 1u64 == n {
+        del_start = 0u64
+        del_end = b.store.total_bytes
+    } else if hi + 1u64 == n && lo > 0u64 && !b.store.ends_with_nl {
+        let prev_lb = store_line_bounds(mut b.store, lo - 1u64)
+        del_start = prev_lb.content_end
+        del_end = lb1.full_end
+    }
+    let empty: Vec<u8> = []
+    buffer_splice_bytes(mut b, del_start, del_end, empty.view_of(), if lo > 0u64 { lo - 1u64 } else { 0u64 })
+    let new_n = buffer_line_count(b)
+    let target_line = if lo >= new_n { new_n - 1u64 } else { lo }
+    let target_text = buffer_line(mut b, target_line)
+    (yanked, Pos { line: target_line, col: first_non_blank(target_text) })
 }
 
 pub fn order_pos(a: Pos, b: Pos) -> (Pos, Pos) {
@@ -575,191 +617,152 @@ pub fn order_pos(a: Pos, b: Pos) -> (Pos, Pos) {
     }
 }
 
-pub fn extract_range(b: Buffer, a: Pos, c: Pos, inclusive: bool) -> str {
+pub fn extract_range(mut b: Buffer, a: Pos, c: Pos, inclusive: bool) -> str needs { std.sys.Fs } {
     let (p0, p1) = order_pos(a, c)
     if p0.line == p1.line {
-        let line = b.lines[p0.line].clone()
+        let line = buffer_line(mut b, p0.line)
         let end_c = if inclusive { p1.col + 1u64 } else { p1.col }
         return slice_chars(line, p0.col, end_c)
     }
     let out = std.bytes.Bytes.new()
-    let first = b.lines[p0.line].clone()
+    let first = buffer_line(mut b, p0.line)
     let b0 = byte_of_char(first, p0.col)
     out.push_str(first[b0..first.len()])
     out.push_byte('\n')
     for i in (p0.line + 1u64)..p1.line {
-        out.push_str(b.lines[i])
+        out.push_str(buffer_line(mut b, i))
         out.push_byte('\n')
     }
-    let last = b.lines[p1.line].clone()
+    let last = buffer_line(mut b, p1.line)
     let end_c = if inclusive { p1.col + 1u64 } else { p1.col }
     let b1 = byte_of_char(last, end_c)
     out.push_str(last[0u64..b1])
     bytes_to_str_lossless(out)
 }
 
-pub fn delete_range(mut b: Buffer, a: Pos, c: Pos, inclusive: bool) -> (str, Pos) {
+pub fn delete_range(mut b: Buffer, a: Pos, c: Pos, inclusive: bool) -> (str, Pos) needs { std.sys.Fs } {
     let (p0, p1) = order_pos(a, c)
-    let yanked = extract_range(b, p0, p1, inclusive)
-    if p0.line == p1.line {
-        let cur = b.lines[p0.line].clone()
-        let b0 = byte_of_char(cur, p0.col)
-        let end_c = if inclusive { p1.col + 1u64 } else { p1.col }
-        let b1 = byte_of_char(cur, end_c)
-        let merged = ""
-        merged.push(cur[0u64..b0])
-        merged.push(cur[b1..cur.len()])
-        b.lines[p0.line] = merged
-        mark_edited(mut b)
-        return (yanked, clamp_pos(b, p0, false))
-    }
-    let first = b.lines[p0.line].clone()
-    let last = b.lines[p1.line].clone()
-    let b0 = byte_of_char(first, p0.col)
+    let yanked = extract_range(mut b, p0, p1, inclusive)
+    let first = buffer_line(mut b, p0.line)
+    let lb0 = store_line_bounds(mut b.store, p0.line)
+    let b0 = lb0.start + byte_of_char(first, p0.col)
+    let last = if p1.line == p0.line { first } else { buffer_line(mut b, p1.line) }
+    let lb1 = if p1.line == p0.line { lb0 } else { store_line_bounds(mut b.store, p1.line) }
     let end_c = if inclusive { p1.col + 1u64 } else { p1.col }
-    let b1 = byte_of_char(last, end_c)
-    let merged = ""
-    merged.push(first[0u64..b0])
-    merged.push(last[b1..last.len()])
-    let next_lines: Vec<str> = []
-    for i in 0u64..p0.line {
-        next_lines.push(b.lines[i].clone())
-    }
-    next_lines.push(merged)
-    for i in (p1.line + 1u64)..b.lines.len() {
-        next_lines.push(b.lines[i].clone())
-    }
-    if next_lines.is_empty() { next_lines.push("") }
-    b.lines = next_lines
-    mark_edited(mut b)
-    (yanked, clamp_pos(b, p0, false))
+    let b1 = lb1.start + byte_of_char(last, end_c)
+    let empty: Vec<u8> = []
+    buffer_splice_bytes(mut b, b0, b1, empty.view_of(), p0.line)
+    (yanked, clamp_pos_io(mut b, p0, false))
 }
 
-pub fn replace_lines(mut b: Buffer, l0: u64, l1: u64, text: str) -> Pos {
-    let n = b.lines.len()
-    if n == 0u64 {
-        b.lines = split_lines_preserve(text)
-        mark_edited(mut b)
-        return Pos { line: 0u64, col: first_non_blank(b.lines[0u64]) }
+pub fn replace_lines(mut b: Buffer, l0: u64, l1: u64, text: str) -> Pos needs { std.sys.Fs } {
+    let n = buffer_line_count(b)
+    let rep = trim_trailing_newline_bytes(text)
+    if n == 0u64 || b.store.total_bytes == 0u64 {
+        buffer_splice_bytes(mut b, 0u64, b.store.total_bytes, rep.view_of(), 0u64)
+        let l = buffer_line(mut b, 0u64)
+        return Pos { line: 0u64, col: first_non_blank(l) }
     }
     let start = if l0 >= n { n - 1u64 } else { l0 }
     let end = if l1 >= n { n - 1u64 } else { l1 }
     let lo = if start <= end { start } else { end }
     let hi = if start <= end { end } else { start }
-    let parts = split_lines_preserve(text)
-    let next_lines: Vec<str> = []
-    for i in 0u64..lo {
-        next_lines.push(b.lines[i].clone())
-    }
-    for k in 0u64..parts.len() {
-        next_lines.push(parts[k].clone())
-    }
-    for i in (hi + 1u64)..n {
-        next_lines.push(b.lines[i].clone())
-    }
-    if next_lines.is_empty() {
-        next_lines.push("")
-    }
-    b.lines = next_lines
-    mark_edited(mut b)
-    Pos { line: lo, col: first_non_blank(b.lines[lo]) }
+    let lb0 = store_line_bounds(mut b.store, lo)
+    let lb1 = store_line_bounds(mut b.store, hi)
+    buffer_splice_bytes(mut b, lb0.start, lb1.content_end, rep.view_of(), lo)
+    let l = buffer_line(mut b, lo)
+    Pos { line: lo, col: first_non_blank(l) }
 }
 
-pub fn insert_lines_after(mut b: Buffer, line: u64, text: str) -> Pos {
-    let parts = split_lines_preserve(text)
-    let next_lines: Vec<str> = []
-    let at = if line >= b.lines.len() { b.lines.len() - 1u64 } else { line }
-    for i in 0u64..=at {
-        next_lines.push(b.lines[i].clone())
-    }
-    for k in 0u64..parts.len() {
-        next_lines.push(parts[k].clone())
-    }
-    for i in (at + 1u64)..b.lines.len() {
-        next_lines.push(b.lines[i].clone())
-    }
-    b.lines = next_lines
-    mark_edited(mut b)
-    Pos { line: at + 1u64, col: first_non_blank(b.lines[at + 1u64]) }
+pub fn insert_lines_after(mut b: Buffer, line: u64, text: str) -> Pos needs { std.sys.Fs } {
+    let n = buffer_line_count(b)
+    let at = if line >= n { n - 1u64 } else { line }
+    let lb = store_line_bounds(mut b.store, at)
+    let body = trim_trailing_newline_bytes(text)
+    let ins = std.bytes.Bytes.with_capacity(body.len() + 1u64)
+    ins.push_byte('\n')
+    ins.push_bytes(body.view_of())
+    buffer_splice_bytes(mut b, lb.content_end, lb.content_end, ins.view_of(), at)
+    let target = at + 1u64
+    let l = buffer_line(mut b, target)
+    Pos { line: target, col: first_non_blank(l) }
 }
 
-pub fn insert_lines_before(mut b: Buffer, line: u64, text: str) -> Pos {
-    let parts = split_lines_preserve(text)
-    let next_lines: Vec<str> = []
-    let at = if line >= b.lines.len() { b.lines.len() - 1u64 } else { line }
-    for i in 0u64..at {
-        next_lines.push(b.lines[i].clone())
+pub fn insert_lines_before(mut b: Buffer, line: u64, text: str) -> Pos needs { std.sys.Fs } {
+    let n = buffer_line_count(b)
+    let at = if line >= n { n - 1u64 } else { line }
+    let lb = store_line_bounds(mut b.store, at)
+    let body = trim_trailing_newline_bytes(text)
+    let ins = std.bytes.Bytes.with_capacity(body.len() + 1u64)
+    ins.push_bytes(body.view_of())
+    if b.store.total_bytes > 0u64 {
+        ins.push_byte('\n')
     }
-    for k in 0u64..parts.len() {
-        next_lines.push(parts[k].clone())
-    }
-    for i in at..b.lines.len() {
-        next_lines.push(b.lines[i].clone())
-    }
-    b.lines = next_lines
-    mark_edited(mut b)
-    Pos { line: at, col: first_non_blank(b.lines[at]) }
+    buffer_splice_bytes(mut b, lb.start, lb.start, ins.view_of(), at)
+    let l = buffer_line(mut b, at)
+    Pos { line: at, col: first_non_blank(l) }
 }
 
-pub fn indent_lines(mut b: Buffer, l0: u64, l1: u64, tab_w: u64) {
-    let n = b.lines.len()
+pub fn indent_lines(mut b: Buffer, l0: u64, l1: u64, tab_w: u64) needs { std.sys.Fs } {
+    let n = buffer_line_count(b)
     if n == 0u64 { return }
     let lo = if l0 <= l1 { l0 } else { l1 }
     let hi0 = if l0 <= l1 { l1 } else { l0 }
     let hi = if hi0 >= n { n - 1u64 } else { hi0 }
     let pad = repeat_spaces(tab_w)
+    let out = std.bytes.Bytes.new()
     for i in lo..=hi {
-        if !b.lines[i].is_empty() {
-            let s = pad.clone()
-            s.push(b.lines[i])
-            b.lines[i] = s
+        let cur = buffer_line(mut b, i)
+        if !cur.is_empty() {
+            out.push_str(pad)
+            out.push_str(cur)
         }
+        if i < hi { out.push_byte('\n') }
     }
-    mark_edited(mut b)
+    let lb0 = store_line_bounds(mut b.store, lo)
+    let lb1 = store_line_bounds(mut b.store, hi)
+    buffer_splice_bytes(mut b, lb0.start, lb1.content_end, out.view_of(), lo)
 }
 
-pub fn dedent_lines(mut b: Buffer, l0: u64, l1: u64, tab_w: u64) {
-    let n = b.lines.len()
+pub fn dedent_lines(mut b: Buffer, l0: u64, l1: u64, tab_w: u64) needs { std.sys.Fs } {
+    let n = buffer_line_count(b)
     if n == 0u64 { return }
     let lo = if l0 <= l1 { l0 } else { l1 }
     let hi0 = if l0 <= l1 { l1 } else { l0 }
     let hi = if hi0 >= n { n - 1u64 } else { hi0 }
+    let out = std.bytes.Bytes.new()
     for i in lo..=hi {
-        let cur = b.lines[i].clone()
+        let cur = buffer_line(mut b, i)
         let cut = 0u64
         while cut < tab_w && cut < cur.len() && cur.byte(cut) == ' ' {
             cut += 1u64
         }
-        if cut > 0u64 {
-            let trimmed = ""
-            trimmed.push(cur[cut..cur.len()])
-            b.lines[i] = trimmed
+        if cut < cur.len() {
+            out.push_str(cur[cut..cur.len()])
         }
+        if i < hi { out.push_byte('\n') }
     }
-    mark_edited(mut b)
+    let lb0 = store_line_bounds(mut b.store, lo)
+    let lb1 = store_line_bounds(mut b.store, hi)
+    buffer_splice_bytes(mut b, lb0.start, lb1.content_end, out.view_of(), lo)
 }
 
-pub fn join_line(mut b: Buffer, line: u64) -> Pos {
-    if line + 1u64 >= b.lines.len() { return Pos { line, col: 0u64 } }
-    let cur = b.lines[line].clone()
-    let next = b.lines[line + 1u64].trim()
+pub fn join_line(mut b: Buffer, line: u64) -> Pos needs { std.sys.Fs } {
+    let n = buffer_line_count(b)
+    if line + 1u64 >= n { return Pos { line, col: 0u64 } }
+    let cur = buffer_line(mut b, line)
+    let next = buffer_line(mut b, line + 1u64).trim()
     let join_col = char_count(cur)
-    let merged = cur
-    if !merged.is_empty() && !next.is_empty() {
-        merged.push(" ")
+    let lb0 = store_line_bounds(mut b.store, line)
+    let lb1 = store_line_bounds(mut b.store, line + 1u64)
+    let out = std.bytes.Bytes.with_capacity(cur.len() + next.len() + 1u64)
+    out.push_str(cur)
+    if !cur.is_empty() && !next.is_empty() {
+        out.push_byte(' ')
     }
-    merged.push(next)
-    let next_lines: Vec<str> = []
-    for i in 0u64..line {
-        next_lines.push(b.lines[i].clone())
-    }
-    next_lines.push(merged)
-    for i in (line + 2u64)..b.lines.len() {
-        next_lines.push(b.lines[i].clone())
-    }
-    b.lines = next_lines
-    mark_edited(mut b)
-    clamp_pos(b, Pos { line, col: join_col }, false)
+    out.push_str(next)
+    buffer_splice_bytes(mut b, lb0.start, lb1.content_end, out.view_of(), line)
+    clamp_pos_io(mut b, Pos { line, col: join_col }, false)
 }
 
 pub fn first_non_blank(line: str) -> u64 {
@@ -789,7 +792,7 @@ priv fn char_class(ch: u32) -> u8 {
 pub fn word_forward(b: Buffer, pos: Pos) -> Pos {
     let line = pos.line
     let col = pos.col
-    let cur = b.lines[line].clone()
+    let cur = buffer_line_cached(b, line)
     let len = char_count(cur)
     if col < len {
         let cls = match char_at(cur, col) {
@@ -813,9 +816,9 @@ pub fn word_forward(b: Buffer, pos: Pos) -> Pos {
             col += 1u64
         }
     }
-    if line + 1u64 < b.lines.len() {
+    if line + 1u64 < buffer_line_count(b) {
         let nl = line + 1u64
-        return Pos { line: nl, col: first_non_blank(b.lines[nl]) }
+        return Pos { line: nl, col: first_non_blank(buffer_line_cached(b, nl)) }
     }
     clamp_pos(b, Pos { line, col: len }, false)
 }
@@ -826,14 +829,14 @@ pub fn word_backward(b: Buffer, pos: Pos) -> Pos {
     if col == 0u64 {
         if line == 0u64 { return Pos {} }
         line -= 1u64
-        let prev = b.lines[line].clone()
+        let prev = buffer_line_cached(b, line)
         let len = char_count(prev)
         if len == 0u64 { return Pos { line, col: 0u64 } }
         col = len - 1u64
     } else {
         col -= 1u64
     }
-    let cur = b.lines[line].clone()
+    let cur = buffer_line_cached(b, line)
     while col > 0u64 {
         let c = match char_at(cur, col) {
             .Some(ch) => char_class(ch)
@@ -860,14 +863,14 @@ pub fn word_backward(b: Buffer, pos: Pos) -> Pos {
 pub fn word_end(b: Buffer, pos: Pos) -> Pos {
     let line = pos.line
     let col = pos.col
-    let cur = b.lines[line].clone()
+    let cur = buffer_line_cached(b, line)
     let len = char_count(cur)
     if col + 1u64 >= len {
-        if line + 1u64 >= b.lines.len() {
+        if line + 1u64 >= buffer_line_count(b) {
             return clamp_pos(b, Pos { line, col: len }, false)
         }
         line += 1u64
-        cur = b.lines[line].clone()
+        cur = buffer_line_cached(b, line)
         len = char_count(cur)
         col = 0u64
     } else {
@@ -899,7 +902,7 @@ pub fn word_end(b: Buffer, pos: Pos) -> Pos {
 
 pub fn word_under_cursor(b: Buffer, pos: Pos) -> str {
     let p = clamp_pos(b, pos, false)
-    let cur = b.lines[p.line].clone()
+    let cur = buffer_line_cached(b, p.line)
     let len = char_count(cur)
     if len == 0u64 { return "" }
     let .Some(ch) = char_at(cur, p.col) else { return "" }
@@ -960,7 +963,7 @@ pub fn find_char_in_line(line: str, col: u64, spec: CharFind) -> Option<u64> {
 
 pub fn match_bracket(b: Buffer, pos: Pos) -> Option<Pos> {
     let p = clamp_pos(b, pos, false)
-    let .Some(ch) = char_at(b.lines[p.line], p.col) else { return .None }
+    let .Some(ch) = char_at(buffer_line_cached(b, p.line), p.col) else { return .None }
     let open: u32 = 0u32
     let close: u32 = 0u32
     let forward = true
@@ -992,11 +995,14 @@ pub fn match_bracket(b: Buffer, pos: Pos) -> Option<Pos> {
         return .None
     }
     let depth = 0u64
+    let n = buffer_line_count(b)
+    let limit = 4096u64
+    let scanned = 0u64
     if forward {
         let l = p.line
         let c = p.col
-        while l < b.lines.len() {
-            let line = b.lines[l].clone()
+        while l < n && scanned < limit {
+            let line = buffer_line_cached(b, l)
             let len = char_count(line)
             while c < len {
                 if char_at(line, c) is .Some(k) {
@@ -1010,13 +1016,14 @@ pub fn match_bracket(b: Buffer, pos: Pos) -> Option<Pos> {
             }
             l += 1u64
             c = 0u64
+            scanned += 1u64
         }
         return .None
     }
     let l = p.line
     let c = p.col
-    loop {
-        let line = b.lines[l].clone()
+    while scanned < limit {
+        let line = buffer_line_cached(b, l)
         loop {
             if char_at(line, c) is .Some(k) {
                 if k == open { depth += 1u64 }
@@ -1030,32 +1037,33 @@ pub fn match_bracket(b: Buffer, pos: Pos) -> Option<Pos> {
         }
         if l == 0u64 { break }
         l -= 1u64
-        let prev_len = char_count(b.lines[l])
+        let prev_len = char_count(buffer_line_cached(b, l))
         c = if prev_len == 0u64 { 0u64 } else { prev_len - 1u64 }
+        scanned += 1u64
     }
     .None
 }
 
-pub fn paragraph_prev(b: Buffer, line: u64) -> u64 {
+pub fn paragraph_prev(mut b: Buffer, line: u64) -> u64 needs { std.sys.Fs } {
     if line == 0u64 { return 0u64 }
     let l = line - 1u64
-    while l > 0u64 && b.lines[l].trim().is_empty() {
+    while l > 0u64 && buffer_line(mut b, l).trim().is_empty() {
         l -= 1u64
     }
-    while l > 0u64 && !b.lines[l].trim().is_empty() {
+    while l > 0u64 && !buffer_line(mut b, l).trim().is_empty() {
         l -= 1u64
     }
     l
 }
 
-pub fn paragraph_next(b: Buffer, line: u64) -> u64 {
-    let n = b.lines.len()
+pub fn paragraph_next(mut b: Buffer, line: u64) -> u64 needs { std.sys.Fs } {
+    let n = buffer_line_count(b)
     if line + 1u64 >= n { return n - 1u64 }
     let l = line + 1u64
-    while l + 1u64 < n && b.lines[l].trim().is_empty() {
+    while l + 1u64 < n && buffer_line(mut b, l).trim().is_empty() {
         l += 1u64
     }
-    while l + 1u64 < n && !b.lines[l].trim().is_empty() {
+    while l + 1u64 < n && !buffer_line(mut b, l).trim().is_empty() {
         l += 1u64
     }
     l
@@ -1069,16 +1077,18 @@ pub fn is_smart_case_sensitive(needle: str) -> bool {
     false
 }
 
-pub fn find_matches_in_lines(lines: [str], needle: str, start_line: u64, end_line: u64) -> Vec<SearchMatch> {
+pub fn find_matches_in_range(b: Buffer, needle: str, start_line: u64, end_line: u64) -> Vec<SearchMatch> {
     let out: Vec<SearchMatch> = []
-    if needle.is_empty() || lines.len() == 0u64 || start_line >= lines.len() { return out }
-    let hi = if end_line < lines.len() { end_line } else { lines.len() }
+    let n = buffer_line_count(b)
+    if needle.is_empty() || n == 0u64 || start_line >= n { return out }
+    let hi = if end_line < n { end_line } else { n }
     let sensitive = is_smart_case_sensitive(needle)
     let pat = if sensitive { needle.clone() } else { lower_ascii(needle) }
     let pat_chars = char_count(pat)
     let pat_len = if pat.len() == 0u64 { 1u64 } else { pat.len() }
     for li in start_line..hi {
-        let hay = if sensitive { lines[li].clone() } else { lower_ascii(lines[li]) }
+        let raw_line = buffer_line_cached(b, li)
+        let hay = if sensitive { raw_line } else { lower_ascii(raw_line) }
         let at = 0u64
         let scan_byte = 0u64
         let scan_col = 0u64
@@ -1099,30 +1109,239 @@ pub fn find_matches_in_lines(lines: [str], needle: str, start_line: u64, end_lin
     out
 }
 
-pub fn find_all_matches(b: Buffer, needle: str) -> Vec<SearchMatch> {
-    find_matches_in_lines(b.lines.view_of(), needle, 0u64, b.lines.len())
+priv fn find_in_line_after(line: str, pat: str, sensitive: bool, after_col: u64) -> Option<u64> {
+    let hay = if sensitive { line } else { lower_ascii(line) }
+    let start_b = byte_of_char(hay, after_col)
+    if start_b + pat.len() > hay.len() { return .None }
+    let found = try hay.find_from(pat, start_b)
+    let .Ok(bp) = found else { return .None }
+    .Some(char_of_byte_from(hay, start_b, after_col, bp))
 }
 
-pub fn next_search_match(matches: [SearchMatch], cursor: Pos, forward: bool) -> Option<Pos> {
-    if matches.len() == 0u64 { return .None }
+priv fn find_in_line_before(line: str, pat: str, sensitive: bool, before_col: u64) -> Option<u64> {
+    let hay = if sensitive { line } else { lower_ascii(line) }
+    let pat_len = if pat.len() == 0u64 { 1u64 } else { pat.len() }
+    let at = 0u64
+    let scan_b = 0u64
+    let scan_c = 0u64
+    let best: Option<u64> = .None
+    while at + pat.len() <= hay.len() {
+        let found = try hay.find_from(pat, at)
+        let .Ok(bp) = found else { break }
+        let col = char_of_byte_from(hay, scan_b, scan_c, bp)
+        if col >= before_col { break }
+        best = .Some(col)
+        scan_b = bp
+        scan_c = col
+        at = bp + pat_len
+    }
+    best
+}
+
+priv fn ascii_lower_bytes(bytes: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    for i in 0u64..bytes.len() {
+        let c = bytes[i]
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+    }
+}
+
+priv fn chunk_find_first(bytes: [u8], pat_bytes: [u8], sensitive: bool, mut scratch: std.bytes.Bytes) -> Option<u64> {
+    if pat_bytes.len() == 0u64 || bytes.len() < pat_bytes.len() { return .None }
+    if sensitive {
+        let hit = std.bytes.find(bytes, 0u64, bytes.len(), pat_bytes)
+        return if hit < bytes.len() { .Some(hit) } else { .None }
+    }
+    ascii_lower_bytes(bytes, mut scratch)
+    let v = scratch.view_of()
+    let hit = std.bytes.find(v, 0u64, v.len(), pat_bytes)
+    if hit < v.len() { .Some(hit) } else { .None }
+}
+
+priv fn chunk_find_last(bytes: [u8], pat_bytes: [u8], sensitive: bool, mut scratch: std.bytes.Bytes) -> Option<u64> {
+    if pat_bytes.len() == 0u64 || bytes.len() < pat_bytes.len() { return .None }
+    if sensitive {
+        return std.bytes.rfind(bytes, pat_bytes)
+    }
+    ascii_lower_bytes(bytes, mut scratch)
+    std.bytes.rfind(scratch.view_of(), pat_bytes)
+}
+
+priv fn chunk_start_line(s: TextStore, target_ci: u64) -> u64 {
+    let full_sb = target_ci / CHUNK_SUPER_SIZE
+    let line = 0u64
+    for sb in 0u64..full_sb {
+        line += s.super_newlines[sb]
+    }
+    let lo = full_sb * CHUNK_SUPER_SIZE
+    for ci in lo..target_ci {
+        line += s.chunks[ci].newlines
+    }
+    line
+}
+
+priv fn pos_in_chunk_at(bytes: [u8], base_line: u64, byte_off: u64) -> Pos {
+    let lines_before = std.bytes.count_byte(bytes[0u64..byte_off], '\n')
+    let line_start = match std.bytes.rfind_byte(bytes[0u64..byte_off], '\n') {
+        .Some(nl) => nl + 1u64
+        .None => 0u64
+    }
+    let col = 0u64
+    let i = line_start
+    while i < byte_off {
+        if (bytes[i] & 0xc0u8) != 0x80u8 { col += 1u64 }
+        i += 1u64
+    }
+    Pos { line: base_line + lines_before, col }
+}
+
+pub fn find_next_match(mut b: Buffer, needle: str, cursor: Pos, forward: bool) -> Option<Pos> needs { std.sys.Fs } {
+    let total_lines = buffer_line_count(b)
+    if needle.is_empty() || total_lines == 0u64 { return .None }
+    let sensitive = is_smart_case_sensitive(needle)
+    let pat = if sensitive { needle.clone() } else { lower_ascii(needle) }
+    let pat_bytes = std.bytes.of_str(pat)
+    let cur_line = if cursor.line >= total_lines { total_lines - 1u64 } else { cursor.line }
+    let line_str = buffer_line(mut b, cur_line)
     if forward {
-        for i in 0u64..matches.len() {
-            let m = matches[i]
-            if m.line > cursor.line || (m.line == cursor.line && m.start_col > cursor.col) {
-                return .Some(Pos { line: m.line, col: m.start_col })
+        if find_in_line_after(line_str, pat, sensitive, cursor.col + 1u64) is .Some(c) {
+            return .Some(Pos { line: cur_line, col: c })
+        }
+    } else if cursor.col > 0u64 {
+        if find_in_line_before(line_str, pat, sensitive, cursor.col) is .Some(c) {
+            return .Some(Pos { line: cur_line, col: c })
+        }
+    }
+    let n_chunks = b.store.chunks.len()
+    if n_chunks == 0u64 { return .None }
+    let lb = store_line_bounds(mut b.store, cur_line)
+    let (cur_ci, _) = store_locate_byte(b.store, lb.start)
+    let scratch = std.bytes.Bytes.new()
+    let read_buf = std.bytes.Bytes.new()
+    let has_file = for ci in 0u64..n_chunks {
+        if b.store.chunks[ci].data is ChunkData.File { .. } {
+            break true
+        }
+    } else { false }
+    if forward {
+        let check_line = cur_line + 1u64
+        let base_ci = cur_ci
+        let base_line = chunk_start_line(b.store, base_ci)
+        let base_end_line = base_line + b.store.chunks[base_ci].newlines + 1u64
+        let lim_same = if base_end_line < total_lines { base_end_line } else { total_lines }
+        while check_line < lim_same {
+            let ls = buffer_line(mut b, check_line)
+            if find_in_line_after(ls, pat, sensitive, 0u64) is .Some(c) {
+                return .Some(Pos { line: check_line, col: c })
+            }
+            check_line += 1u64
+        }
+        if has_file {
+            if b.store.source_path.clone() is .Some(path) {
+                if (try std.sys.Fs.open(path, .Read)) is .Ok(fd) {
+                    defer std.sys.Fs.close_quiet(move fd)
+                    let step = 1u64
+                    while step <= n_chunks {
+                        let ci = (cur_ci + step) % n_chunks
+                        let hit_opt: Option<u64> = match b.store.chunks[ci].data {
+                            .Mem { bytes } => chunk_find_first(bytes.view_of(), pat_bytes.view_of(), sensitive, mut scratch)
+                            .File { offset, len } => {
+                                read_buf.clear()
+                                if (try std.sys.Fs.read_at(fd, offset, len, mut read_buf)) is .Ok(_) {
+                                    chunk_find_first(read_buf.view_of(), pat_bytes.view_of(), sensitive, mut scratch)
+                                } else {
+                                    Option.None
+                                }
+                            }
+                        }
+                        if hit_opt is .Some(off) {
+                            let bl = chunk_start_line(b.store, ci)
+                            let pos = match b.store.chunks[ci].data {
+                                .Mem { bytes } => pos_in_chunk_at(bytes.view_of(), bl, off)
+                                .File { .. } => pos_in_chunk_at(read_buf.view_of(), bl, off)
+                            }
+                            if ci != cur_ci || pos.line < cur_line || (pos.line == cur_line && pos.col <= cursor.col) {
+                                return .Some(pos)
+                            }
+                        }
+                        step += 1u64
+                    }
+                    return .None
+                }
             }
         }
-        let first = matches[0u64]
-        return .Some(Pos { line: first.line, col: first.start_col })
+        let step = 1u64
+        while step <= n_chunks {
+            let ci = (cur_ci + step) % n_chunks
+            if b.store.chunks[ci].data is ChunkData.Mem { bytes } {
+                if chunk_find_first(bytes.view_of(), pat_bytes.view_of(), sensitive, mut scratch) is .Some(off) {
+                    let bl = chunk_start_line(b.store, ci)
+                    let pos = pos_in_chunk_at(bytes.view_of(), bl, off)
+                    if ci != cur_ci || pos.line < cur_line || (pos.line == cur_line && pos.col <= cursor.col) {
+                        return .Some(pos)
+                    }
+                }
+            }
+            step += 1u64
+        }
+        return .None
     }
-    let i = matches.len()
-    while i > 0u64 {
-        i -= 1u64
-        let m = matches[i]
-        if m.line < cursor.line || (m.line == cursor.line && m.start_col < cursor.col) {
-            return .Some(Pos { line: m.line, col: m.start_col })
+    let base_line = chunk_start_line(b.store, cur_ci)
+    let cl = cur_line
+    while cl > base_line {
+        cl -= 1u64
+        let ls = buffer_line(mut b, cl)
+        if find_in_line_before(ls, pat, sensitive, std.u64.MAX) is .Some(c) {
+            return .Some(Pos { line: cl, col: c })
         }
     }
-    let last = matches[matches.len() - 1u64]
-    .Some(Pos { line: last.line, col: last.start_col })
+    if has_file {
+        if b.store.source_path.clone() is .Some(path) {
+            if (try std.sys.Fs.open(path, .Read)) is .Ok(fd) {
+                defer std.sys.Fs.close_quiet(move fd)
+                let step = 1u64
+                while step <= n_chunks {
+                    let ci = (cur_ci + n_chunks - step) % n_chunks
+                    let hit_opt: Option<u64> = match b.store.chunks[ci].data {
+                        .Mem { bytes } => chunk_find_last(bytes.view_of(), pat_bytes.view_of(), sensitive, mut scratch)
+                        .File { offset, len } => {
+                            read_buf.clear()
+                            if (try std.sys.Fs.read_at(fd, offset, len, mut read_buf)) is .Ok(_) {
+                                chunk_find_last(read_buf.view_of(), pat_bytes.view_of(), sensitive, mut scratch)
+                            } else {
+                                Option.None
+                            }
+                        }
+                    }
+                    if hit_opt is .Some(off) {
+                        let bl = chunk_start_line(b.store, ci)
+                        let pos = match b.store.chunks[ci].data {
+                            .Mem { bytes } => pos_in_chunk_at(bytes.view_of(), bl, off)
+                            .File { .. } => pos_in_chunk_at(read_buf.view_of(), bl, off)
+                        }
+                        if ci != cur_ci || pos.line > cur_line || (pos.line == cur_line && pos.col >= cursor.col) {
+                            return .Some(pos)
+                        }
+                    }
+                    step += 1u64
+                }
+                return .None
+            }
+        }
+    }
+    let step = 1u64
+    while step <= n_chunks {
+        let ci = (cur_ci + n_chunks - step) % n_chunks
+        if b.store.chunks[ci].data is ChunkData.Mem { bytes } {
+            if chunk_find_last(bytes.view_of(), pat_bytes.view_of(), sensitive, mut scratch) is .Some(off) {
+                let bl = chunk_start_line(b.store, ci)
+                let pos = pos_in_chunk_at(bytes.view_of(), bl, off)
+                if ci != cur_ci || pos.line > cur_line || (pos.line == cur_line && pos.col >= cursor.col) {
+                    return .Some(pos)
+                }
+            }
+        }
+        step += 1u64
+    }
+    .None
 }

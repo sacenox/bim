@@ -1,5 +1,7 @@
 namespace bim
 
+pub const GIT_DIFF_MAX_BYTES: u64 = 4194304u64
+
 pub struct GitDiffResult {
     pub marks: Vec<GitMark>,
     pub counts: GitCounts,
@@ -135,11 +137,11 @@ pub fn git_worktree_statuses(dir: str) -> Map<str, FileGitStatus> needs { std.sy
 }
 
 pub fn git_diff_buffer(b: Buffer) -> GitDiffResult needs { std.sys.Fs } {
-    let line_count = b.lines.len()
     let empty = GitDiffResult {
-        marks: Vec.filled<GitMark>(line_count, GitMark.None),
+        marks: [],
         counts: GitCounts {},
     }
+    if buffer_byte_len(b) > GIT_DIFF_MAX_BYTES { return empty }
     let .Some(file_path) = b.path.clone() else { return empty }
     let parent = std.path.parent(file_path) catch { std.NotFound { .. } => "." }
     let opt_repo: Option<git.Repo> = try git.discover(parent)
@@ -155,6 +157,7 @@ pub fn git_diff_buffer(b: Buffer) -> GitDiffResult needs { std.sys.Fs } {
     let resolved_root = std.sys.Fs.resolve(repo.root) catch { std.sys.IoError { .. } => repo.root.clone() }
     let rel = std.path.relative(resolved_root, resolved_file)
     if rel.is_empty() || rel.starts_with("..") { return empty }
+    let line_count = buffer_line_count(b)
     let opt_entry: Option<git.object.TreeEntry> = try store.read_tree_path(tree_oid, rel)
     let .Some(entry) = opt_entry else {
         return GitDiffResult {
@@ -164,7 +167,6 @@ pub fn git_diff_buffer(b: Buffer) -> GitDiffResult needs { std.sys.Fs } {
     }
     let opt_blob: Option<Vec<u8>> = try store.read_blob(entry.oid)
     let .Some(head_blob) = opt_blob else { return empty }
-    let cur_text = buffer_to_text(b)
-    let cur_bytes = std.bytes.of_str(cur_text)
+    let cur_bytes = store_extract_bytes(b.store, 0u64, b.store.total_bytes)
     compute_git_marks_from_blobs(head_blob.view_of(), cur_bytes.view_of(), line_count)
 }

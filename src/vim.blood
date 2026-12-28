@@ -69,14 +69,14 @@ priv fn paste_normal(mut ed: Editor, bi: u64, after: bool, force_charwise: bool)
         }
     } else {
         let at = if after {
-            let len = char_count(ed.buffers[bi].lines[cur.line])
+            let len = char_count(buffer_line(mut ed.buffers[bi], cur.line))
             Pos { line: cur.line, col: if len == 0u64 { 0u64 } else { cur.col + 1u64 } }
         } else {
             cur
         }
         let end = insert_str(mut ed.buffers[bi], at, payload.text)
         let col = if end.col > 0u64 { end.col - 1u64 } else { 0u64 }
-        ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], Pos { line: end.line, col }, false)
+        ed.splits[sp].cursor = clamp_pos_io(mut ed.buffers[bi], Pos { line: end.line, col }, false)
     }
     sync_desired_vcol(mut ed, bi)
     editor_ensure_cursor_visible(mut ed)
@@ -425,7 +425,9 @@ priv fn handle_leader_key(mut ed: Editor, ch: u32) needs { std.sys.Fs } {
         editor_open_picker(mut ed, .LiveGrep, "")
     } else if ch == 'f' {
         let word = if editor_active_buffer_idx(ed) is .Some(bi) {
-            word_under_cursor(ed.buffers[bi], ed.splits[ed.active_split].cursor)
+            let cur = ed.splits[ed.active_split].cursor
+            buffer_ensure_lines(mut ed.buffers[bi], cur.line, cur.line)
+            word_under_cursor(ed.buffers[bi], cur)
         } else {
             ""
         }
@@ -485,7 +487,7 @@ pub fn exec_ex_command(mut ed: Editor, raw_cmd: str) needs { std.sys.Fs } {
     if opt_ln is .Some(line_num) {
         if editor_active_buffer_idx(ed) is .Some(bi) {
             let target = if line_num == 0u64 { 0u64 } else { line_num - 1u64 }
-            ed.splits[ed.active_split].cursor = clamp_pos(ed.buffers[bi], Pos { line: target, col: 0u64 }, false)
+            ed.splits[ed.active_split].cursor = clamp_pos_io(mut ed.buffers[bi], Pos { line: target, col: 0u64 }, false)
             editor_ensure_cursor_visible(mut ed)
         }
         return
@@ -539,26 +541,29 @@ pub fn exec_ex_command(mut ed: Editor, raw_cmd: str) needs { std.sys.Fs } {
     }
 }
 
-priv fn move_vertical_visual(mut ed: Editor, bi: u64, delta: i64, insert_mode: bool) {
+priv fn move_vertical_visual(mut ed: Editor, bi: u64, delta: i64, insert_mode: bool) needs { std.sys.Fs } {
     let sp = ed.active_split
     let cols = if ed.splits[sp].last_cols < 8u64 { 80u64 } else { ed.splits[sp].last_cols }
-    let vrows = build_visual_rows(ed.buffers[bi].lines.view_of(), cols, ed.config.soft_wrap)
     let cur = ed.splits[sp].cursor
     let desired = ed.splits[sp].desired_vcol
-    let next = move_visual_vertical(vrows.view_of(), cur, desired, delta, insert_mode)
-    ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], next, insert_mode)
+    let next = move_visual_vertical_in_buffer(
+        mut ed.buffers[bi],
+        cur,
+        desired,
+        delta,
+        VerticalMoveOpts { max_cols: cols, soft_wrap: ed.config.soft_wrap, insert_mode },
+    )
+    ed.splits[sp].cursor = clamp_pos_io(mut ed.buffers[bi], next, insert_mode)
     editor_ensure_cursor_visible(mut ed)
 }
 
-priv fn sync_desired_vcol(mut ed: Editor, bi: u64) {
+priv fn sync_desired_vcol(mut ed: Editor, bi: u64) needs { std.sys.Fs } {
     let sp = ed.active_split
     let cols = if ed.splits[sp].last_cols < 8u64 { 80u64 } else { ed.splits[sp].last_cols }
-    let vrows = build_visual_rows(ed.buffers[bi].lines.view_of(), cols, ed.config.soft_wrap)
-    let (_, vc) = pos_to_visual(vrows.view_of(), ed.splits[sp].cursor)
-    ed.splits[sp].desired_vcol = vc
+    ed.splits[sp].desired_vcol = pos_vcol_in_buffer(mut ed.buffers[bi], ed.splits[sp].cursor, cols, ed.config.soft_wrap)
 }
 
-priv fn apply_motion_normal(mut ed: Editor, bi: u64, key: ui.KeyIn, count: u64) -> bool {
+priv fn apply_motion_normal(mut ed: Editor, bi: u64, key: ui.KeyIn, count: u64) -> bool needs { std.sys.Fs } {
     let sp = ed.active_split
     let cur = ed.splits[sp].cursor
     match key {
@@ -569,7 +574,7 @@ priv fn apply_motion_normal(mut ed: Editor, bi: u64, key: ui.KeyIn, count: u64) 
             true
         }
         .Right => {
-            ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], Pos { line: cur.line, col: cur.col + count }, false)
+            ed.splits[sp].cursor = clamp_pos_io(mut ed.buffers[bi], Pos { line: cur.line, col: cur.col + count }, false)
             sync_desired_vcol(mut ed, bi)
             true
         }
@@ -587,7 +592,7 @@ priv fn apply_motion_normal(mut ed: Editor, bi: u64, key: ui.KeyIn, count: u64) 
             true
         }
         .End => {
-            let len = char_count(ed.buffers[bi].lines[cur.line])
+            let len = char_count(buffer_line(mut ed.buffers[bi], cur.line))
             ed.splits[sp].cursor = Pos { line: cur.line, col: if len == 0u64 { 0u64 } else { len - 1u64 } }
             sync_desired_vcol(mut ed, bi)
             true
@@ -600,7 +605,7 @@ priv fn apply_motion_normal(mut ed: Editor, bi: u64, key: ui.KeyIn, count: u64) 
                 return true
             }
             if ch == 'l' {
-                ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], Pos { line: cur.line, col: cur.col + count }, false)
+                ed.splits[sp].cursor = clamp_pos_io(mut ed.buffers[bi], Pos { line: cur.line, col: cur.col + count }, false)
                 sync_desired_vcol(mut ed, bi)
                 return true
             }
@@ -618,50 +623,65 @@ priv fn apply_motion_normal(mut ed: Editor, bi: u64, key: ui.KeyIn, count: u64) 
                 return true
             }
             if ch == '^' {
-                ed.splits[sp].cursor = Pos { line: cur.line, col: first_non_blank(ed.buffers[bi].lines[cur.line]) }
+                ed.splits[sp].cursor = Pos { line: cur.line, col: first_non_blank(buffer_line(mut ed.buffers[bi], cur.line)) }
                 sync_desired_vcol(mut ed, bi)
                 return true
             }
             if ch == '$' {
-                let len = char_count(ed.buffers[bi].lines[cur.line])
+                let len = char_count(buffer_line(mut ed.buffers[bi], cur.line))
                 ed.splits[sp].cursor = Pos { line: cur.line, col: if len == 0u64 { 0u64 } else { len - 1u64 } }
                 sync_desired_vcol(mut ed, bi)
                 return true
             }
             if ch == 'w' {
                 let p = cur
-                for _ in 0u64..count { p = word_forward(ed.buffers[bi], p) }
+                for _ in 0u64..count {
+                    buffer_ensure_lines(mut ed.buffers[bi], p.line, p.line + 1u64)
+                    p = word_forward(ed.buffers[bi], p)
+                }
                 ed.splits[sp].cursor = p
                 sync_desired_vcol(mut ed, bi)
                 return true
             }
             if ch == 'b' {
                 let p = cur
-                for _ in 0u64..count { p = word_backward(ed.buffers[bi], p) }
+                for _ in 0u64..count {
+                    let lo = if p.line > 0u64 { p.line - 1u64 } else { 0u64 }
+                    buffer_ensure_lines(mut ed.buffers[bi], lo, p.line)
+                    p = word_backward(ed.buffers[bi], p)
+                }
                 ed.splits[sp].cursor = p
                 sync_desired_vcol(mut ed, bi)
                 return true
             }
             if ch == 'e' {
                 let p = cur
-                for _ in 0u64..count { p = word_end(ed.buffers[bi], p) }
+                for _ in 0u64..count {
+                    buffer_ensure_lines(mut ed.buffers[bi], p.line, p.line + 1u64)
+                    p = word_end(ed.buffers[bi], p)
+                }
                 ed.splits[sp].cursor = p
                 sync_desired_vcol(mut ed, bi)
                 return true
             }
             if ch == 'G' {
+                let total_l = buffer_line_count(ed.buffers[bi])
                 let target = if count > 1u64 {
                     count - 1u64
+                } else if total_l > 0u64 {
+                    total_l - 1u64
                 } else {
-                    ed.buffers[bi].lines.len() - 1u64
+                    0u64
                 }
-                let clamped = clamp_pos(ed.buffers[bi], Pos { line: target, col: 0u64 }, false)
-                ed.splits[sp].cursor = Pos { line: clamped.line, col: first_non_blank(ed.buffers[bi].lines[clamped.line]) }
+                let clamped = clamp_pos_io(mut ed.buffers[bi], Pos { line: target, col: 0u64 }, false)
+                ed.splits[sp].cursor = Pos { line: clamped.line, col: first_non_blank(buffer_line(mut ed.buffers[bi], clamped.line)) }
                 sync_desired_vcol(mut ed, bi)
                 editor_ensure_cursor_visible(mut ed)
                 return true
             }
             if ch == '%' {
+                let lo = if cur.line > 512u64 { cur.line - 512u64 } else { 0u64 }
+                buffer_ensure_lines(mut ed.buffers[bi], lo, cur.line + 512u64)
                 if match_bracket(ed.buffers[bi], cur) is .Some(dst) {
                     ed.splits[sp].cursor = dst
                     sync_desired_vcol(mut ed, bi)
@@ -671,7 +691,7 @@ priv fn apply_motion_normal(mut ed: Editor, bi: u64, key: ui.KeyIn, count: u64) 
             }
             if ch == '{' {
                 let l = cur.line
-                for _ in 0u64..count { l = paragraph_prev(ed.buffers[bi], l) }
+                for _ in 0u64..count { l = paragraph_prev(mut ed.buffers[bi], l) }
                 ed.splits[sp].cursor = Pos { line: l, col: 0u64 }
                 sync_desired_vcol(mut ed, bi)
                 editor_ensure_cursor_visible(mut ed)
@@ -679,7 +699,7 @@ priv fn apply_motion_normal(mut ed: Editor, bi: u64, key: ui.KeyIn, count: u64) 
             }
             if ch == '}' {
                 let l = cur.line
-                for _ in 0u64..count { l = paragraph_next(ed.buffers[bi], l) }
+                for _ in 0u64..count { l = paragraph_next(mut ed.buffers[bi], l) }
                 ed.splits[sp].cursor = Pos { line: l, col: 0u64 }
                 sync_desired_vcol(mut ed, bi)
                 editor_ensure_cursor_visible(mut ed)
@@ -688,7 +708,7 @@ priv fn apply_motion_normal(mut ed: Editor, bi: u64, key: ui.KeyIn, count: u64) 
             if ch == ';' || ch == ',' {
                 if ed.last_find.ch != 0u32 {
                     let fwd = if ch == ';' { ed.last_find.forward } else { !ed.last_find.forward }
-                    if find_char_in_line(ed.buffers[bi].lines[cur.line], cur.col, CharFind { target: ed.last_find.ch, forward: fwd, till: ed.last_find.till }) is .Some(c) {
+                    if find_char_in_line(buffer_line(mut ed.buffers[bi], cur.line), cur.col, CharFind { target: ed.last_find.ch, forward: fwd, till: ed.last_find.till }) is .Some(c) {
                         ed.splits[sp].cursor = Pos { line: cur.line, col: c }
                         sync_desired_vcol(mut ed, bi)
                     }
@@ -722,7 +742,7 @@ priv fn apply_operator_motion(mut ed: Editor, bi: u64, op: PendingOp, key: ui.Ke
             }
             .Change => {
                 push_undo(mut ed.buffers[bi], cur)
-                let indent = leading_spaces(ed.buffers[bi].lines[cur.line])
+                let indent = leading_spaces(buffer_line(mut ed.buffers[bi], cur.line))
                 let (yanked, _) = delete_lines(mut ed.buffers[bi], cur.line, l1)
                 set_yank(mut ed, yanked, .Linewise)
                 let inserted = insert_lines_before(mut ed.buffers[bi], cur.line, repeat_spaces(indent))
@@ -731,7 +751,7 @@ priv fn apply_operator_motion(mut ed: Editor, bi: u64, op: PendingOp, key: ui.Ke
                 editor_refresh_active_git(mut ed)
             }
             .Yank => {
-                let yanked = extract_lines(ed.buffers[bi], cur.line, l1)
+                let yanked = extract_lines(mut ed.buffers[bi], cur.line, l1)
                 set_yank(mut ed, yanked, .Linewise)
                 editor_set_status(mut ed, "Yanked ${count} line(s)", false)
             }
@@ -747,22 +767,32 @@ priv fn apply_operator_motion(mut ed: Editor, bi: u64, op: PendingOp, key: ui.Ke
     if key is ui.KeyIn.Char { ch } {
         if ch == 'w' {
             let p = cur
-            for _ in 0u64..count { p = word_forward(ed.buffers[bi], p) }
+            for _ in 0u64..count {
+                buffer_ensure_lines(mut ed.buffers[bi], p.line, p.line + 1u64)
+                p = word_forward(ed.buffers[bi], p)
+            }
             target = p
             valid = true
         } else if ch == 'e' {
             let p = cur
-            for _ in 0u64..count { p = word_end(ed.buffers[bi], p) }
+            for _ in 0u64..count {
+                buffer_ensure_lines(mut ed.buffers[bi], p.line, p.line + 1u64)
+                p = word_end(ed.buffers[bi], p)
+            }
             target = p
             inclusive = true
             valid = true
         } else if ch == 'b' {
             let p = cur
-            for _ in 0u64..count { p = word_backward(ed.buffers[bi], p) }
+            for _ in 0u64..count {
+                let lo = if p.line > 0u64 { p.line - 1u64 } else { 0u64 }
+                buffer_ensure_lines(mut ed.buffers[bi], lo, p.line)
+                p = word_backward(ed.buffers[bi], p)
+            }
             target = p
             valid = true
         } else if ch == '$' {
-            let len = char_count(ed.buffers[bi].lines[cur.line])
+            let len = char_count(buffer_line(mut ed.buffers[bi], cur.line))
             target = Pos { line: cur.line, col: if len == 0u64 { 0u64 } else { len - 1u64 } }
             inclusive = true
             valid = true
@@ -778,7 +808,7 @@ priv fn apply_operator_motion(mut ed: Editor, bi: u64, op: PendingOp, key: ui.Ke
                 ed.splits[sp].cursor = next
                 editor_refresh_active_git(mut ed)
             } else if op == PendingOp.Yank {
-                set_yank(mut ed, extract_lines(ed.buffers[bi], cur.line, l1), .Linewise)
+                set_yank(mut ed, extract_lines(mut ed.buffers[bi], cur.line, l1), .Linewise)
             }
             return
         } else if ch == 'k' {
@@ -790,11 +820,11 @@ priv fn apply_operator_motion(mut ed: Editor, bi: u64, op: PendingOp, key: ui.Ke
                 ed.splits[sp].cursor = next
                 editor_refresh_active_git(mut ed)
             } else if op == PendingOp.Yank {
-                set_yank(mut ed, extract_lines(ed.buffers[bi], l0, cur.line), .Linewise)
+                set_yank(mut ed, extract_lines(mut ed.buffers[bi], l0, cur.line), .Linewise)
             }
             return
         } else if ch == 'G' {
-            let last = ed.buffers[bi].lines.len() - 1u64
+            let last = buffer_line_count(ed.buffers[bi]) - 1u64
             if op == PendingOp.Delete {
                 push_undo(mut ed.buffers[bi], cur)
                 let (y, next) = delete_lines(mut ed.buffers[bi], cur.line, last)
@@ -802,7 +832,7 @@ priv fn apply_operator_motion(mut ed: Editor, bi: u64, op: PendingOp, key: ui.Ke
                 ed.splits[sp].cursor = next
                 editor_refresh_active_git(mut ed)
             } else if op == PendingOp.Yank {
-                set_yank(mut ed, extract_lines(ed.buffers[bi], cur.line, last), .Linewise)
+                set_yank(mut ed, extract_lines(mut ed.buffers[bi], cur.line, last), .Linewise)
             }
             return
         }
@@ -825,7 +855,7 @@ priv fn apply_operator_motion(mut ed: Editor, bi: u64, op: PendingOp, key: ui.Ke
             editor_refresh_active_git(mut ed)
         }
         .Yank => {
-            let yanked = extract_range(ed.buffers[bi], cur, target, inclusive)
+            let yanked = extract_range(mut ed.buffers[bi], cur, target, inclusive)
             set_yank(mut ed, yanked, .Charwise)
         }
         _ => ()
@@ -834,19 +864,16 @@ priv fn apply_operator_motion(mut ed: Editor, bi: u64, op: PendingOp, key: ui.Ke
     editor_ensure_cursor_visible(mut ed)
 }
 
-priv fn run_search_jump(mut ed: Editor, bi: u64, forward: bool) {
+priv fn run_search_jump(mut ed: Editor, bi: u64, forward: bool) needs { std.sys.Fs } {
     if ed.search_query.is_empty() { return }
-    let matches = find_all_matches(ed.buffers[bi], ed.search_query)
-    if matches.is_empty() {
-        editor_set_status(mut ed, "Pattern not found: ${ed.search_query}", true)
-        return
-    }
-    if next_search_match(matches.view_of(), ed.splits[ed.active_split].cursor, forward) is .Some(pos) {
+    if find_next_match(mut ed.buffers[bi], ed.search_query, ed.splits[ed.active_split].cursor, forward) is .Some(pos) {
         ed.splits[ed.active_split].cursor = pos
         ed.search_highlight = true
         sync_desired_vcol(mut ed, bi)
         editor_ensure_cursor_visible(mut ed)
-        editor_set_status(mut ed, "/${ed.search_query} (${matches.len()} matches)", false)
+        editor_set_status(mut ed, "/${ed.search_query}", false)
+    } else {
+        editor_set_status(mut ed, "Pattern not found: ${ed.search_query}", true)
     }
 }
 
@@ -875,7 +902,7 @@ priv fn handle_insert_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods,
     }
     if (mods.cmd && mods.shift && key_is_char(key, 'c')) || ((mods.cmd || mods.ctrl) && key == ui.KeyIn.Insert) {
         let cur = ed.splits[sp].cursor
-        set_yank(mut ed, extract_lines(ed.buffers[bi], cur.line, cur.line), .Linewise)
+        set_yank(mut ed, extract_lines(mut ed.buffers[bi], cur.line, cur.line), .Linewise)
         editor_set_status(mut ed, "Copied line", false)
         return
     }
@@ -980,12 +1007,12 @@ priv fn handle_visual_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods)
         let cur = ed.splits[sp].cursor
         match ed.mode {
             .Visual { anchor } => {
-                set_yank(mut ed, extract_range(ed.buffers[bi], anchor, cur, true), .Charwise)
+                set_yank(mut ed, extract_range(mut ed.buffers[bi], anchor, cur, true), .Charwise)
                 editor_set_status(mut ed, "Copied", false)
                 exit_visual_mode(mut ed)
             }
             .VisualLine { anchor_line } => {
-                set_yank(mut ed, extract_lines(ed.buffers[bi], anchor_line, cur.line), .Linewise)
+                set_yank(mut ed, extract_lines(mut ed.buffers[bi], anchor_line, cur.line), .Linewise)
                 editor_set_status(mut ed, "Copied", false)
                 exit_visual_mode(mut ed)
             }
@@ -1063,7 +1090,7 @@ priv fn handle_visual_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods)
             match ed.mode {
                 .Visual { anchor } => {
                     if ch == 'y' {
-                        let y = extract_range(ed.buffers[bi], anchor, cur, true)
+                        let y = extract_range(mut ed.buffers[bi], anchor, cur, true)
                         set_yank(mut ed, y, .Charwise)
                         exit_visual_mode(mut ed)
                     } else if ch == 'd' || ch == 'x' || ch == 'c' {
@@ -1092,7 +1119,7 @@ priv fn handle_visual_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods)
                 }
                 .VisualLine { anchor_line } => {
                     if ch == 'y' {
-                        let y = extract_lines(ed.buffers[bi], anchor_line, cur.line)
+                        let y = extract_lines(mut ed.buffers[bi], anchor_line, cur.line)
                         set_yank(mut ed, y, .Linewise)
                         exit_visual_mode(mut ed)
                     } else if ch == 'd' || ch == 'x' || ch == 'c' {
@@ -1152,8 +1179,8 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
                     if key is ui.KeyIn.Char { ch } {
                         if ch == 'g' {
                             let target = if count > 1u64 { count - 1u64 } else { 0u64 }
-                            let p = clamp_pos(ed.buffers[bi], Pos { line: target, col: 0u64 }, false)
-                            ed.splits[ed.active_split].cursor = Pos { line: p.line, col: first_non_blank(ed.buffers[bi].lines[p.line]) }
+                            let p = clamp_pos_io(mut ed.buffers[bi], Pos { line: target, col: 0u64 }, false)
+                            ed.splits[ed.active_split].cursor = Pos { line: p.line, col: first_non_blank(buffer_line(mut ed.buffers[bi], p.line)) }
                             sync_desired_vcol(mut ed, bi)
                             editor_ensure_cursor_visible(mut ed)
                         } else if ch == 'j' {
@@ -1171,7 +1198,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
                     if key is ui.KeyIn.Char { ch } {
                         ed.last_find = LastFind { ch, forward, till }
                         let cur = ed.splits[ed.active_split].cursor
-                        if find_char_in_line(ed.buffers[bi].lines[cur.line], cur.col, CharFind { target: ch, forward, till }) is .Some(c) {
+                        if find_char_in_line(buffer_line(mut ed.buffers[bi], cur.line), cur.col, CharFind { target: ch, forward, till }) is .Some(c) {
                             ed.splits[ed.active_split].cursor = Pos { line: cur.line, col: c }
                             sync_desired_vcol(mut ed, bi)
                         }
@@ -1241,7 +1268,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
     if is_copy_shortcut(key, mods) {
         if editor_active_buffer_idx(ed) is .Some(bi) {
             let cur = ed.splits[ed.active_split].cursor
-            set_yank(mut ed, extract_lines(ed.buffers[bi], cur.line, cur.line), .Linewise)
+            set_yank(mut ed, extract_lines(mut ed.buffers[bi], cur.line, cur.line), .Linewise)
             editor_set_status(mut ed, "Copied line", false)
         }
         return
@@ -1353,22 +1380,22 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
             ed.mode = .Insert
         } else if ch == 'I' {
             push_undo(mut ed.buffers[bi], cur)
-            ed.splits[sp].cursor = Pos { line: cur.line, col: first_non_blank(ed.buffers[bi].lines[cur.line]) }
+            ed.splits[sp].cursor = Pos { line: cur.line, col: first_non_blank(buffer_line(mut ed.buffers[bi], cur.line)) }
             ed.mode = .Insert
         } else if ch == 'a' {
             push_undo(mut ed.buffers[bi], cur)
-            let len = char_count(ed.buffers[bi].lines[cur.line])
+            let len = char_count(buffer_line(mut ed.buffers[bi], cur.line))
             let col = if len == 0u64 { 0u64 } else { cur.col + 1u64 }
-            ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], Pos { line: cur.line, col }, true)
+            ed.splits[sp].cursor = clamp_pos_io(mut ed.buffers[bi], Pos { line: cur.line, col }, true)
             ed.mode = .Insert
         } else if ch == 'A' {
             push_undo(mut ed.buffers[bi], cur)
-            let len = char_count(ed.buffers[bi].lines[cur.line])
+            let len = char_count(buffer_line(mut ed.buffers[bi], cur.line))
             ed.splits[sp].cursor = Pos { line: cur.line, col: len }
             ed.mode = .Insert
         } else if ch == 'o' {
             push_undo(mut ed.buffers[bi], cur)
-            let indent = leading_spaces(ed.buffers[bi].lines[cur.line])
+            let indent = leading_spaces(buffer_line(mut ed.buffers[bi], cur.line))
             let pos = insert_lines_after(mut ed.buffers[bi], cur.line, repeat_spaces(indent))
             ed.splits[sp].cursor = Pos { line: pos.line, col: indent }
             ed.mode = .Insert
@@ -1376,7 +1403,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
             editor_refresh_active_git(mut ed)
         } else if ch == 'O' {
             push_undo(mut ed.buffers[bi], cur)
-            let indent = leading_spaces(ed.buffers[bi].lines[cur.line])
+            let indent = leading_spaces(buffer_line(mut ed.buffers[bi], cur.line))
             let pos = insert_lines_before(mut ed.buffers[bi], cur.line, repeat_spaces(indent))
             ed.splits[sp].cursor = Pos { line: pos.line, col: indent }
             ed.mode = .Insert
@@ -1406,7 +1433,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
             }
         } else if ch == 'D' {
             push_undo(mut ed.buffers[bi], cur)
-            let len = char_count(ed.buffers[bi].lines[cur.line])
+            let len = char_count(buffer_line(mut ed.buffers[bi], cur.line))
             if len > 0u64 {
                 let (y, next) = delete_range(mut ed.buffers[bi], cur, Pos { line: cur.line, col: len - 1u64 }, true)
                 set_yank(mut ed, y, .Charwise)
@@ -1415,16 +1442,16 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
             }
         } else if ch == 'C' {
             push_undo(mut ed.buffers[bi], cur)
-            let len = char_count(ed.buffers[bi].lines[cur.line])
+            let len = char_count(buffer_line(mut ed.buffers[bi], cur.line))
             if len > 0u64 && cur.col < len {
                 let (y, _) = delete_range(mut ed.buffers[bi], cur, Pos { line: cur.line, col: len - 1u64 }, true)
                 set_yank(mut ed, y, .Charwise)
             }
-            ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], cur, true)
+            ed.splits[sp].cursor = clamp_pos_io(mut ed.buffers[bi], cur, true)
             ed.mode = .Insert
             editor_refresh_active_git(mut ed)
         } else if ch == 'Y' {
-            set_yank(mut ed, extract_lines(ed.buffers[bi], cur.line, cur.line), .Linewise)
+            set_yank(mut ed, extract_lines(mut ed.buffers[bi], cur.line, cur.line), .Linewise)
             editor_set_status(mut ed, "Yanked line", false)
         } else if ch == 'd' {
             ed.pending = .Delete
@@ -1481,6 +1508,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
             ed.mode = .Search
             ed.cmdline = ""
         } else if ch == '*' {
+            buffer_ensure_lines(mut ed.buffers[bi], cur.line, cur.line)
             let w = word_under_cursor(ed.buffers[bi], cur)
             if !w.is_empty() {
                 ed.search_query = w

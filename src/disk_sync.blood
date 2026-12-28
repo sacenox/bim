@@ -11,9 +11,15 @@ pub struct DiskStamp {
 }
 
 @derive(Copy, Eq)
+pub enum DiskHash {
+    None,
+    Fnv1a { pub value: u64 },
+}
+
+@derive(Copy, Eq)
 pub enum DiskState {
     Untracked,
-    Synced { pub stamp: DiskStamp, pub hash: u64 },
+    Synced { pub stamp: DiskStamp, pub hash: DiskHash },
     Missing,
 }
 
@@ -64,10 +70,18 @@ pub fn read_disk_stamp(path: str) -> Option<DiskStamp> needs { std.sys.Fs } {
     })
 }
 
+pub fn disk_state_from_open(path: str, has_hash: bool, hash: u64) -> DiskState needs { std.sys.Fs } {
+    let dh = if has_hash { DiskHash.Fnv1a { value: hash } } else { DiskHash.None }
+    match read_disk_stamp(path) {
+        .Some(stamp) => .Synced { stamp, hash: dh }
+        .None => .Untracked
+    }
+}
+
 pub fn disk_state_from_bytes(path: str, bytes: [u8]) -> DiskState needs { std.sys.Fs } {
     let hash = std.hash.fnv1a(bytes)
     match read_disk_stamp(path) {
-        .Some(stamp) => .Synced { stamp, hash }
+        .Some(stamp) => .Synced { stamp, hash: .Fnv1a { value: hash } }
         .None => .Untracked
     }
 }
@@ -109,27 +123,22 @@ priv fn canonical_match_path(path: str) -> str needs { std.sys.Fs } {
     std.path.normalize(resolved)
 }
 
-pub fn clamp_splits_for_buffer(mut ed: Editor, bi: u64) {
+pub fn clamp_splits_for_buffer(mut ed: Editor, bi: u64) needs { std.sys.Fs } {
     let bid = ed.buffers[bi].id
-    let line_count = ed.buffers[bi].lines.len()
+    let line_count = buffer_line_count(ed.buffers[bi])
     let max_line = if line_count > 0u64 { line_count - 1u64 } else { 0u64 }
     for si in 0u64..ed.splits.len() {
         if ed.splits[si].content == (SplitContent.Text { buffer_id: bid }) {
             let is_active = si == ed.active_split
             let is_insert = is_active && ed.mode == Mode.Insert
-            ed.splits[si].cursor = clamp_pos(ed.buffers[bi], ed.splits[si].cursor, is_insert)
+            ed.splits[si].cursor = clamp_pos_io(mut ed.buffers[bi], ed.splits[si].cursor, is_insert)
             let cols = if ed.splits[si].last_cols < 8u64 { 80u64 } else { ed.splits[si].last_cols }
-            let vrows = build_visual_rows(ed.buffers[bi].lines.view_of(), cols, ed.config.soft_wrap)
-            let max_scroll = if vrows.len() > 0u64 { vrows.len() - 1u64 } else { 0u64 }
-            if ed.splits[si].scroll_vrow > max_scroll {
-                ed.splits[si].scroll_vrow = max_scroll
-            }
-            let (_, vc) = pos_to_visual(vrows.view_of(), ed.splits[si].cursor)
-            ed.splits[si].desired_vcol = vc
+            ed.splits[si].scroll = clamp_scroll_anchor(mut ed.buffers[bi], ed.splits[si].scroll, cols, ed.config.soft_wrap)
+            ed.splits[si].desired_vcol = pos_vcol_in_buffer(mut ed.buffers[bi], ed.splits[si].cursor, cols, ed.config.soft_wrap)
             if is_active {
                 match ed.mode {
                     .Visual { anchor } => {
-                        ed.mode = .Visual { anchor: clamp_pos(ed.buffers[bi], anchor, false) }
+                        ed.mode = .Visual { anchor: clamp_pos_io(mut ed.buffers[bi], anchor, false) }
                     }
                     .VisualLine { anchor_line } => {
                         let clamped_l = if anchor_line > max_line { max_line } else { anchor_line }
@@ -157,13 +166,42 @@ priv fn undo_cursor_for_buffer(ed: Editor, bi: u64) -> Pos {
     Pos {}
 }
 
-priv fn apply_buffer_reload(mut ed: Editor, bi: u64, text: str, stamp: DiskStamp, hash: u64) needs { std.sys.Fs } {
-    let snap_cursor = undo_cursor_for_buffer(ed, bi)
-    push_undo(mut ed.buffers[bi], snap_cursor)
-    ed.buffers[bi].lines = split_lines_preserve(text)
+priv fn apply_buffer_reload_bytes(mut ed: Editor, bi: u64, raw: [u8], stamp: DiskStamp, hash: u64) needs { std.sys.Fs } {
+    if ed.buffers[bi].store.total_bytes < LARGE_FILE_THRESHOLD && raw.len() < LARGE_FILE_THRESHOLD {
+        let snap_cursor = undo_cursor_for_buffer(ed, bi)
+        push_undo(mut ed.buffers[bi], snap_cursor)
+        let old_len = ed.buffers[bi].store.total_bytes
+        buffer_splice_bytes(mut ed.buffers[bi], 0u64, old_len, raw, 0u64)
+        ed.buffers[bi].dirty = false
+        ed.buffers[bi].disk_state = .Synced { stamp, hash: .Fnv1a { value: hash } }
+    } else {
+        let st = store_from_bytes(raw)
+        st.source_path = ed.buffers[bi].path.clone()
+        ed.buffers[bi].store = st
+        ed.buffers[bi].undo_stack.clear()
+        ed.buffers[bi].redo_stack.clear()
+        ed.buffers[bi].dirty = false
+        ed.buffers[bi].disk_state = .Synced { stamp, hash: .Fnv1a { value: hash } }
+        ed.buffers[bi].revision += 1u64
+        ed.buffers[bi].edit_min_line = 0u64
+    }
+    clamp_splits_for_buffer(mut ed, bi)
+    let diff_res = git_diff_buffer(ed.buffers[bi])
+    ed.buffers[bi].git_marks = diff_res.marks
+    ed.buffers[bi].git_counts = diff_res.counts
+}
+
+priv fn apply_buffer_reload_store(mut ed: Editor, bi: u64, move new_store: TextStore, stamp: DiskStamp, has_hash: bool, hash: u64) needs { std.sys.Fs } {
+    ed.buffers[bi].store = new_store
+    ed.buffers[bi].undo_stack.clear()
+    ed.buffers[bi].redo_stack.clear()
     ed.buffers[bi].dirty = false
-    ed.buffers[bi].disk_state = .Synced { stamp, hash }
+    ed.buffers[bi].disk_state = .Synced {
+        stamp,
+        hash: if has_hash { .Fnv1a { value: hash } } else { .None },
+    }
     ed.buffers[bi].revision += 1u64
+    ed.buffers[bi].edit_min_line = 0u64
     clamp_splits_for_buffer(mut ed, bi)
     let diff_res = git_diff_buffer(ed.buffers[bi])
     ed.buffers[bi].git_marks = diff_res.marks
@@ -185,30 +223,49 @@ pub fn sync_buffer_from_disk(mut ed: Editor, bi: u64, force_read: bool) -> DiskS
             .Unchanged
         }
         .Some(cur_stamp) => {
-            if !force_read {
-                if ed.buffers[bi].disk_state is DiskState.Synced { stamp, .. } {
-                    if stamp == cur_stamp { return .Unchanged }
+            if ed.buffers[bi].disk_state is DiskState.Synced { stamp, hash } {
+                if stamp == cur_stamp {
+                    if !force_read || cur_stamp.len >= LARGE_FILE_THRESHOLD || hash == DiskHash.None {
+                        return .Unchanged
+                    }
                 }
+            }
+            if cur_stamp.len >= LARGE_FILE_THRESHOLD {
+                if ed.buffers[bi].dirty {
+                    ed.buffers[bi].disk_state = .Synced { stamp: cur_stamp, hash: .None }
+                    return .Conflict
+                }
+                let opened = store_open_file(path) catch {
+                    std.Malformed { .. } => {
+                        ed.buffers[bi].disk_state = .Synced { stamp: cur_stamp, hash: .None }
+                        return .DecodeError
+                    }
+                    std.sys.IoError { .. } => {
+                        return .Unchanged
+                    }
+                }
+                let (st, has_h, h) = opened
+                apply_buffer_reload_store(mut ed, bi, move st, cur_stamp, has_h, h)
+                return .Reloaded
             }
             let raw_r = try std.sys.Fs.read(path)
             let .Ok(raw) = raw_r else { return .Unchanged }
             let cur_hash = std.hash.fnv1a(raw.view_of())
             if ed.buffers[bi].disk_state is DiskState.Synced { hash, .. } {
-                if hash == cur_hash {
-                    ed.buffers[bi].disk_state = .Synced { stamp: cur_stamp, hash: cur_hash }
+                if hash == (DiskHash.Fnv1a { value: cur_hash }) {
+                    ed.buffers[bi].disk_state = .Synced { stamp: cur_stamp, hash: .Fnv1a { value: cur_hash } }
                     return .Unchanged
                 }
             }
             if ed.buffers[bi].dirty {
-                ed.buffers[bi].disk_state = .Synced { stamp: cur_stamp, hash: cur_hash }
+                ed.buffers[bi].disk_state = .Synced { stamp: cur_stamp, hash: .Fnv1a { value: cur_hash } }
                 return .Conflict
             }
-            let txt_r = try std.text.from_utf8_slice(raw.view_of())
-            let .Ok(text) = txt_r else {
-                ed.buffers[bi].disk_state = .Synced { stamp: cur_stamp, hash: cur_hash }
+            if !std.bytes.is_valid_utf8(raw.view_of()) {
+                ed.buffers[bi].disk_state = .Synced { stamp: cur_stamp, hash: .Fnv1a { value: cur_hash } }
                 return .DecodeError
             }
-            apply_buffer_reload(mut ed, bi, text, cur_stamp, cur_hash)
+            apply_buffer_reload_bytes(mut ed, bi, raw.view_of(), cur_stamp, cur_hash)
             .Reloaded
         }
     }
@@ -235,8 +292,8 @@ pub fn sync_image_from_disk(mut ed: Editor, ii: u64, force_read: bool) -> DiskSy
             let .Ok(raw) = raw_r else { return .Unchanged }
             let cur_hash = std.hash.fnv1a(raw.view_of())
             if ed.images[ii].disk_state is DiskState.Synced { hash, .. } {
-                if hash == cur_hash {
-                    ed.images[ii].disk_state = .Synced { stamp: cur_stamp, hash: cur_hash }
+                if hash == (DiskHash.Fnv1a { value: cur_hash }) {
+                    ed.images[ii].disk_state = .Synced { stamp: cur_stamp, hash: .Fnv1a { value: cur_hash } }
                     return .Unchanged
                 }
             }
@@ -266,18 +323,32 @@ pub fn editor_reload_active(mut ed: Editor, force: bool) -> bool needs { std.sys
             editor_set_status(mut ed, "File not found on disk: ${buffer_display_name(ed.buffers[bi], ed.cwd)}", true)
             return false
         }
-        let raw_r = try std.sys.Fs.read(path)
-        let .Ok(raw) = raw_r else {
-            editor_set_status(mut ed, "Cannot read file: ${buffer_display_name(ed.buffers[bi], ed.cwd)}", true)
-            return false
+        if stamp.len < LARGE_FILE_THRESHOLD {
+            let raw_r = try std.sys.Fs.read(path)
+            let .Ok(raw) = raw_r else {
+                editor_set_status(mut ed, "Cannot read file: ${buffer_display_name(ed.buffers[bi], ed.cwd)}", true)
+                return false
+            }
+            if !std.bytes.is_valid_utf8(raw.view_of()) {
+                editor_set_status(mut ed, "Cannot decode UTF-8 file: ${buffer_display_name(ed.buffers[bi], ed.cwd)}", true)
+                return false
+            }
+            let hash = std.hash.fnv1a(raw.view_of())
+            apply_buffer_reload_bytes(mut ed, bi, raw.view_of(), stamp, hash)
+        } else {
+            let opened = store_open_file(path) catch {
+                std.Malformed { .. } => {
+                    editor_set_status(mut ed, "Cannot decode UTF-8 file: ${buffer_display_name(ed.buffers[bi], ed.cwd)}", true)
+                    return false
+                }
+                std.sys.IoError { .. } => {
+                    editor_set_status(mut ed, "Cannot read file: ${buffer_display_name(ed.buffers[bi], ed.cwd)}", true)
+                    return false
+                }
+            }
+            let (st, has_h, h) = opened
+            apply_buffer_reload_store(mut ed, bi, move st, stamp, has_h, h)
         }
-        let txt_r = try std.text.from_utf8_slice(raw.view_of())
-        let .Ok(text) = txt_r else {
-            editor_set_status(mut ed, "Cannot decode UTF-8 file: ${buffer_display_name(ed.buffers[bi], ed.cwd)}", true)
-            return false
-        }
-        let hash = std.hash.fnv1a(raw.view_of())
-        apply_buffer_reload(mut ed, bi, text, stamp, hash)
         let name = buffer_display_name(ed.buffers[bi], ed.cwd)
         editor_set_status(mut ed, "Reloaded ${name}", false)
         return true
