@@ -1,0 +1,19 @@
+namespace bim
+
+test "line count label formats singular, plural, and omits images" {
+    let ed = editor_new(".", Config {})
+    assert(line_count_label(ed) == "1 line")
+
+    ed.buffers[0u64] = buffer_from_text(BufferId { raw: 1u64 }, .Some("demo.blood"), "a\nb\nc")
+    assert(line_count_label(ed) == "3 lines")
+
+    ed.images.push(ImageAsset {
+        path: "docs/concept.jpg",
+        format_label: "JPEG",
+        width: 1u32,
+        height: 1u32,
+        frames: [],
+    })
+    ed.splits[0u64].content = SplitContent.Image { image_idx: 0u64 }
+    assert(line_count_label(ed) == "")
+}

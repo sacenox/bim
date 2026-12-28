@@ -588,6 +588,14 @@ priv fn scroll_pct_label(ed: Editor) -> str {
     ""
 }
 
+pub fn line_count_label(ed: Editor) -> str {
+    if editor_active_buffer_idx(ed) is .Some(bi) {
+        let total = ed.buffers[bi].lines.len()
+        return if total == 1u64 { "1 line" } else { "${total} lines" }
+    }
+    ""
+}
+
 priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
     let t = ed.theme
     let pt = chrome_font_size_for(ed.config).to_f32() - 1.0
@@ -657,6 +665,7 @@ priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
             .None => "plain"
         }
     }
+    let lines_lbl = line_count_label(ed)
     let pct_lbl = scroll_pct_label(ed)
     let pend = pending_label(ed)
 
@@ -696,6 +705,9 @@ priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
                 }
             }
             v.text("st_ft", ft, ft_st)
+            if !lines_lbl.is_empty() {
+                v.text("st_lines", lines_lbl, muted_st)
+            }
             if !pct_lbl.is_empty() {
                 v.text("st_pct", pct_lbl, muted_st)
             }
