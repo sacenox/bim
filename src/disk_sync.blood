@@ -177,6 +177,7 @@ priv fn apply_buffer_reload_bytes(mut ed: Editor, bi: u64, raw: [u8], stamp: Dis
     } else {
         let st = store_from_bytes(raw)
         st.source_path = ed.buffers[bi].path.clone()
+        store_close_fd(mut ed.buffers[bi].store)
         ed.buffers[bi].store = st
         ed.buffers[bi].undo_stack.clear()
         ed.buffers[bi].redo_stack.clear()
@@ -186,12 +187,12 @@ priv fn apply_buffer_reload_bytes(mut ed: Editor, bi: u64, raw: [u8], stamp: Dis
         ed.buffers[bi].edit_min_line = 0u64
     }
     clamp_splits_for_buffer(mut ed, bi)
-    let diff_res = git_diff_buffer(ed.buffers[bi])
-    ed.buffers[bi].git_marks = diff_res.marks
-    ed.buffers[bi].git_counts = diff_res.counts
+    ed.buffers[bi].git_diff_dirty = true
+    ed.buffers[bi].git_diff_immediate = true
 }
 
 priv fn apply_buffer_reload_store(mut ed: Editor, bi: u64, move new_store: TextStore, stamp: DiskStamp, has_hash: bool, hash: u64) needs { std.sys.Fs } {
+    store_close_fd(mut ed.buffers[bi].store)
     ed.buffers[bi].store = new_store
     ed.buffers[bi].undo_stack.clear()
     ed.buffers[bi].redo_stack.clear()
@@ -203,9 +204,8 @@ priv fn apply_buffer_reload_store(mut ed: Editor, bi: u64, move new_store: TextS
     ed.buffers[bi].revision += 1u64
     ed.buffers[bi].edit_min_line = 0u64
     clamp_splits_for_buffer(mut ed, bi)
-    let diff_res = git_diff_buffer(ed.buffers[bi])
-    ed.buffers[bi].git_marks = diff_res.marks
-    ed.buffers[bi].git_counts = diff_res.counts
+    ed.buffers[bi].git_diff_dirty = true
+    ed.buffers[bi].git_diff_immediate = true
 }
 
 pub fn sync_buffer_from_disk(mut ed: Editor, bi: u64, force_read: bool) -> DiskSyncOutcome needs { std.sys.Fs } {
@@ -215,9 +215,8 @@ pub fn sync_buffer_from_disk(mut ed: Editor, bi: u64, force_read: bool) -> DiskS
         .None => {
             if ed.buffers[bi].disk_state is DiskState.Synced { .. } {
                 ed.buffers[bi].disk_state = .Missing
-                let diff_res = git_diff_buffer(ed.buffers[bi])
-                ed.buffers[bi].git_marks = diff_res.marks
-                ed.buffers[bi].git_counts = diff_res.counts
+                ed.buffers[bi].git_diff_dirty = true
+                ed.buffers[bi].git_diff_immediate = true
                 return .Removed
             }
             .Unchanged
@@ -235,7 +234,7 @@ pub fn sync_buffer_from_disk(mut ed: Editor, bi: u64, force_read: bool) -> DiskS
                     ed.buffers[bi].disk_state = .Synced { stamp: cur_stamp, hash: .None }
                     return .Conflict
                 }
-                let opened = store_open_file(path) catch {
+                let opened = store_open_file(path, .Lazy) catch {
                     std.Malformed { .. } => {
                         ed.buffers[bi].disk_state = .Synced { stamp: cur_stamp, hash: .None }
                         return .DecodeError
@@ -336,7 +335,7 @@ pub fn editor_reload_active(mut ed: Editor, force: bool) -> bool needs { std.sys
             let hash = std.hash.fnv1a(raw.view_of())
             apply_buffer_reload_bytes(mut ed, bi, raw.view_of(), stamp, hash)
         } else {
-            let opened = store_open_file(path) catch {
+            let opened = store_open_file(path, .Lazy) catch {
                 std.Malformed { .. } => {
                     editor_set_status(mut ed, "Cannot decode UTF-8 file: ${buffer_display_name(ed.buffers[bi], ed.cwd)}", true)
                     return false
@@ -391,8 +390,9 @@ pub fn editor_sync_open_files(mut ed: Editor, hinted_paths: [str], force_all: bo
     for bi in 0u64..ed.buffers.len() {
         let .Some(bp) = ed.buffers[bi].path.clone() else { continue }
         let hinted = force_all
-            || hints.contains(std.path.normalize(bp))
-            || hints.contains(canonical_match_path(bp))
+            || (!hints.is_empty()
+                && (hints.contains(std.path.normalize(bp))
+                    || hints.contains(canonical_match_path(bp))))
         let outcome = sync_buffer_from_disk(mut ed, bi, hinted)
         let is_act = match active_bi {
             .Some(idx) => idx == bi
@@ -447,8 +447,9 @@ pub fn editor_sync_open_files(mut ed: Editor, hinted_paths: [str], force_all: bo
     for ii in 0u64..ed.images.len() {
         let ip = ed.images[ii].path.clone()
         let hinted = force_all
-            || hints.contains(std.path.normalize(ip))
-            || hints.contains(canonical_match_path(ip))
+            || (!hints.is_empty()
+                && (hints.contains(std.path.normalize(ip))
+                    || hints.contains(canonical_match_path(ip))))
         let outcome = sync_image_from_disk(mut ed, ii, hinted)
         let is_act = match active_ii {
             .Some(idx) => idx == ii
@@ -508,7 +509,7 @@ priv fn tree_entries_equal(a: [TreeEntry], b: [TreeEntry]) -> bool {
     true
 }
 
-priv fn git_status_map_equal(a: Map<str, FileGitStatus>, b: Map<str, FileGitStatus>) -> bool {
+pub fn git_status_map_equal(a: Map<str, FileGitStatus>, b: Map<str, FileGitStatus>) -> bool {
     if a.len() != b.len() { return false }
     let keys = a.keys_view()
     for i in 0u64..keys.len() {

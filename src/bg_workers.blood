@@ -1,0 +1,339 @@
+namespace bim
+
+pub const GIT_EDIT_DEBOUNCE_NS: u64 = 120_000_000u64
+
+pub enum GitReq {
+    RefreshWorkspace {
+        pub cwd: str,
+        pub check_meta: bool,
+        pub force_invalidate: bool,
+    },
+    DiffBuffer {
+        pub buffer_id: BufferId,
+        pub revision: u64,
+        pub cwd: str,
+        pub path: str,
+        pub bytes: Vec<u8>,
+        pub line_count: u64,
+    },
+}
+
+pub enum GitResp {
+    Workspace {
+        pub branch: Option<str>,
+        pub status: Map<str, FileGitStatus>,
+        pub head_changed: bool,
+    },
+    BufferDiff {
+        pub buffer_id: BufferId,
+        pub revision: u64,
+        pub result: GitDiffResult,
+    },
+}
+
+pub struct IndexReq {
+    pub buffer_id: BufferId,
+    pub path: str,
+    pub start_file_off: u64,
+    pub file_size: u64,
+}
+
+pub struct IndexResp {
+    pub buffer_id: BufferId,
+    pub batch: IndexBatch,
+}
+
+priv struct PendingDiffReq {
+    pub buffer_id: BufferId,
+    pub revision: u64,
+    pub cwd: str,
+    pub path: str,
+    pub bytes: Vec<u8>,
+    pub line_count: u64,
+}
+
+priv fn push_coalesced_diff(mut diffs: Vec<PendingDiffReq>, move next: PendingDiffReq) {
+    for i in 0u64..diffs.len() {
+        if diffs[i].buffer_id == next.buffer_id {
+            if next.revision >= diffs[i].revision {
+                diffs[i] = next
+            }
+            return
+        }
+    }
+    diffs.push(move next)
+}
+
+pub fn run_git_worker(
+    req_ch: std.sync.Channel<GitReq>,
+    resp_ch: std.sync.Channel<GitResp>,
+) needs { std.sys.Fs } {
+    let cache = GitCache {}
+    loop {
+        let first_r = try req_ch.recv()
+        let .Ok(first) = first_r else { break }
+        let want_ws = false
+        let ws_cwd = ""
+        let ws_check_meta = false
+        let ws_force_inv = false
+        let diffs: Vec<PendingDiffReq> = []
+
+        match move first {
+            .RefreshWorkspace { cwd, check_meta, force_invalidate } => {
+                want_ws = true
+                ws_cwd = cwd
+                ws_check_meta = check_meta
+                ws_force_inv = force_invalidate
+            }
+            .DiffBuffer { buffer_id, revision, cwd, path, bytes, line_count } => {
+                push_coalesced_diff(mut diffs, PendingDiffReq {
+                    buffer_id,
+                    revision,
+                    cwd,
+                    path,
+                    bytes,
+                    line_count,
+                })
+            }
+        }
+
+        loop {
+            match req_ch.try_recv() {
+                .Ok(more) => {
+                    match move more {
+                        .RefreshWorkspace { cwd, check_meta, force_invalidate } => {
+                            want_ws = true
+                            ws_cwd = cwd
+                            ws_check_meta = ws_check_meta || check_meta
+                            ws_force_inv = ws_force_inv || force_invalidate
+                        }
+                        .DiffBuffer { buffer_id, revision, cwd, path, bytes, line_count } => {
+                            push_coalesced_diff(mut diffs, PendingDiffReq {
+                                buffer_id,
+                                revision,
+                                cwd,
+                                path,
+                                bytes,
+                                line_count,
+                            })
+                        }
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+
+        if want_ws {
+            let head_changed = if ws_force_inv {
+                git_cache_invalidate_head(mut cache)
+                cache.meta_stamp = git_cache_read_meta_stamp(mut cache, ws_cwd)
+                true
+            } else if ws_check_meta {
+                git_cache_sync_meta(mut cache, ws_cwd)
+            } else {
+                false
+            }
+            let branch = git_cache_branch(mut cache, ws_cwd)
+            let status = git_cache_worktree_statuses(mut cache, ws_cwd)
+            let _ = resp_ch.try_send(GitResp.Workspace { branch, status, head_changed })
+        }
+
+        for i in 0u64..diffs.len() {
+            let req = std.mem.replace(mut diffs[i], PendingDiffReq {
+                buffer_id: BufferId { raw: 0u64 },
+                revision: 0u64,
+                cwd: "",
+                path: "",
+                bytes: [],
+                line_count: 0u64,
+            })
+            let result = git_diff_bytes_cached(mut cache, req.cwd, req.path, req.bytes.view_of(), req.line_count)
+            let _ = resp_ch.try_send(GitResp.BufferDiff {
+                buffer_id: req.buffer_id,
+                revision: req.revision,
+                result,
+            })
+        }
+    }
+}
+
+pub fn run_index_worker(
+    req_ch: std.sync.Channel<IndexReq>,
+    resp_ch: std.sync.Channel<IndexResp>,
+) needs { std.sys.Fs } {
+    loop {
+        let req_r = try req_ch.recv()
+        let .Ok(req) = req_r else { break }
+        let fd_r = try std.sys.Fs.open(req.path, .Read)
+        let .Ok(fd) = fd_r else {
+            let _ = resp_ch.try_send(IndexResp {
+                buffer_id: req.buffer_id,
+                batch: IndexBatch {
+                    start_file_off: req.start_file_off,
+                    chunks: [],
+                    next_file_off: req.file_size,
+                    done: true,
+                    ends_with_nl: false,
+                    valid_utf8: true,
+                },
+            })
+            continue
+        }
+        let off = req.start_file_off
+        while off < req.file_size && !req_ch.is_closed() && !resp_ch.is_closed() {
+            let batch = store_index_range_from_fd(fd, off, INDEX_BATCH_BYTES, req.file_size)
+            let done = batch.done || !batch.valid_utf8 || batch.next_file_off <= off
+            let next_off = batch.next_file_off
+            let sent = resp_ch.try_send(IndexResp {
+                buffer_id: req.buffer_id,
+                batch,
+            })
+            if sent is .Err(_) || done {
+                break
+            }
+            off = next_off
+        }
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+pub fn dispatch_bg_jobs(
+    mut ed: Editor,
+    now_ns: u64,
+    last_edit_ns: u64,
+    mut git_in_flight: Map<BufferId, u64>,
+    git_req_ch: std.sync.Channel<GitReq>,
+    idx_req_ch: std.sync.Channel<IndexReq>,
+) needs { std.sys.Fs } {
+    if ed.git_status_dirty {
+        ed.git_status_dirty = false
+        let _ = git_req_ch.try_send(GitReq.RefreshWorkspace {
+            cwd: ed.cwd.clone(),
+            check_meta: true,
+            force_invalidate: false,
+        })
+    }
+
+    for bi in 0u64..ed.buffers.len() {
+        let bid = ed.buffers[bi].id
+        if ed.buffers[bi].store.index_state is IndexState.Partial { indexed_file_off, file_size } {
+            if !ed.buffers[bi].store.index_dispatched {
+                if ed.buffers[bi].store.source_path.clone() is .Some(src_path) {
+                    ed.buffers[bi].store.index_dispatched = true
+                    let _ = idx_req_ch.try_send(IndexReq {
+                        buffer_id: bid,
+                        path: src_path,
+                        start_file_off: indexed_file_off,
+                        file_size,
+                    })
+                }
+            }
+        }
+        if !ed.buffers[bi].git_diff_dirty { continue }
+        if store_is_indexing(ed.buffers[bi].store) { continue }
+        let blen = buffer_byte_len(ed.buffers[bi])
+        if blen > GIT_DIFF_MAX_BYTES {
+            ed.buffers[bi].git_diff_dirty = false
+            ed.buffers[bi].git_diff_immediate = false
+            ed.buffers[bi].git_marks = []
+            ed.buffers[bi].git_counts = GitCounts {}
+            ed.buffers[bi].git_diff_revision = ed.buffers[bi].revision
+            continue
+        }
+        let .Some(bpath) = ed.buffers[bi].path.clone() else {
+            ed.buffers[bi].git_diff_dirty = false
+            ed.buffers[bi].git_diff_immediate = false
+            continue
+        }
+        let rev = ed.buffers[bi].revision
+        if git_in_flight.lookup(bid) == .Some(rev) {
+            ed.buffers[bi].git_diff_dirty = false
+            ed.buffers[bi].git_diff_immediate = false
+            continue
+        }
+        let ready = ed.buffers[bi].git_diff_immediate || now_ns >= last_edit_ns + GIT_EDIT_DEBOUNCE_NS
+        if !ready { continue }
+        let cur_bytes = store_extract_bytes(ed.buffers[bi].store, 0u64, ed.buffers[bi].store.total_bytes)
+        let line_count = buffer_line_count(ed.buffers[bi])
+        ed.buffers[bi].git_diff_dirty = false
+        ed.buffers[bi].git_diff_immediate = false
+        git_in_flight.insert(bid, rev)
+        let _ = git_req_ch.try_send(GitReq.DiffBuffer {
+            buffer_id: bid,
+            revision: rev,
+            cwd: ed.cwd.clone(),
+            path: bpath,
+            bytes: move cur_bytes,
+            line_count,
+        })
+    }
+}
+
+pub fn drain_bg_responses(
+    mut ed: Editor,
+    mut git_in_flight: Map<BufferId, u64>,
+    git_resp_ch: std.sync.Channel<GitResp>,
+    idx_resp_ch: std.sync.Channel<IndexResp>,
+) -> bool {
+    let changed = false
+    loop {
+        match git_resp_ch.try_recv() {
+            .Ok(resp) => {
+                match move resp {
+                    .Workspace { branch, status, head_changed } => {
+                        if ed.git_branch != branch {
+                            ed.git_branch = branch
+                            changed = true
+                        }
+                        if !git_status_map_equal(ed.tree.git_status, status) {
+                            ed.tree.git_status = status
+                            changed = true
+                        }
+                        if head_changed {
+                            for bi in 0u64..ed.buffers.len() {
+                                ed.buffers[bi].git_diff_dirty = true
+                                ed.buffers[bi].git_diff_immediate = true
+                                let _ = git_in_flight.remove(ed.buffers[bi].id)
+                            }
+                        }
+                    }
+                    .BufferDiff { buffer_id, revision, result } => {
+                        if git_in_flight.lookup(buffer_id) == .Some(revision) {
+                            let _ = git_in_flight.remove(buffer_id)
+                        }
+                        if editor_find_buffer_idx(ed, buffer_id) is .Some(bi) {
+                            if revision >= ed.buffers[bi].git_diff_revision {
+                                ed.buffers[bi].git_marks = result.marks
+                                ed.buffers[bi].git_counts = result.counts
+                                ed.buffers[bi].git_diff_revision = revision
+                                changed = true
+                            }
+                        }
+                    }
+                }
+            }
+            .Err(_) => break
+        }
+    }
+
+    loop {
+        match idx_resp_ch.try_recv() {
+            .Ok(resp) => {
+                if editor_find_buffer_idx(ed, resp.buffer_id) is .Some(bi) {
+                    let valid = resp.batch.valid_utf8
+                    if store_append_index_batch(mut ed.buffers[bi].store, resp.batch) {
+                        changed = true
+                    }
+                    if !valid {
+                        let name = buffer_display_name(ed.buffers[bi], ed.cwd)
+                        editor_set_status(mut ed, "Invalid UTF-8 detected in tail of ${name}", true)
+                        changed = true
+                    }
+                }
+            }
+            .Err(_) => break
+        }
+    }
+
+    changed
+}

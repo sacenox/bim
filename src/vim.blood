@@ -80,7 +80,7 @@ priv fn paste_normal(mut ed: Editor, bi: u64, after: bool, force_charwise: bool)
     }
     sync_desired_vcol(mut ed, bi)
     editor_ensure_cursor_visible(mut ed)
-    editor_refresh_active_git(mut ed)
+    editor_mark_active_git_dirty(mut ed)
 }
 
 priv fn paste_over_visual(mut ed: Editor, bi: u64, force_charwise: bool) needs { std.sys.Fs } {
@@ -104,7 +104,7 @@ priv fn paste_over_visual(mut ed: Editor, bi: u64, force_charwise: bool) needs {
             }
             sync_desired_vcol(mut ed, bi)
             editor_ensure_cursor_visible(mut ed)
-            editor_refresh_active_git(mut ed)
+            editor_mark_active_git_dirty(mut ed)
         }
         .VisualLine { anchor_line } => {
             push_undo(mut ed.buffers[bi], cur)
@@ -113,7 +113,7 @@ priv fn paste_over_visual(mut ed: Editor, bi: u64, force_charwise: bool) needs {
             ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], next, ret_insert)
             sync_desired_vcol(mut ed, bi)
             editor_ensure_cursor_visible(mut ed)
-            editor_refresh_active_git(mut ed)
+            editor_mark_active_git_dirty(mut ed)
         }
         _ => ()
     }
@@ -431,7 +431,7 @@ priv fn handle_tree_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { st
                     tree_toggle_expand(mut ed.tree, ed.tree.selected)
                 } else {
                     let p = ed.tree.entries[ed.tree.selected].path.clone()
-                    editor_open_path(mut ed, p, false)
+                    editor_open_path(mut ed, p)
                 }
             }
         }
@@ -448,7 +448,7 @@ priv fn handle_tree_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { st
                         tree_toggle_expand(mut ed.tree, ed.tree.selected)
                     } else {
                         let p = ed.tree.entries[ed.tree.selected].path.clone()
-                        editor_open_path(mut ed, p, false)
+                        editor_open_path(mut ed, p)
                     }
                 }
             } else if ch == 'h' {
@@ -473,7 +473,7 @@ priv fn handle_tree_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { st
             } else if ch == 'v' {
                 if ed.tree.selected < ed.tree.entries.len() && !ed.tree.entries[ed.tree.selected].is_dir {
                     let p = ed.tree.entries[ed.tree.selected].path.clone()
-                    editor_open_path(mut ed, p, true)
+                    editor_open_path(mut ed, p, OpenOptions { in_vsplit: true })
                 }
             } else if ch == 'a' {
                 ed.tree.prompt_kind = .Create
@@ -640,7 +640,7 @@ pub fn exec_ex_command(mut ed: Editor, raw_cmd: str) needs { std.sys.Fs } {
         if arg.is_empty() {
             let _ = editor_reload_active(mut ed, force)
         } else {
-            editor_open_path(mut ed, arg, false)
+            editor_open_path(mut ed, arg)
             if force {
                 let _ = editor_reload_active(mut ed, true)
             }
@@ -780,6 +780,9 @@ priv fn apply_motion_normal(mut ed: Editor, bi: u64, key: ui.KeyIn, count: u64) 
                 return true
             }
             if ch == 'G' {
+                if count <= 1u64 || count > buffer_line_count(ed.buffers[bi]) {
+                    store_finish_indexing(mut ed.buffers[bi].store)
+                }
                 let total_l = buffer_line_count(ed.buffers[bi])
                 let target = if count > 1u64 {
                     count - 1u64
@@ -853,7 +856,7 @@ priv fn apply_operator_motion(mut ed: Editor, bi: u64, op: PendingOp, key: ui.Ke
                 let (yanked, next) = delete_lines(mut ed.buffers[bi], cur.line, l1)
                 set_yank(mut ed, yanked, .Linewise)
                 ed.splits[sp].cursor = next
-                editor_refresh_active_git(mut ed)
+                editor_mark_active_git_dirty(mut ed)
             }
             .Change => {
                 push_undo(mut ed.buffers[bi], cur)
@@ -863,7 +866,7 @@ priv fn apply_operator_motion(mut ed: Editor, bi: u64, op: PendingOp, key: ui.Ke
                 let inserted = insert_lines_before(mut ed.buffers[bi], cur.line, repeat_spaces(indent))
                 ed.splits[sp].cursor = Pos { line: inserted.line, col: indent }
                 ed.mode = .Insert
-                editor_refresh_active_git(mut ed)
+                editor_mark_active_git_dirty(mut ed)
             }
             .Yank => {
                 let yanked = extract_lines(mut ed.buffers[bi], cur.line, l1)
@@ -921,7 +924,7 @@ priv fn apply_operator_motion(mut ed: Editor, bi: u64, op: PendingOp, key: ui.Ke
                 let (y, next) = delete_lines(mut ed.buffers[bi], cur.line, l1)
                 set_yank(mut ed, y, .Linewise)
                 ed.splits[sp].cursor = next
-                editor_refresh_active_git(mut ed)
+                editor_mark_active_git_dirty(mut ed)
             } else if op == PendingOp.Yank {
                 set_yank(mut ed, extract_lines(mut ed.buffers[bi], cur.line, l1), .Linewise)
             }
@@ -933,19 +936,20 @@ priv fn apply_operator_motion(mut ed: Editor, bi: u64, op: PendingOp, key: ui.Ke
                 let (y, next) = delete_lines(mut ed.buffers[bi], l0, cur.line)
                 set_yank(mut ed, y, .Linewise)
                 ed.splits[sp].cursor = next
-                editor_refresh_active_git(mut ed)
+                editor_mark_active_git_dirty(mut ed)
             } else if op == PendingOp.Yank {
                 set_yank(mut ed, extract_lines(mut ed.buffers[bi], l0, cur.line), .Linewise)
             }
             return
         } else if ch == 'G' {
+            store_finish_indexing(mut ed.buffers[bi].store)
             let last = buffer_line_count(ed.buffers[bi]) - 1u64
             if op == PendingOp.Delete {
                 push_undo(mut ed.buffers[bi], cur)
                 let (y, next) = delete_lines(mut ed.buffers[bi], cur.line, last)
                 set_yank(mut ed, y, .Linewise)
                 ed.splits[sp].cursor = next
-                editor_refresh_active_git(mut ed)
+                editor_mark_active_git_dirty(mut ed)
             } else if op == PendingOp.Yank {
                 set_yank(mut ed, extract_lines(mut ed.buffers[bi], cur.line, last), .Linewise)
             }
@@ -959,7 +963,7 @@ priv fn apply_operator_motion(mut ed: Editor, bi: u64, op: PendingOp, key: ui.Ke
             let (yanked, next) = delete_range(mut ed.buffers[bi], cur, target, inclusive)
             set_yank(mut ed, yanked, .Charwise)
             ed.splits[sp].cursor = next
-            editor_refresh_active_git(mut ed)
+            editor_mark_active_git_dirty(mut ed)
         }
         .Change => {
             push_undo(mut ed.buffers[bi], cur)
@@ -967,7 +971,7 @@ priv fn apply_operator_motion(mut ed: Editor, bi: u64, op: PendingOp, key: ui.Ke
             set_yank(mut ed, yanked, .Charwise)
             ed.splits[sp].cursor = next
             ed.mode = .Insert
-            editor_refresh_active_git(mut ed)
+            editor_mark_active_git_dirty(mut ed)
         }
         .Yank => {
             let yanked = extract_range(mut ed.buffers[bi], cur, target, inclusive)
@@ -999,7 +1003,7 @@ priv fn handle_insert_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods,
             ed.splits[sp].cursor = insert_str(mut ed.buffers[bi], ed.splits[sp].cursor, txt)
             sync_desired_vcol(mut ed, bi)
             editor_ensure_cursor_visible(mut ed)
-            editor_refresh_active_git(mut ed)
+            editor_mark_active_git_dirty(mut ed)
         }
         return
     }
@@ -1010,7 +1014,7 @@ priv fn handle_insert_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods,
                 ed.splits[sp].cursor = insert_str(mut ed.buffers[bi], ed.splits[sp].cursor, payload.text)
                 sync_desired_vcol(mut ed, bi)
                 editor_ensure_cursor_visible(mut ed)
-                editor_refresh_active_git(mut ed)
+                editor_mark_active_git_dirty(mut ed)
             }
         }
         return
@@ -1029,7 +1033,7 @@ priv fn handle_insert_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods,
         ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], next, true)
         sync_desired_vcol(mut ed, bi)
         editor_ensure_cursor_visible(mut ed)
-        editor_refresh_active_git(mut ed)
+        editor_mark_active_git_dirty(mut ed)
         editor_set_status(mut ed, "Cut line", false)
         return
     }
@@ -1050,24 +1054,24 @@ priv fn handle_insert_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods,
             let c = ed.splits[sp].cursor
             ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], Pos { line: c.line, col: if c.col > 0u64 { c.col - 1u64 } else { 0u64 } }, false)
             sync_desired_vcol(mut ed, bi)
-            editor_refresh_active_git(mut ed)
+            editor_mark_active_git_dirty(mut ed)
         }
         .Enter => {
             ed.splits[sp].cursor = insert_newline_autoindent(mut ed.buffers[bi], ed.splits[sp].cursor)
             sync_desired_vcol(mut ed, bi)
             editor_ensure_cursor_visible(mut ed)
-            editor_refresh_active_git(mut ed)
+            editor_mark_active_git_dirty(mut ed)
         }
         .Backspace => {
             ed.splits[sp].cursor = backspace(mut ed.buffers[bi], ed.splits[sp].cursor)
             sync_desired_vcol(mut ed, bi)
             editor_ensure_cursor_visible(mut ed)
-            editor_refresh_active_git(mut ed)
+            editor_mark_active_git_dirty(mut ed)
         }
         .Delete => {
             let (_, next) = delete_char_at(mut ed.buffers[bi], ed.splits[sp].cursor)
             ed.splits[sp].cursor = next
-            editor_refresh_active_git(mut ed)
+            editor_mark_active_git_dirty(mut ed)
         }
         .Tab => {
             ed.splits[sp].cursor = insert_str(mut ed.buffers[bi], ed.splits[sp].cursor, repeat_spaces(ed.config.tab_width))
@@ -1148,7 +1152,7 @@ priv fn handle_visual_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods)
                 exit_visual_mode(mut ed)
                 ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], next, ret_insert)
                 editor_set_status(mut ed, "Cut", false)
-                editor_refresh_active_git(mut ed)
+                editor_mark_active_git_dirty(mut ed)
             }
             .VisualLine { anchor_line } => {
                 push_undo(mut ed.buffers[bi], cur)
@@ -1158,7 +1162,7 @@ priv fn handle_visual_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods)
                 exit_visual_mode(mut ed)
                 ed.splits[sp].cursor = clamp_pos(ed.buffers[bi], next, ret_insert)
                 editor_set_status(mut ed, "Cut", false)
-                editor_refresh_active_git(mut ed)
+                editor_mark_active_git_dirty(mut ed)
             }
             _ => ()
         }
@@ -1219,17 +1223,17 @@ priv fn handle_visual_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods)
                         } else {
                             exit_visual_mode(mut ed)
                         }
-                        editor_refresh_active_git(mut ed)
+                        editor_mark_active_git_dirty(mut ed)
                     } else if ch == '>' {
                         push_undo(mut ed.buffers[bi], cur)
                         indent_lines(mut ed.buffers[bi], anchor.line, cur.line, ed.config.tab_width)
                         exit_visual_mode(mut ed)
-                        editor_refresh_active_git(mut ed)
+                        editor_mark_active_git_dirty(mut ed)
                     } else if ch == '<' {
                         push_undo(mut ed.buffers[bi], cur)
                         dedent_lines(mut ed.buffers[bi], anchor.line, cur.line, ed.config.tab_width)
                         exit_visual_mode(mut ed)
-                        editor_refresh_active_git(mut ed)
+                        editor_mark_active_git_dirty(mut ed)
                     }
                 }
                 .VisualLine { anchor_line } => {
@@ -1248,17 +1252,17 @@ priv fn handle_visual_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods)
                         } else {
                             exit_visual_mode(mut ed)
                         }
-                        editor_refresh_active_git(mut ed)
+                        editor_mark_active_git_dirty(mut ed)
                     } else if ch == '>' {
                         push_undo(mut ed.buffers[bi], cur)
                         indent_lines(mut ed.buffers[bi], anchor_line, cur.line, ed.config.tab_width)
                         exit_visual_mode(mut ed)
-                        editor_refresh_active_git(mut ed)
+                        editor_mark_active_git_dirty(mut ed)
                     } else if ch == '<' {
                         push_undo(mut ed.buffers[bi], cur)
                         dedent_lines(mut ed.buffers[bi], anchor_line, cur.line, ed.config.tab_width)
                         exit_visual_mode(mut ed)
-                        editor_refresh_active_git(mut ed)
+                        editor_mark_active_git_dirty(mut ed)
                     }
                 }
                 _ => ()
@@ -1329,7 +1333,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
                             let cur = ed.splits[ed.active_split].cursor
                             push_undo(mut ed.buffers[bi], cur)
                             ed.splits[ed.active_split].cursor = replace_char_at(mut ed.buffers[bi], cur, ch)
-                            editor_refresh_active_git(mut ed)
+                            editor_mark_active_git_dirty(mut ed)
                         }
                     }
                 }
@@ -1343,7 +1347,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
                             let cur = ed.splits[ed.active_split].cursor
                             push_undo(mut ed.buffers[bi], cur)
                             indent_lines(mut ed.buffers[bi], cur.line, cur.line + count - 1u64, ed.config.tab_width)
-                            editor_refresh_active_git(mut ed)
+                            editor_mark_active_git_dirty(mut ed)
                         }
                     }
                 }
@@ -1357,7 +1361,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
                             let cur = ed.splits[ed.active_split].cursor
                             push_undo(mut ed.buffers[bi], cur)
                             dedent_lines(mut ed.buffers[bi], cur.line, cur.line + count - 1u64, ed.config.tab_width)
-                            editor_refresh_active_git(mut ed)
+                            editor_mark_active_git_dirty(mut ed)
                         }
                     }
                 }
@@ -1398,7 +1402,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
             ed.splits[sp].cursor = next
             sync_desired_vcol(mut ed, bi)
             editor_ensure_cursor_visible(mut ed)
-            editor_refresh_active_git(mut ed)
+            editor_mark_active_git_dirty(mut ed)
             editor_set_status(mut ed, "Cut line", false)
         }
         return
@@ -1427,7 +1431,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
                         ed.splits[sp].cursor = pos
                         sync_desired_vcol(mut ed, bi)
                         editor_ensure_cursor_visible(mut ed)
-                        editor_refresh_active_git(mut ed)
+                        editor_mark_active_git_dirty(mut ed)
                     }
                 }
             }
@@ -1515,7 +1519,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
             ed.splits[sp].cursor = Pos { line: pos.line, col: indent }
             ed.mode = .Insert
             editor_ensure_cursor_visible(mut ed)
-            editor_refresh_active_git(mut ed)
+            editor_mark_active_git_dirty(mut ed)
         } else if ch == 'O' {
             push_undo(mut ed.buffers[bi], cur)
             let indent = leading_spaces(buffer_line(mut ed.buffers[bi], cur.line))
@@ -1523,7 +1527,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
             ed.splits[sp].cursor = Pos { line: pos.line, col: indent }
             ed.mode = .Insert
             editor_ensure_cursor_visible(mut ed)
-            editor_refresh_active_git(mut ed)
+            editor_mark_active_git_dirty(mut ed)
         } else if ch == 'x' {
             push_undo(mut ed.buffers[bi], cur)
             let acc = ""
@@ -1536,7 +1540,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
             set_yank(mut ed, acc, .Charwise)
             ed.splits[sp].cursor = p
             sync_desired_vcol(mut ed, bi)
-            editor_refresh_active_git(mut ed)
+            editor_mark_active_git_dirty(mut ed)
         } else if ch == 'X' {
             if cur.col > 0u64 {
                 push_undo(mut ed.buffers[bi], cur)
@@ -1544,7 +1548,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
                 set_yank(mut ed, removed, .Charwise)
                 ed.splits[sp].cursor = next
                 sync_desired_vcol(mut ed, bi)
-                editor_refresh_active_git(mut ed)
+                editor_mark_active_git_dirty(mut ed)
             }
         } else if ch == 'D' {
             push_undo(mut ed.buffers[bi], cur)
@@ -1553,7 +1557,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
                 let (y, next) = delete_range(mut ed.buffers[bi], cur, Pos { line: cur.line, col: len - 1u64 }, true)
                 set_yank(mut ed, y, .Charwise)
                 ed.splits[sp].cursor = next
-                editor_refresh_active_git(mut ed)
+                editor_mark_active_git_dirty(mut ed)
             }
         } else if ch == 'C' {
             push_undo(mut ed.buffers[bi], cur)
@@ -1564,7 +1568,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
             }
             ed.splits[sp].cursor = clamp_pos_io(mut ed.buffers[bi], cur, true)
             ed.mode = .Insert
-            editor_refresh_active_git(mut ed)
+            editor_mark_active_git_dirty(mut ed)
         } else if ch == 'Y' {
             set_yank(mut ed, extract_lines(mut ed.buffers[bi], cur.line, cur.line), .Linewise)
             editor_set_status(mut ed, "Yanked line", false)
@@ -1606,13 +1610,13 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
                 ed.splits[sp].cursor = pos
                 sync_desired_vcol(mut ed, bi)
                 editor_ensure_cursor_visible(mut ed)
-                editor_refresh_active_git(mut ed)
+                editor_mark_active_git_dirty(mut ed)
             }
         } else if ch == 'J' {
             push_undo(mut ed.buffers[bi], cur)
             ed.splits[sp].cursor = join_line(mut ed.buffers[bi], cur.line)
             sync_desired_vcol(mut ed, bi)
-            editor_refresh_active_git(mut ed)
+            editor_mark_active_git_dirty(mut ed)
         } else if ch == 'v' {
             ed.visual_return_insert = false
             ed.mode = .Visual { anchor: cur }

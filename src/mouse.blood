@@ -376,7 +376,7 @@ priv fn middle_paste_in_split(mut ed: Editor, split_idx: u64, bi: u64, clicked_p
             ed.splits[sp].cursor = insert_str(mut ed.buffers[act_bi], ed.splits[sp].cursor, payload.text)
             update_desired_vcol_for(mut ed, sp, act_bi)
             ensure_split_cursor_visible(mut ed, sp, act_bi)
-            editor_refresh_active_git(mut ed)
+            editor_mark_active_git_dirty(mut ed)
         }
         return
     }
@@ -393,7 +393,7 @@ priv fn middle_paste_in_split(mut ed: Editor, split_idx: u64, bi: u64, clicked_p
     }
     update_desired_vcol_for(mut ed, split_idx, bi)
     ensure_split_cursor_visible(mut ed, split_idx, bi)
-    editor_refresh_active_git(mut ed)
+    editor_mark_active_git_dirty(mut ed)
 }
 
 pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.Button, mods: ui.Mods, x: f32, y: f32, t_ns: u64) -> MouseRoute needs { std.sys.Fs } {

@@ -14,7 +14,7 @@ test "disk sync reloads clean buffer, clamps splits, and keeps undo" {
         write_file_str(fpath, "line one\nline two\nline three\nline four\n")
 
         let ed = editor_new(root, default_config())
-        editor_open_path(mut ed, fpath, false)
+        editor_open_path(mut ed, fpath)
         editor_vsplit(mut ed, .None)
         ed.splits[0u64].cursor = Pos { line: 3u64, col: 4u64 }
         ed.splits[1u64].cursor = Pos { line: 2u64, col: 5u64 }
@@ -49,7 +49,7 @@ test "disk sync protects dirty buffer and supports :e!" {
         write_file_str(fpath, "initial\n")
 
         let ed = editor_new(root, default_config())
-        editor_open_path(mut ed, fpath, false)
+        editor_open_path(mut ed, fpath)
         let _ = insert_str(mut ed.buffers[0u64], Pos { line: 0u64, col: 0u64 }, "local ")
         assert(ed.buffers[0u64].dirty)
 
@@ -85,7 +85,7 @@ test "disk sync ignores own save even after immediate typing" {
         write_file_str(fpath, "alpha\n")
 
         let ed = editor_new(root, default_config())
-        editor_open_path(mut ed, fpath, false)
+        editor_open_path(mut ed, fpath)
         let _ = insert_str(mut ed.buffers[0u64], Pos { line: 0u64, col: 5u64 }, " beta")
         editor_save_active(mut ed, .None)
         assert(!ed.buffers[0u64].dirty)
@@ -111,7 +111,7 @@ test "disk sync handles external deletion and recreation" {
         write_file_str(fpath, "still here\n")
 
         let ed = editor_new(root, default_config())
-        editor_open_path(mut ed, fpath, false)
+        editor_open_path(mut ed, fpath)
         std.sys.Fs.remove(fpath) catch { std.sys.IoError { .. } => assert(false) }
 
         let hints: Vec<str> = [fpath.clone()]
@@ -140,7 +140,7 @@ test "disk sync reloads opened svg image preserving zoom and gpu handle" {
         write_file_str(ipath, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><rect width=\"16\" height=\"16\" fill=\"#ff0000\"/></svg>")
 
         let ed = editor_new(root, default_config())
-        editor_open_path(mut ed, ipath, false)
+        editor_open_path(mut ed, ipath)
         assert(ed.images.len() == 1u64)
         ed.images[0u64].zoom = 2.0
         ed.images[0u64].uploaded_frame = 0u64
@@ -169,7 +169,7 @@ test "live watch updates tree and open buffer on disk changes" {
         let ed = editor_new(root, default_config())
         let _ = ed.tree.expanded.insert(sub.clone())
         tree_refresh(mut ed.tree)
-        editor_open_path(mut ed, f1, false)
+        editor_open_path(mut ed, f1)
         assert(ed.tree.entries.len() == 2u64)
 
         let wcfg = watch.Config.new()
@@ -215,5 +215,89 @@ test "live watch updates tree and open buffer on disk changes" {
         tree_refresh(mut ed.tree)
         assert(!ed.tree.expanded.contains(sub))
         assert(ed.tree.entries.len() == 1u64)
+    }
+}
+
+priv fn run_git(root: str, args: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = root.clone()
+    cmd.args = args.clone()
+    let _ = std.sys.Process.run(cmd) catch { _ => assert(false) }
+}
+
+test "git cache reuses head blobs, invalidates on commit, and runs async worker" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bim_git_cache") catch { std.sys.IoError { .. } => { assert(false); return } }
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let fpath = std.path.join(root, "sample.txt")
+        write_file_str(fpath, "one\ntwo\nthree\n")
+
+        run_git(root, ["init"])
+        run_git(root, ["config", "user.email", "test@example.com"])
+        run_git(root, ["config", "user.name", "Test"])
+        run_git(root, ["add", "sample.txt"])
+        run_git(root, ["commit", "-m", "init"])
+
+        let cache = GitCache {}
+        let _ = git_cache_sync_meta(mut cache, root)
+        let b = buffer_open_file(BufferId { raw: 1u64 }, fpath) catch { _ => { assert(false); return } }
+        let d0 = git_diff_buffer_cached(mut cache, root, b)
+        assert(d0.counts.added == 0u64 && d0.counts.modified == 0u64 && d0.counts.deleted == 0u64)
+        assert(cache.head_blobs.len() == 1u64)
+
+        let _ = insert_str(mut b, Pos { line: 1u64, col: 0u64 }, "edited ")
+        let d1 = git_diff_buffer_cached(mut cache, root, b)
+        assert(d1.counts.modified == 1u64)
+        assert(!git_cache_sync_meta(mut cache, root))
+
+        buffer_save(mut b) catch { _ => assert(false) }
+        run_git(root, ["add", "sample.txt"])
+        run_git(root, ["commit", "-m", "second"])
+
+        assert(git_cache_sync_meta(mut cache, root))
+        assert(cache.head_blobs.len() == 0u64)
+        let d2 = git_diff_buffer_cached(mut cache, root, b)
+        assert(d2.counts.added == 0u64 && d2.counts.modified == 0u64 && d2.counts.deleted == 0u64)
+
+        let git_req_ch = std.sync.Channel.unbounded<GitReq>()
+        let git_resp_ch = std.sync.Channel.unbounded<GitResp>()
+        defer std.sync.Channel.release(move git_req_ch)
+        defer std.sync.Channel.release(move git_resp_ch)
+        scope {
+            let worker = fork { run_git_worker(git_req_ch, git_resp_ch) }
+            let _ = git_req_ch.try_send(GitReq.RefreshWorkspace { cwd: root.clone(), check_meta: true, force_invalidate: false })
+            let _ = insert_str(mut b, Pos { line: 0u64, col: 0u64 }, "async ")
+            let bytes = store_extract_bytes(b.store, 0u64, b.store.total_bytes)
+            let _ = git_req_ch.try_send(GitReq.DiffBuffer {
+                buffer_id: b.id,
+                revision: b.revision,
+                cwd: root.clone(),
+                path: fpath.clone(),
+                bytes: move bytes,
+                line_count: buffer_line_count(b),
+            })
+            let got_ws = false
+            let got_diff = false
+            while !got_ws || !got_diff {
+                let resp = git_resp_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                match move resp {
+                    .Workspace { branch, .. } => {
+                        assert(branch is .Some(_))
+                        got_ws = true
+                    }
+                    .BufferDiff { buffer_id, revision, result } => {
+                        assert(buffer_id == b.id)
+                        assert(revision == b.revision)
+                        assert(result.counts.modified == 1u64)
+                        got_diff = true
+                    }
+                }
+            }
+            assert(got_ws && got_diff)
+            std.sync.Channel.close(git_req_ch)
+            std.sync.Channel.close(git_resp_ch)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
     }
 }

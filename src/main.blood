@@ -210,7 +210,7 @@ priv fn first_non_blank_col(line: str) -> u64 {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, ui.WindowHost } {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, std.tasks.PoolTasks } {
         let cfg = load_config()
         let init_theme = if theme_for_config(cfg.theme, cfg.accent).is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
         let init_w: f32 = 1280.0
@@ -231,30 +231,38 @@ pub fn main() -> u8 {
         metrics.vp_h = init_h
 
         let ed = editor_new(cwd, cfg)
-        tree_refresh(mut ed.tree)
-        ed.git_branch = git_branch_for(cwd)
-        ed.tree.git_status = git_worktree_statuses(cwd)
         sync_icon_atlas(mut ed.icons, ed.theme, mut sh)
+        let reveal_after_frame0: Option<str> = .None
         if cli_files.is_empty() {
             let readme = std.path.join(cwd, "AGENTS.md")
             let has_agents = std.sys.Fs.exists(readme) catch { std.sys.IoError { .. } => false }
             if has_agents {
-                editor_open_path(mut ed, readme, false)
+                editor_open_path(mut ed, readme, OpenOptions { reveal_in_tree: false })
+                reveal_after_frame0 = .Some(readme)
             }
         } else {
             for fi in 0u64..cli_files.len() {
-                editor_open_path(mut ed, cli_files[fi], fi == 1u64 && cli_files.len() == 2u64)
+                editor_open_path(mut ed, cli_files[fi], OpenOptions {
+                    in_vsplit: fi == 1u64 && cli_files.len() == 2u64,
+                    reveal_in_tree: false,
+                })
             }
             if cli_files.len() == 2u64 {
                 ed.active_split = 0u64
-                tree_reveal_path(mut ed.tree, editor_resolve_path(ed.cwd, cli_files[0u64]))
+                reveal_after_frame0 = .Some(editor_resolve_path(ed.cwd, cli_files[0u64]))
             } else if cli_files.len() > 2u64 {
-                editor_open_path(mut ed, cli_files[0u64], false)
+                editor_open_path(mut ed, cli_files[0u64], OpenOptions { reveal_in_tree: false })
+                reveal_after_frame0 = .Some(editor_resolve_path(ed.cwd, cli_files[0u64]))
+            } else {
+                reveal_after_frame0 = .Some(editor_resolve_path(ed.cwd, cli_files[0u64]))
             }
         }
         if start_line is .Some(ln) {
             if editor_active_buffer_idx(ed) is .Some(bi) {
                 let target_line = if ln > 0u64 { ln - 1u64 } else { 0u64 }
+                if target_line >= buffer_line_count(ed.buffers[bi]) {
+                    store_finish_indexing(mut ed.buffers[bi].store)
+                }
                 let total_l = buffer_line_count(ed.buffers[bi])
                 let max_line = if total_l > 0u64 { total_l - 1u64 } else { 0u64 }
                 let clamped_line = if target_line > max_line { max_line } else { target_line }
@@ -276,14 +284,6 @@ pub fn main() -> u8 {
         }
         update_window_title(sh, ed)
 
-        let watcher_gitignore = ed.tree.respect_gitignore
-        let watcher_opt = open_workspace_watcher(cwd, watcher_gitignore)
-        let watch_events: Vec<watch.Event> = []
-        let watch_overflows: Vec<watch.Overflow> = []
-        let git_meta = read_git_meta_stamp(cwd)
-        let last_watch_ns = std.perf.now_ns()
-        let last_stat_ns = last_watch_ns
-
         let app = AppView { ed, m: metrics }
         let scene = ui.Scene.open<Msg>(256u64, init_w, init_h)
         let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
@@ -297,327 +297,416 @@ pub fn main() -> u8 {
             let _ = sh.present(mut scene, init_kind, scene.wants_frame())
         }
 
-        let running = true
-        while running && !app.ed.should_quit {
-            pending_events.clear()
-            let batch_n = {
-                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 64u64)
-                sh.poll(16u64, mut into)
-            }
-            for bi in 0u64..batch_n {
-                pending_events.push(ev_buf.get(bi))
-            }
-            let drain_rounds = 0u64
-            while batch_n == 64u64 && drain_rounds < 16u64 {
-                batch_n = {
+        let git_req_ch = std.sync.Channel.unbounded<GitReq>()
+        let git_resp_ch = std.sync.Channel.unbounded<GitResp>()
+        let idx_req_ch = std.sync.Channel.unbounded<IndexReq>()
+        let idx_resp_ch = std.sync.Channel.unbounded<IndexResp>()
+        defer std.sync.Channel.release(move git_req_ch)
+        defer std.sync.Channel.release(move git_resp_ch)
+        defer std.sync.Channel.release(move idx_req_ch)
+        defer std.sync.Channel.release(move idx_resp_ch)
+
+        let watcher_gitignore = app.ed.tree.respect_gitignore
+        let watcher_opt: Option<watch.Watch> = .None
+        let watch_events: Vec<watch.Event> = []
+        let watch_overflows: Vec<watch.Overflow> = []
+        let startup_deferred_done = false
+        let last_watch_ns = std.perf.now_ns()
+        let last_stat_ns = last_watch_ns
+        let last_edit_seq = app.ed.git_edit_seq
+        let last_edit_ns = last_watch_ns
+        let git_in_flight: Map<BufferId, u64> = Map.new()
+
+        app.ed.git_status_dirty = true
+
+        scope {
+            let git_task = fork { run_git_worker(git_req_ch, git_resp_ch) }
+            let idx_task = fork { run_index_worker(idx_req_ch, idx_resp_ch) }
+
+            dispatch_bg_jobs(
+                mut app.ed,
+                last_watch_ns,
+                last_edit_ns,
+                mut git_in_flight,
+                git_req_ch,
+                idx_req_ch,
+            )
+
+            let running = true
+            while running && !app.ed.should_quit {
+                let dirty = false
+                if !startup_deferred_done {
+                    startup_deferred_done = true
+                    tree_refresh(mut app.ed.tree)
+                    if reveal_after_frame0 is .Some(rp) {
+                        tree_reveal_path(mut app.ed.tree, rp)
+                    }
+                    close_workspace_watcher(move watcher_opt)
+                    watcher_opt = open_workspace_watcher(app.ed.cwd, watcher_gitignore)
+                    let _ = git_cache_sync_meta(mut app.ed.git_cache, app.ed.cwd)
+                    dirty = true
+                }
+
+                pending_events.clear()
+                let poll_ms = if dirty { 0u64 } else { 16u64 }
+                let batch_n = {
                     let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 64u64)
-                    sh.poll(0u64, mut into)
+                    sh.poll(poll_ms, mut into)
                 }
                 for bi in 0u64..batch_n {
                     pending_events.push(ev_buf.get(bi))
                 }
-                drain_rounds += 1u64
-            }
-            let dirty = false
-            let pending_resize: Option<(f32, f32)> = .None
-            for i in 0u64..pending_events.len() {
-                let ev = pending_events[i]
-                if ev.kind == ui.engine.EV_QUIT {
-                    running = false
-                    break
+                let drain_rounds = 0u64
+                while batch_n == 64u64 && drain_rounds < 16u64 {
+                    batch_n = {
+                        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 64u64)
+                        sh.poll(0u64, mut into)
+                    }
+                    for bi in 0u64..batch_n {
+                        pending_events.push(ev_buf.get(bi))
+                    }
+                    drain_rounds += 1u64
                 }
-                if ev.kind == ui.engine.EV_MODS {
-                    mouse.mods = ui.engine.mac_mods(ev.mods)
-                    continue
-                }
-                if ev.kind == ui.engine.EV_FOCUS {
-                    let empty_hints: Vec<str> = []
-                    if editor_sync_workspace(mut app.ed, empty_hints.view_of(), SyncOptions { refresh_tree: true, refresh_git: true }) {
+                let pending_resize: Option<(f32, f32)> = .None
+                for i in 0u64..pending_events.len() {
+                    let ev = pending_events[i]
+                    if ev.kind == ui.engine.EV_QUIT {
+                        running = false
+                        break
+                    }
+                    if ev.kind == ui.engine.EV_MODS {
+                        mouse.mods = ui.engine.mac_mods(ev.mods)
+                        continue
+                    }
+                    if ev.kind == ui.engine.EV_FOCUS {
+                        let empty_hints: Vec<str> = []
+                        if editor_sync_workspace(mut app.ed, empty_hints.view_of(), SyncOptions { refresh_tree: true, refresh_git: false }) {
+                            dirty = true
+                        }
+                        let head_changed = git_cache_sync_meta(mut app.ed.git_cache, app.ed.cwd)
+                        let _ = git_req_ch.try_send(GitReq.RefreshWorkspace {
+                            cwd: app.ed.cwd.clone(),
+                            check_meta: true,
+                            force_invalidate: head_changed,
+                        })
+                        last_stat_ns = std.perf.now_ns()
+                        continue
+                    }
+                    if ev.kind == ui.engine.EV_BLUR {
+                        mouse_cancel(mut mouse)
+                        app.ed.hover_divider = .None
+                        scene.input_with(mut app, ui.Input.Cancel, draw_bim, on_bim)
                         dirty = true
+                        continue
                     }
-                    git_meta = read_git_meta_stamp(app.ed.cwd)
-                    last_stat_ns = std.perf.now_ns()
-                    continue
-                }
-                if ev.kind == ui.engine.EV_BLUR {
-                    mouse_cancel(mut mouse)
-                    app.ed.hover_divider = .None
-                    scene.input_with(mut app, ui.Input.Cancel, draw_bim, on_bim)
-                    dirty = true
-                    continue
-                }
-                if sh.event_input(ev, mouse.x, mouse.y) is .Some(inp) {
-                    match inp {
-                        .Resize { width, height } => {
-                            if width > 0.0 && height > 0.0 {
-                                pending_resize = .Some((width, height))
+                    if sh.event_input(ev, mouse.x, mouse.y) is .Some(inp) {
+                        match inp {
+                            .Resize { width, height } => {
+                                if width > 0.0 && height > 0.0 {
+                                    pending_resize = .Some((width, height))
+                                }
                             }
-                        }
-                        .Move { x, y } => {
-                            if pending_resize is .Some((rw, rh)) {
-                                app.m.vp_w = rw
-                                app.m.vp_h = rh
-                                update_split_geometry(mut app.ed, app.m)
-                                scene.input_with(mut app, ui.Input.Resize { width: rw, height: rh }, draw_bim, on_bim)
-                                pending_resize = .None
-                                dirty = true
-                            }
-                            let (route, changed) = mouse_move(mut app.ed, app.m, mut mouse, x, y)
-                            app.ed.hover_divider = mouse.hover_divider
-                            if route == MouseRoute.ForwardToScene {
-                                scene_hovered = true
-                                scene.input_with(mut app, inp, draw_bim, on_bim_live)
-                                if changed {
+                            .Move { x, y } => {
+                                if pending_resize is .Some((rw, rh)) {
+                                    app.m.vp_w = rw
+                                    app.m.vp_h = rh
+                                    update_split_geometry(mut app.ed, app.m)
+                                    scene.input_with(mut app, ui.Input.Resize { width: rw, height: rh }, draw_bim, on_bim)
+                                    pending_resize = .None
                                     dirty = true
                                 }
-                            } else {
-                                if scene_hovered {
-                                    scene_hovered = false
-                                    scene.input_with(mut app, ui.Input.Move { x: -1.0, y: -1.0 }, draw_bim, on_bim)
-                                }
-                                if changed {
-                                    dirty = true
-                                }
-                            }
-                            let _ = sh.set_cursor(pointer_cursor_for(app.ed, app.m, mouse))
-                        }
-                        .Down { x, y } => {
-                            if pending_resize is .Some((rw, rh)) {
-                                app.m.vp_w = rw
-                                app.m.vp_h = rh
-                                update_split_geometry(mut app.ed, app.m)
-                                scene.input_with(mut app, ui.Input.Resize { width: rw, height: rh }, draw_bim, on_bim)
-                                pending_resize = .None
-                                dirty = true
-                            }
-                            let button = ui.engine.button_from_mods(ev.mods)
-                            let mods = merge_mods(mouse.mods, ui.engine.mac_mods(ev.mods))
-                            if button == ui.Button.Middle {
-                                flush_clipboard_out(sh, mut app.ed)
-                                app.ed.clipboard_in = sh.clipboard_read()
-                            }
-                            let t_ns = if ev.t_ns > 0u64 { ev.t_ns } else { std.perf.now_ns() }
-                            let route = mouse_down(mut app.ed, app.m, mut mouse, button, mods, x, y, t_ns)
-                            flush_clipboard_out(sh, mut app.ed)
-                            app.ed.hover_divider = mouse.hover_divider
-                            if route == MouseRoute.ForwardToScene {
-                                scene.input_with(mut app, inp, draw_bim, on_bim_live)
-                            }
-                            let _ = sh.set_cursor(pointer_cursor_for(app.ed, app.m, mouse))
-                            dirty = true
-                        }
-                        .Up { x, y } => {
-                            if pending_resize is .Some((rw, rh)) {
-                                app.m.vp_w = rw
-                                app.m.vp_h = rh
-                                update_split_geometry(mut app.ed, app.m)
-                                scene.input_with(mut app, ui.Input.Resize { width: rw, height: rh }, draw_bim, on_bim)
-                                pending_resize = .None
-                                dirty = true
-                            }
-                            let button = ui.engine.button_from_mods(ev.mods)
-                            let route = mouse_up(mut app.ed, app.m, mut mouse, button, x, y)
-                            app.ed.hover_divider = mouse.hover_divider
-                            if route == MouseRoute.ForwardToScene {
-                                scene.input_with(mut app, inp, draw_bim, on_bim_live)
-                            }
-                            let _ = sh.set_cursor(pointer_cursor_for(app.ed, app.m, mouse))
-                            dirty = true
-                        }
-                        .Wheel { x, y, dy, precise, .. } => {
-                            if pending_resize is .Some((rw, rh)) {
-                                app.m.vp_w = rw
-                                app.m.vp_h = rh
-                                update_split_geometry(mut app.ed, app.m)
-                                scene.input_with(mut app, ui.Input.Resize { width: rw, height: rh }, draw_bim, on_bim)
-                                pending_resize = .None
-                                dirty = true
-                            }
-                            if mouse_wheel(mut app.ed, app.m, mut mouse, x, y, dy, precise) {
-                                dirty = true
-                            }
-                        }
-                        .Key { key, mods } => {
-                            mouse.mods = mods
-                            if key_needs_clipboard_read(key, mods) {
-                                flush_clipboard_out(sh, mut app.ed)
-                                app.ed.clipboard_in = sh.clipboard_read()
-                            }
-                            handle_key(mut app.ed, key, mods, .None)
-                            flush_clipboard_out(sh, mut app.ed)
-                            let _ = sh.set_cursor(pointer_cursor_for(app.ed, app.m, mouse))
-                            dirty = true
-                        }
-                        .Commit { text, .. } => {
-                            if !text.is_empty() && app.ed.focus == Focus.Editor && app.ed.mode == Mode.Insert {
-                                handle_key(mut app.ed, ui.KeyIn.Space, ui.Mods {}, .Some(text.clone()))
-                                dirty = true
-                            }
-                        }
-                        .Cancel => {
-                            mouse_cancel(mut mouse)
-                            app.ed.hover_divider = .None
-                            scene.input_with(mut app, inp, draw_bim, on_bim)
-                            dirty = true
-                        }
-                        .Tick { now_ns } => {
-                            if mouse_tick_autoscroll(mut app.ed, app.m, mut mouse, now_ns) {
-                                dirty = true
-                            }
-                            scene.input_with(mut app, inp, draw_bim, on_bim)
-                        }
-                        _ => ()
-                    }
-                }
-            }
-
-            if pending_resize is .Some((rw, rh)) {
-                app.m.vp_w = rw
-                app.m.vp_h = rh
-                scene.input_with(mut app, ui.Input.Resize { width: rw, height: rh }, draw_bim, on_bim)
-                dirty = true
-            }
-
-            flush_clipboard_out(sh, mut app.ed)
-
-            if !icon_atlas_matches(app.ed.icons, app.ed.theme) {
-                sync_icon_atlas(mut app.ed.icons, app.ed.theme, mut sh)
-                let _ = sh.set_theme(if app.ed.theme.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark })
-                dirty = true
-            }
-
-            if app.ed.system_fonts_requested && !app.ed.system_fonts_loaded {
-                app.ed.system_fonts = discover_local_fonts()
-                app.ed.system_fonts_loaded = true
-                app.ed.system_fonts_requested = false
-                editor_refresh_font_picker(mut app.ed, true)
-                dirty = true
-            }
-
-            if app.ed.fonts_dirty {
-                let updated = apply_fonts(mut sh, app.ed.config, app.ed.cwd)
-                app.m.cell_w = updated.cell_w
-                app.m.cell_h = updated.cell_h
-                app.m.chrome_h = updated.chrome_h
-                app.ed.fonts_dirty = false
-                dirty = true
-            }
-
-            if app.ed.tree.respect_gitignore != watcher_gitignore {
-                watcher_gitignore = app.ed.tree.respect_gitignore
-                close_workspace_watcher(move watcher_opt)
-                watcher_opt = open_workspace_watcher(app.ed.cwd, watcher_gitignore)
-            }
-
-            let now_ns = std.perf.now_ns()
-            if mouse_tick_autoscroll(mut app.ed, app.m, mut mouse, now_ns) {
-                dirty = true
-            }
-
-            if now_ns > last_watch_ns + 100_000_000u64 {
-                last_watch_ns = now_ns
-                let reopen_watcher = false
-                let had_overflow = false
-                let hinted_paths: Vec<str> = []
-                watcher_opt = match move watcher_opt {
-                    .Some(wt) => {
-                        watch_events.clear()
-                        watch_overflows.clear()
-                        let got: Option<u64> = try wt.next_batch(mut watch_events, 0u64)
-                        let ov_n = wt.take_overflow(mut watch_overflows)
-                        if ov_n > 0u64 {
-                            let _ = wt.rescan()
-                            had_overflow = true
-                        }
-                        match got {
-                            .Some(ev_n) => {
-                                for ei in 0u64..ev_n {
-                                    let ep = watch_events[ei].path.clone()
-                                    if is_ignore_config_path(ep) {
-                                        reopen_watcher = true
+                                let (route, changed) = mouse_move(mut app.ed, app.m, mut mouse, x, y)
+                                app.ed.hover_divider = mouse.hover_divider
+                                if route == MouseRoute.ForwardToScene {
+                                    scene_hovered = true
+                                    scene.input_with(mut app, inp, draw_bim, on_bim_live)
+                                    if changed {
+                                        dirty = true
                                     }
-                                    hinted_paths.push(ep)
+                                } else {
+                                    if scene_hovered {
+                                        scene_hovered = false
+                                        scene.input_with(mut app, ui.Input.Move { x: -1.0, y: -1.0 }, draw_bim, on_bim)
+                                    }
+                                    if changed {
+                                        dirty = true
+                                    }
                                 }
-                                Option.Some(wt)
+                                let _ = sh.set_cursor(pointer_cursor_for(app.ed, app.m, mouse))
                             }
-                            .None => {
-                                wt.close()
-                                reopen_watcher = true
-                                had_overflow = true
-                                Option.None
+                            .Down { x, y } => {
+                                if pending_resize is .Some((rw, rh)) {
+                                    app.m.vp_w = rw
+                                    app.m.vp_h = rh
+                                    update_split_geometry(mut app.ed, app.m)
+                                    scene.input_with(mut app, ui.Input.Resize { width: rw, height: rh }, draw_bim, on_bim)
+                                    pending_resize = .None
+                                    dirty = true
+                                }
+                                let button = ui.engine.button_from_mods(ev.mods)
+                                let mods = merge_mods(mouse.mods, ui.engine.mac_mods(ev.mods))
+                                if button == ui.Button.Middle {
+                                    flush_clipboard_out(sh, mut app.ed)
+                                    app.ed.clipboard_in = sh.clipboard_read()
+                                }
+                                let t_ns = if ev.t_ns > 0u64 { ev.t_ns } else { std.perf.now_ns() }
+                                let route = mouse_down(mut app.ed, app.m, mut mouse, button, mods, x, y, t_ns)
+                                flush_clipboard_out(sh, mut app.ed)
+                                app.ed.hover_divider = mouse.hover_divider
+                                if route == MouseRoute.ForwardToScene {
+                                    scene.input_with(mut app, inp, draw_bim, on_bim_live)
+                                }
+                                let _ = sh.set_cursor(pointer_cursor_for(app.ed, app.m, mouse))
+                                dirty = true
                             }
+                            .Up { x, y } => {
+                                if pending_resize is .Some((rw, rh)) {
+                                    app.m.vp_w = rw
+                                    app.m.vp_h = rh
+                                    update_split_geometry(mut app.ed, app.m)
+                                    scene.input_with(mut app, ui.Input.Resize { width: rw, height: rh }, draw_bim, on_bim)
+                                    pending_resize = .None
+                                    dirty = true
+                                }
+                                let button = ui.engine.button_from_mods(ev.mods)
+                                let route = mouse_up(mut app.ed, app.m, mut mouse, button, x, y)
+                                app.ed.hover_divider = mouse.hover_divider
+                                if route == MouseRoute.ForwardToScene {
+                                    scene.input_with(mut app, inp, draw_bim, on_bim_live)
+                                }
+                                let _ = sh.set_cursor(pointer_cursor_for(app.ed, app.m, mouse))
+                                dirty = true
+                            }
+                            .Wheel { x, y, dy, precise, .. } => {
+                                if pending_resize is .Some((rw, rh)) {
+                                    app.m.vp_w = rw
+                                    app.m.vp_h = rh
+                                    update_split_geometry(mut app.ed, app.m)
+                                    scene.input_with(mut app, ui.Input.Resize { width: rw, height: rh }, draw_bim, on_bim)
+                                    pending_resize = .None
+                                    dirty = true
+                                }
+                                if mouse_wheel(mut app.ed, app.m, mut mouse, x, y, dy, precise) {
+                                    dirty = true
+                                }
+                            }
+                            .Key { key, mods } => {
+                                mouse.mods = mods
+                                if key_needs_clipboard_read(key, mods) {
+                                    flush_clipboard_out(sh, mut app.ed)
+                                    app.ed.clipboard_in = sh.clipboard_read()
+                                }
+                                handle_key(mut app.ed, key, mods, .None)
+                                flush_clipboard_out(sh, mut app.ed)
+                                let _ = sh.set_cursor(pointer_cursor_for(app.ed, app.m, mouse))
+                                dirty = true
+                            }
+                            .Commit { text, .. } => {
+                                if !text.is_empty() && app.ed.focus == Focus.Editor && app.ed.mode == Mode.Insert {
+                                    handle_key(mut app.ed, ui.KeyIn.Space, ui.Mods {}, .Some(text.clone()))
+                                    dirty = true
+                                }
+                            }
+                            .Cancel => {
+                                mouse_cancel(mut mouse)
+                                app.ed.hover_divider = .None
+                                scene.input_with(mut app, inp, draw_bim, on_bim)
+                                dirty = true
+                            }
+                            .Tick { now_ns } => {
+                                if mouse_tick_autoscroll(mut app.ed, app.m, mut mouse, now_ns) {
+                                    dirty = true
+                                }
+                                scene.input_with(mut app, inp, draw_bim, on_bim)
+                            }
+                            _ => ()
                         }
                     }
-                    .None => Option.None
                 }
-                if reopen_watcher {
+
+                if pending_resize is .Some((rw, rh)) {
+                    app.m.vp_w = rw
+                    app.m.vp_h = rh
+                    scene.input_with(mut app, ui.Input.Resize { width: rw, height: rh }, draw_bim, on_bim)
+                    dirty = true
+                }
+
+                flush_clipboard_out(sh, mut app.ed)
+
+                if !icon_atlas_matches(app.ed.icons, app.ed.theme) {
+                    sync_icon_atlas(mut app.ed.icons, app.ed.theme, mut sh)
+                    let _ = sh.set_theme(if app.ed.theme.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark })
+                    dirty = true
+                }
+
+                if app.ed.system_fonts_requested && !app.ed.system_fonts_loaded {
+                    app.ed.system_fonts = discover_local_fonts()
+                    app.ed.system_fonts_loaded = true
+                    app.ed.system_fonts_requested = false
+                    editor_refresh_font_picker(mut app.ed, true)
+                    dirty = true
+                }
+
+                if app.ed.fonts_dirty {
+                    let updated = apply_fonts(mut sh, app.ed.config, app.ed.cwd)
+                    app.m.cell_w = updated.cell_w
+                    app.m.cell_h = updated.cell_h
+                    app.m.chrome_h = updated.chrome_h
+                    app.ed.fonts_dirty = false
+                    dirty = true
+                }
+
+                if app.ed.tree.respect_gitignore != watcher_gitignore {
+                    watcher_gitignore = app.ed.tree.respect_gitignore
                     close_workspace_watcher(move watcher_opt)
                     watcher_opt = open_workspace_watcher(app.ed.cwd, watcher_gitignore)
                 }
-                if had_overflow || !hinted_paths.is_empty() {
+
+                let now_ns = std.perf.now_ns()
+                if app.ed.git_edit_seq != last_edit_seq {
+                    last_edit_seq = app.ed.git_edit_seq
+                    last_edit_ns = now_ns
+                }
+
+                if mouse_tick_autoscroll(mut app.ed, app.m, mut mouse, now_ns) {
+                    dirty = true
+                }
+
+                if now_ns > last_watch_ns + 100_000_000u64 {
+                    last_watch_ns = now_ns
+                    let reopen_watcher = false
+                    let had_overflow = false
+                    let hinted_paths: Vec<str> = []
+                    watcher_opt = match move watcher_opt {
+                        .Some(wt) => {
+                            watch_events.clear()
+                            watch_overflows.clear()
+                            let got: Option<u64> = try wt.next_batch(mut watch_events, 0u64)
+                            let ov_n = wt.take_overflow(mut watch_overflows)
+                            if ov_n > 0u64 {
+                                let _ = wt.rescan()
+                                had_overflow = true
+                            }
+                            match got {
+                                .Some(ev_n) => {
+                                    for ei in 0u64..ev_n {
+                                        let ep = watch_events[ei].path.clone()
+                                        if is_ignore_config_path(ep) {
+                                            reopen_watcher = true
+                                        }
+                                        hinted_paths.push(ep)
+                                    }
+                                    Option.Some(wt)
+                                }
+                                .None => {
+                                    wt.close()
+                                    reopen_watcher = true
+                                    had_overflow = true
+                                    Option.None
+                                }
+                            }
+                        }
+                        .None => Option.None
+                    }
+                    if reopen_watcher {
+                        close_workspace_watcher(move watcher_opt)
+                    watcher_opt = open_workspace_watcher(app.ed.cwd, watcher_gitignore)
+                    }
+                    if had_overflow || !hinted_paths.is_empty() {
+                        if editor_sync_workspace(
+                            mut app.ed,
+                            hinted_paths.view_of(),
+                            SyncOptions { refresh_tree: true, refresh_git: false, force_read_all: had_overflow },
+                        ) {
+                            dirty = true
+                        }
+                        let head_changed = git_cache_sync_meta(mut app.ed.git_cache, app.ed.cwd)
+                        let _ = git_req_ch.try_send(GitReq.RefreshWorkspace {
+                            cwd: app.ed.cwd.clone(),
+                            check_meta: true,
+                            force_invalidate: head_changed,
+                        })
+                    }
+                }
+
+                if now_ns > last_stat_ns + 500_000_000u64 {
+                    last_stat_ns = now_ns
+                    let git_changed = git_cache_sync_meta(mut app.ed.git_cache, app.ed.cwd)
+                    let fallback_tree = watcher_opt is .None
+                    let empty_hints: Vec<str> = []
                     if editor_sync_workspace(
                         mut app.ed,
-                        hinted_paths.view_of(),
-                        SyncOptions { refresh_tree: true, refresh_git: true, force_read_all: had_overflow },
+                        empty_hints.view_of(),
+                        SyncOptions { refresh_tree: fallback_tree, refresh_git: false },
                     ) {
                         dirty = true
                     }
-                    git_meta = read_git_meta_stamp(app.ed.cwd)
+                    if git_changed {
+                        let _ = git_req_ch.try_send(GitReq.RefreshWorkspace {
+                            cwd: app.ed.cwd.clone(),
+                            check_meta: false,
+                            force_invalidate: true,
+                        })
+                    }
                 }
-            }
 
-            if now_ns > last_stat_ns + 500_000_000u64 {
-                last_stat_ns = now_ns
-                let next_git_meta = read_git_meta_stamp(app.ed.cwd)
-                let git_changed = next_git_meta != git_meta
-                if git_changed {
-                    git_meta = next_git_meta
+                if drain_bg_responses(mut app.ed, mut git_in_flight, git_resp_ch, idx_resp_ch) {
+                    dirty = true
                 }
-                let fallback_tree = watcher_opt is .None
-                let empty_hints: Vec<str> = []
-                if editor_sync_workspace(
+                dispatch_bg_jobs(
                     mut app.ed,
-                    empty_hints.view_of(),
-                    SyncOptions { refresh_tree: fallback_tree, refresh_git: git_changed },
-                ) {
-                    dirty = true
-                }
-            }
+                    now_ns,
+                    last_edit_ns,
+                    mut git_in_flight,
+                    git_req_ch,
+                    idx_req_ch,
+                )
 
-            for ii in 0u64..app.ed.images.len() {
-                if step_image_animation(mut app.ed.images[ii], now_ns) {
-                    dirty = true
-                }
-                sync_image_gpu(mut app.ed.images[ii], mut sh)
-            }
-
-            if dirty {
-                update_split_geometry(mut app.ed, app.m)
-                editor_ensure_wraps(mut app.ed)
-                editor_ensure_highlights(mut app.ed)
-                scene.invalidate()
-                let title_now = match editor_active_buffer_idx(app.ed) {
-                    .Some(bi) => {
-                        let n = buffer_display_name(app.ed.buffers[bi], app.ed.cwd)
-                        if app.ed.buffers[bi].dirty { "${n} [+]" } else { n }
+                for ii in 0u64..app.ed.images.len() {
+                    if step_image_animation(mut app.ed.images[ii], now_ns) {
+                        dirty = true
                     }
-                    .None => match editor_active_image_idx(app.ed) {
-                        .Some(ii) => std.path.file_name(app.ed.images[ii].path) catch { std.NotFound { .. } => app.ed.images[ii].path.clone() }
-                        .None => "bim"
+                    sync_image_gpu(mut app.ed.images[ii], mut sh)
+                }
+
+                if dirty {
+                    update_split_geometry(mut app.ed, app.m)
+                    editor_ensure_wraps(mut app.ed)
+                    editor_ensure_highlights(mut app.ed)
+                    scene.invalidate()
+                    let title_now = match editor_active_buffer_idx(app.ed) {
+                        .Some(bi) => {
+                            let n = buffer_display_name(app.ed.buffers[bi], app.ed.cwd)
+                            if app.ed.buffers[bi].dirty { "${n} [+]" } else { n }
+                        }
+                        .None => match editor_active_image_idx(app.ed) {
+                            .Some(ii) => std.path.file_name(app.ed.images[ii].path) catch { std.NotFound { .. } => app.ed.images[ii].path.clone() }
+                            .None => "bim"
+                        }
+                    }
+                    if title_now != last_title {
+                        last_title = title_now
+                        update_window_title(sh, app.ed)
                     }
                 }
-                if title_now != last_title {
-                    last_title = title_now
-                    update_window_title(sh, app.ed)
+
+                let kind = scene.step_host_with(app, mut sh, draw_bim)
+                if !(kind is ui.engine.FrameKind.Idle) {
+                    let _ = sh.present(mut scene, kind, scene.wants_frame())
                 }
             }
 
-            let kind = scene.step_host_with(app, mut sh, draw_bim)
-            if !(kind is ui.engine.FrameKind.Idle) {
-                let _ = sh.present(mut scene, kind, scene.wants_frame())
-            }
+            std.sync.Channel.close(git_req_ch)
+            std.sync.Channel.close(idx_req_ch)
+            std.sync.Channel.close(git_resp_ch)
+            std.sync.Channel.close(idx_resp_ch)
+            let _ = std.tasks.Task.join_ok(move git_task)
+            let _ = std.tasks.Task.join_ok(move idx_task)
         }
 
+        for bi in 0u64..app.ed.buffers.len() {
+            store_close_fd(mut app.ed.buffers[bi].store)
+        }
         match move watcher_opt {
             .Some(wt) => wt.close()
             .None => ()

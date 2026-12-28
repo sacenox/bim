@@ -28,6 +28,12 @@ pub struct WrapCacheEntry {
     pub rows: Vec<VisualRow>,
 }
 
+@derive(Copy)
+pub struct OpenOptions {
+    pub in_vsplit: bool = false,
+    pub reveal_in_tree: bool = true,
+}
+
 pub struct Editor {
     pub cwd: str,
     pub config: Config,
@@ -56,6 +62,9 @@ pub struct Editor {
     pub status_msg: str = "",
     pub status_is_error: bool = false,
     pub git_branch: Option<str> = .None,
+    pub git_cache: GitCache = GitCache {},
+    pub git_status_dirty: bool = false,
+    pub git_edit_seq: u64 = 0u64,
     pub tree: TreeState,
     pub picker: PickerState = PickerState {},
     pub config_row: ConfigRow = .Theme,
@@ -153,13 +162,18 @@ pub fn editor_resolve_path(cwd: str, raw: str) -> str {
 }
 
 pub fn editor_refresh_git(mut ed: Editor) needs { std.sys.Fs } {
-    ed.git_branch = git_branch_for(ed.cwd)
-    ed.tree.git_status = git_worktree_statuses(ed.cwd)
+    let _ = git_cache_sync_meta(mut ed.git_cache, ed.cwd)
+    ed.git_branch = git_cache_branch(mut ed.git_cache, ed.cwd)
+    ed.tree.git_status = git_cache_worktree_statuses(mut ed.git_cache, ed.cwd)
     for i in 0u64..ed.buffers.len() {
-        let diff_res = git_diff_buffer(ed.buffers[i])
+        let diff_res = git_diff_buffer_cached(mut ed.git_cache, ed.cwd, ed.buffers[i])
         ed.buffers[i].git_marks = diff_res.marks
         ed.buffers[i].git_counts = diff_res.counts
+        ed.buffers[i].git_diff_dirty = false
+        ed.buffers[i].git_diff_immediate = false
+        ed.buffers[i].git_diff_revision = ed.buffers[i].revision
     }
+    ed.git_status_dirty = false
 }
 
 pub fn editor_file_git_status(ed: Editor, path: str) -> FileGitStatus {
@@ -185,15 +199,14 @@ pub fn editor_file_git_status(ed: Editor, path: str) -> FileGitStatus {
     disk
 }
 
-pub fn editor_refresh_active_git(mut ed: Editor) needs { std.sys.Fs } {
+pub fn editor_mark_active_git_dirty(mut ed: Editor) {
     if editor_active_buffer_idx(ed) is .Some(bi) {
-        let diff_res = git_diff_buffer(ed.buffers[bi])
-        ed.buffers[bi].git_marks = diff_res.marks
-        ed.buffers[bi].git_counts = diff_res.counts
+        ed.buffers[bi].git_diff_dirty = true
+        ed.git_edit_seq += 1u64
     }
 }
 
-pub fn editor_open_path(mut ed: Editor, raw_path: str, in_vsplit: bool) needs { std.sys.Fs } {
+pub fn editor_open_path(mut ed: Editor, raw_path: str, opts: OpenOptions = OpenOptions {}) needs { std.sys.Fs } {
     let full = editor_resolve_path(ed.cwd, raw_path)
     if is_image_path(full) {
         let img_idx = for i in 0u64..ed.images.len() {
@@ -206,7 +219,7 @@ pub fn editor_open_path(mut ed: Editor, raw_path: str, in_vsplit: bool) needs { 
             ed.images.push(asset)
             ed.images.len() - 1u64
         }
-        if in_vsplit {
+        if opts.in_vsplit {
             let sid = SplitId { raw: ed.next_split_id }
             ed.next_split_id += 1u64
             ed.splits.push(Split {
@@ -219,7 +232,9 @@ pub fn editor_open_path(mut ed: Editor, raw_path: str, in_vsplit: bool) needs { 
         }
         ed.focus = .Editor
         ed.mode = .Normal
-        tree_reveal_path(mut ed.tree, full)
+        if opts.reveal_in_tree {
+            tree_reveal_path(mut ed.tree, full)
+        }
         editor_set_status(mut ed, "", false)
         return
     }
@@ -228,7 +243,7 @@ pub fn editor_open_path(mut ed: Editor, raw_path: str, in_vsplit: bool) needs { 
             if existing == full {
                 let _ = sync_buffer_from_disk(mut ed, i, false)
                 let bid = ed.buffers[i].id
-                if in_vsplit {
+                if opts.in_vsplit {
                     let sid = SplitId { raw: ed.next_split_id }
                     ed.next_split_id += 1u64
                     ed.splits.push(Split {
@@ -243,14 +258,16 @@ pub fn editor_open_path(mut ed: Editor, raw_path: str, in_vsplit: bool) needs { 
                 }
                 ed.focus = .Editor
                 ed.mode = .Normal
-                tree_reveal_path(mut ed.tree, full)
+                if opts.reveal_in_tree {
+                    tree_reveal_path(mut ed.tree, full)
+                }
                 return
             }
         }
     }
     let bid = BufferId { raw: ed.next_buffer_id }
     ed.next_buffer_id += 1u64
-    let opened: Option<Buffer> = try buffer_open_file(bid, full)
+    let opened: Option<Buffer> = try buffer_open_file(bid, full, .Lazy)
     let buf = match opened {
         .Some(b) => b
         .None => {
@@ -262,22 +279,22 @@ pub fn editor_open_path(mut ed: Editor, raw_path: str, in_vsplit: bool) needs { 
             buffer_from_text(bid, .Some(full.clone()), "")
         }
     }
-    let diff_res = git_diff_buffer(buf)
-    buf.git_marks = diff_res.marks
-    buf.git_counts = diff_res.counts
+    buf.git_diff_dirty = true
+    buf.git_diff_immediate = true
     let replace_scratch = ed.buffers.len() == 1u64
         && ed.buffers[0u64].path is .None
         && !ed.buffers[0u64].dirty
         && ed.buffers[0u64].store.total_bytes == 0u64
-        && !in_vsplit
+        && !opts.in_vsplit
     if replace_scratch {
+        store_close_fd(mut ed.buffers[0u64].store)
         ed.buffers[0u64] = buf
         ed.splits[ed.active_split].content = .Text { buffer_id: bid }
         ed.splits[ed.active_split].cursor = Pos {}
         ed.splits[ed.active_split].scroll = ScrollAnchor {}
     } else {
         ed.buffers.push(buf)
-        if in_vsplit {
+        if opts.in_vsplit {
             let sid = SplitId { raw: ed.next_split_id }
             ed.next_split_id += 1u64
             ed.splits.push(Split {
@@ -293,14 +310,16 @@ pub fn editor_open_path(mut ed: Editor, raw_path: str, in_vsplit: bool) needs { 
     }
     ed.focus = .Editor
     ed.mode = .Normal
-    tree_reveal_path(mut ed.tree, full)
+    if opts.reveal_in_tree {
+        tree_reveal_path(mut ed.tree, full)
+    }
     editor_set_status(mut ed, "", false)
 }
 
 pub fn editor_vsplit(mut ed: Editor, opt_path: Option<str>) needs { std.sys.Fs } {
     if opt_path is .Some(p) {
         if !p.trim().is_empty() {
-            editor_open_path(mut ed, p.trim(), true)
+            editor_open_path(mut ed, p.trim(), OpenOptions { in_vsplit: true })
             return
         }
     }
@@ -337,11 +356,10 @@ pub fn editor_save_active(mut ed: Editor, opt_path: Option<str>) needs { std.sys
             let full = editor_resolve_path(ed.cwd, trimmed)
             let r = try buffer_save_as(mut ed.buffers[bi], full)
             if r is .Ok(_) {
-                let diff_res = git_diff_buffer(ed.buffers[bi])
-                ed.buffers[bi].git_marks = diff_res.marks
-                ed.buffers[bi].git_counts = diff_res.counts
+                ed.buffers[bi].git_diff_dirty = true
+                ed.buffers[bi].git_diff_immediate = true
+                ed.git_status_dirty = true
                 tree_refresh(mut ed.tree)
-                ed.tree.git_status = git_worktree_statuses(ed.cwd)
                 editor_set_status(mut ed, "Wrote ${trimmed}", false)
             } else {
                 editor_set_status(mut ed, "Write failed: ${trimmed}", true)
@@ -351,10 +369,9 @@ pub fn editor_save_active(mut ed: Editor, opt_path: Option<str>) needs { std.sys
     }
     let r: Option<()> = try buffer_save(mut ed.buffers[bi])
     if r is .Some(_) {
-        let diff_res = git_diff_buffer(ed.buffers[bi])
-        ed.buffers[bi].git_marks = diff_res.marks
-        ed.buffers[bi].git_counts = diff_res.counts
-        ed.tree.git_status = git_worktree_statuses(ed.cwd)
+        ed.buffers[bi].git_diff_dirty = true
+        ed.buffers[bi].git_diff_immediate = true
+        ed.git_status_dirty = true
         let name = buffer_display_name(ed.buffers[bi], ed.cwd)
         editor_set_status(mut ed, "Wrote ${name}", false)
     } else {
@@ -370,16 +387,15 @@ pub fn editor_save_all(mut ed: Editor) needs { std.sys.Fs } {
             let r: Option<()> = try buffer_save(mut ed.buffers[i])
             if r is .Some(_) {
                 saved += 1u64
-                let diff_res = git_diff_buffer(ed.buffers[i])
-                ed.buffers[i].git_marks = diff_res.marks
-                ed.buffers[i].git_counts = diff_res.counts
+                ed.buffers[i].git_diff_dirty = true
+                ed.buffers[i].git_diff_immediate = true
             } else {
                 unnamed += 1u64
             }
         }
     }
     if saved > 0u64 {
-        ed.tree.git_status = git_worktree_statuses(ed.cwd)
+        ed.git_status_dirty = true
     }
     if unnamed > 0u64 {
         editor_set_status(mut ed, "Saved ${saved}; ${unnamed} unnamed buffer skipped", true)
@@ -388,7 +404,7 @@ pub fn editor_save_all(mut ed: Editor) needs { std.sys.Fs } {
     }
 }
 
-pub fn editor_close_split_or_buffer(mut ed: Editor, force: bool) {
+pub fn editor_close_split_or_buffer(mut ed: Editor, force: bool) needs { std.sys.Fs } {
     if ed.splits.len() > 1u64 {
         let next: Vec<Split> = []
         for i in 0u64..ed.splits.len() {
@@ -414,6 +430,8 @@ pub fn editor_close_split_or_buffer(mut ed: Editor, force: bool) {
                 if i != bi {
                     let b = std.mem.replace(mut old_bufs[i], buffer_empty(BufferId { raw: 0u64 }))
                     next_bufs.push(move b)
+                } else {
+                    store_close_fd(mut old_bufs[i].store)
                 }
             }
             ed.buffers = next_bufs
@@ -659,7 +677,7 @@ pub fn editor_open_picker_item(mut ed: Editor, idx: u64, in_vsplit: bool) needs 
             ed.mode = .Normal
         }
         .None => {
-            editor_open_path(mut ed, item.path, in_vsplit)
+            editor_open_path(mut ed, item.path, OpenOptions { in_vsplit })
             if item.line > 0u64 {
                 if editor_active_buffer_idx(ed) is .Some(bi) {
                     ed.splits[ed.active_split].cursor = clamp_pos_io(mut ed.buffers[bi], Pos { line: item.line, col: 0u64 }, false)
@@ -846,7 +864,7 @@ pub fn editor_apply_ui_msg(mut ed: Editor, msg: Msg) needs { std.sys.Env, std.sy
                     tree_toggle_expand(mut ed.tree, idx)
                 } else {
                     let p = ed.tree.entries[idx].path.clone()
-                    editor_open_path(mut ed, p, false)
+                    editor_open_path(mut ed, p)
                 }
             }
         }

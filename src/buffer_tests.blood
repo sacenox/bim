@@ -110,5 +110,78 @@ test "chunked file-backed store open edit undo search and save" {
         assert(buffer_line_count(reopened) == n_lines)
         assert(buffer_line(mut reopened, 6543u64) == "EDITED row 6543 payload alpha beta gamma delta epsilon zeta")
         assert(buffer_line(mut reopened, 7999u64) == "row 7999 payload alpha beta gamma delta epsilon zeta")
+        store_close_fd(mut b.store)
+        store_close_fd(mut reopened.store)
+    }
+}
+
+test "lazy open, gap buffer edits, background indexing, and case-insensitive slab search" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bim_lazy") catch { std.sys.IoError { .. } => { assert(false); return } }
+        defer tmp.close_quiet()
+        let fpath = std.path.join(tmp.path(), "huge.txt")
+        let n_lines = 20000u64
+        let data = std.bytes.Bytes.with_capacity(n_lines * 56u64)
+        for i in 0u64..n_lines {
+            data.push_str("line ")
+            data.push_u64(i)
+            data.push_str(" Alpha Beta Gamma Delta Epsilon Zeta Eta\n")
+        }
+        std.sys.Fs.write_atomic(fpath, data.view_of()) catch { std.sys.IoError { .. } => assert(false) }
+
+        let b = buffer_open_file(BufferId { raw: 20u64 }, fpath, .Lazy) catch { _ => { assert(false); return } }
+        assert(store_is_indexing(b.store))
+        assert(b.store.read_fd is .Some(_))
+        assert(buffer_line_count(b) < n_lines)
+        assert(buffer_line(mut b, 0u64) == "line 0 Alpha Beta Gamma Delta Epsilon Zeta Eta")
+
+        push_undo(mut b, Pos { line: 0u64, col: 0u64 })
+        let p = insert_str(mut b, Pos { line: 0u64, col: 0u64 }, "A")
+        p = insert_str(mut b, p, "B")
+        p = insert_str(mut b, p, "C ")
+        assert(b.store.chunks[0u64].data is ChunkData.Gap { .. })
+        assert(buffer_line(mut b, 0u64) == "ABC line 0 Alpha Beta Gamma Delta Epsilon Zeta Eta")
+
+        let idx_req_ch = std.sync.Channel.unbounded<IndexReq>()
+        let idx_resp_ch = std.sync.Channel.unbounded<IndexResp>()
+        defer std.sync.Channel.release(move idx_req_ch)
+        defer std.sync.Channel.release(move idx_resp_ch)
+        scope {
+            let worker = fork { run_index_worker(idx_req_ch, idx_resp_ch) }
+            if b.store.index_state is IndexState.Partial { indexed_file_off, file_size } {
+                let _ = idx_req_ch.try_send(IndexReq {
+                    buffer_id: b.id,
+                    path: fpath.clone(),
+                    start_file_off: indexed_file_off,
+                    file_size,
+                })
+            }
+            while store_is_indexing(b.store) {
+                let resp = idx_resp_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                let _ = store_append_index_batch(mut b.store, resp.batch)
+            }
+            std.sync.Channel.close(idx_req_ch)
+            std.sync.Channel.close(idx_resp_ch)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+
+        assert(!store_is_indexing(b.store))
+        assert(buffer_line_count(b) == n_lines)
+        assert(buffer_line(mut b, 0u64) == "ABC line 0 Alpha Beta Gamma Delta Epsilon Zeta Eta")
+        assert(buffer_line(mut b, 19999u64) == "line 19999 Alpha Beta Gamma Delta Epsilon Zeta Eta")
+
+        let fwd = find_next_match(mut b, "line 18765 alpha", Pos { line: 0u64, col: 0u64 }, true)
+        assert(fwd == .Some(Pos { line: 18765u64, col: 0u64 }))
+        let bwd = find_next_match(mut b, "line 1234 alpha", Pos { line: 18765u64, col: 0u64 }, false)
+        assert(bwd == .Some(Pos { line: 1234u64, col: 0u64 }))
+
+        buffer_save(mut b) catch { _ => assert(false) }
+        assert(!b.dirty)
+        let check_b = buffer_open_file(BufferId { raw: 21u64 }, fpath, .Eager) catch { _ => { assert(false); return } }
+        assert(buffer_line_count(check_b) == n_lines)
+        assert(buffer_line(mut check_b, 0u64) == "ABC line 0 Alpha Beta Gamma Delta Epsilon Zeta Eta")
+        assert(buffer_line(mut check_b, 19999u64) == "line 19999 Alpha Beta Gamma Delta Epsilon Zeta Eta")
+        store_close_fd(mut b.store)
+        store_close_fd(mut check_b.store)
     }
 }
