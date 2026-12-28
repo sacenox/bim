@@ -23,8 +23,7 @@
 
 ### Next tasks
 
-1. **Eliminate `O(N²)` motions & picker bottlenecks:** Step byte offsets directly in `word_*`, `find_char_in_line`, `match_bracket`, and `double_click_range` instead of calling `char_at` in loops; replace `sort_picker_items` insertion sort with `sort_by` or bounded top-200 selection and cache relative paths; search raw bytes first in Live Grep and run file scans off-thread/in parallel with `std.tasks`.
-2. **Event loop, sidebar, undo, & Blood hot loops:** Coalesce consecutive `Move` events and skip unchanged `set_cursor` calls; reuse `ed.wrap_cache` in mouse hit-testing and wheel scroll; precompute normalized paths and `is_image` in `tree_refresh` and avoid `lower_ascii` allocations in `cmp_entry_name`; cache visible search matches with a single sorted cursor; switch `undo_stack` to `std.VecDeque`; bind `let b: [u8] = s` once before tight byte loops.
+1. **Event loop, sidebar, undo, & Blood hot loops:** Coalesce consecutive `Move` events and skip unchanged `set_cursor` calls; reuse `ed.wrap_cache` in mouse hit-testing and wheel scroll; precompute normalized paths and `is_image` in `tree_refresh` and avoid `lower_ascii` allocations in `cmp_entry_name`; cache visible search matches with a single sorted cursor; switch `undo_stack` to `std.VecDeque`; bind `let b: [u8] = s` once before tight byte loops.
 
 ## Reference
 
