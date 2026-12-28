@@ -2,7 +2,7 @@ namespace bim
 
 @derive(Copy, Eq)
 pub struct IconAtlas {
-    pub theme_id: ThemeId = .Jellybeans,
+    pub theme_id: ThemeId = .Blood,
     pub uploaded: bool = false,
     pub gear: ui.ImageId = ui.ImageId.none(),
     pub gear_active: ui.ImageId = ui.ImageId.none(),
@@ -16,6 +16,7 @@ pub struct IconAtlas {
 
 priv fn theme_icon_colors(id: ThemeId) -> (str, str, str) {
     match id {
+        .Blood => ("#e3e1dd", "#787570", "#dc1f3a")
         .Jellybeans => ("#e8e8d3", "#888888", "#8fbfdc")
         .Slate => ("#dce3ec", "#7f8ea3", "#66b2ff")
         .Paper => ("#24211d", "#6b655c", "#2d6699")

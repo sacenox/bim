@@ -21,6 +21,44 @@ test "config roundtrip preserves all fields" {
 test "config falls back to defaults on invalid toml" {
     let cfg = parse_config("not valid = = [toml")
     assert(cfg == default_config())
+    assert(cfg.theme == ThemeId.Blood)
+    assert(cfg.code_font == "OpenMono Kinky")
+    assert(cfg.chrome_font == "OpenMono Kinky")
+}
+
+test "theme defaults and stepping cover all themes" {
+    assert(theme_id_from_name("blood") == .Blood)
+    assert(theme_id_from_name("unknown") == .Blood)
+    assert(theme_id_step(.Blood, 1) == .Jellybeans)
+    assert(theme_id_step(.Blood, -1) == .Bone)
+    assert(theme_id_step(.Bone, 1) == .Blood)
+    let jb = parse_config("theme = \"jellybeans\"\n")
+    assert(jb.theme == .Jellybeans)
+    assert(jb.code_font == "JetBrainsMono Nerd Font")
+    assert(jb.chrome_font == "Figtree")
+    let custom = parse_config("theme = \"blood\"\ncode_font = \"Iosevka\"\n")
+    assert(custom.theme == .Blood)
+    assert(custom.code_font == "Iosevka")
+    assert(custom.chrome_font == "OpenMono Kinky")
+}
+
+test "switching theme updates paired fonts and keeps custom overrides" {
+    let ed = editor_new(".", default_config())
+    assert(ed.theme.id == .Blood)
+    editor_apply_theme(mut ed, .Jellybeans)
+    assert(ed.config.theme == .Jellybeans)
+    assert(ed.theme.id == .Jellybeans)
+    assert(ed.config.code_font == "JetBrainsMono Nerd Font")
+    assert(ed.config.chrome_font == "Figtree")
+    assert(ed.fonts_dirty)
+
+    ed.fonts_dirty = false
+    ed.config.code_font = "CustomMono"
+    editor_apply_theme(mut ed, .Blood)
+    assert(ed.config.theme == .Blood)
+    assert(ed.config.code_font == "CustomMono")
+    assert(ed.config.chrome_font == "OpenMono Kinky")
+    assert(ed.fonts_dirty)
 }
 
 test "leader step wraps around and chrome font scales" {

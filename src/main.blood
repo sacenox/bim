@@ -1,37 +1,68 @@
 namespace bim
 
-priv fn resolve_chrome_font_spec(name: str, cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
+@derive(Copy, Eq)
+priv enum FontVariant {
+    Regular,
+    Medium,
+    Bold,
+    Italic,
+}
+
+priv fn resolve_bundled_font(file_name: str, cwd: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let local_font = std.path.join(std.path.join(cwd, "assets/fonts"), file_name)
+    let has_local = std.sys.Fs.exists(local_font) catch { std.sys.IoError { .. } => false }
+    if has_local { return .Some(local_font) }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            let p = std.path.join(std.path.join(xdg, "bim/fonts"), file_name)
+            let ok = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+            if ok { return .Some(p) }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            let p = std.path.join(std.path.join(home, ".local/share/bim/fonts"), file_name)
+            let ok = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+            if ok { return .Some(p) }
+        }
+    }
+    .None
+}
+
+priv fn resolve_font_spec(name: str, variant: FontVariant, cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
     if name == "Figtree" {
-        let local_font = std.path.join(cwd, "assets/fonts/Figtree.ttf")
-        let has_local = std.sys.Fs.exists(local_font) catch { std.sys.IoError { .. } => false }
-        if has_local { return local_font }
-        if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
-            if !xdg.is_empty() {
-                let p = std.path.join(xdg, "bim/fonts/Figtree.ttf")
-                let ok = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
-                if ok { return p }
-            }
+        return resolve_bundled_font("Figtree.ttf", cwd) ?? name.clone()
+    }
+    if name == "OpenMono Kinky" || name == "OpenMono" {
+        let file = match variant {
+            .Regular => "OpenMonoKinky-Regular.ttf"
+            .Medium => "OpenMono-Medium.ttf"
+            .Bold => "OpenMono-Bold.ttf"
+            .Italic => "OpenMonoKinky-Italic.ttf"
         }
-        if std.sys.Env.var("HOME") is .Some(home) {
-            if !home.is_empty() {
-                let p = std.path.join(home, ".local/share/bim/fonts/Figtree.ttf")
-                let ok = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
-                if ok { return p }
-            }
-        }
+        return resolve_bundled_font(file, cwd) ?? name.clone()
     }
     name.clone()
 }
 
 priv fn apply_fonts(mut sh: ui.Window, cfg: Config, cwd: str) -> Metrics needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
-    let chrome_spec = resolve_chrome_font_spec(cfg.chrome_font, cwd)
-    let _ = sh.font(FACE_CHROME, chrome_spec, 0u8)
-    let _ = sh.font(FACE_CHROME_MED, chrome_spec, 2u8)
-    let _ = sh.font(FACE_CODE, cfg.code_font, 0u8)
-    let _ = sh.font(FACE_CODE_BOLD, cfg.code_font, 3u8)
-    let _ = sh.font(FACE_CODE_ITALIC, cfg.code_font, 0u8)
+    let chrome_reg = resolve_font_spec(cfg.chrome_font, .Regular, cwd)
+    let chrome_med = resolve_font_spec(cfg.chrome_font, .Medium, cwd)
+    let code_reg = resolve_font_spec(cfg.code_font, .Regular, cwd)
+    let code_bold = resolve_font_spec(cfg.code_font, .Bold, cwd)
+    let code_italic = resolve_font_spec(cfg.code_font, .Italic, cwd)
+    let _ = sh.font(FACE_CHROME, chrome_reg, 0u8)
+    let _ = sh.font(FACE_CHROME_MED, chrome_med, 2u8)
+    let _ = sh.font(FACE_CODE, code_reg, 0u8)
+    let _ = sh.font(FACE_CODE_BOLD, code_bold, 3u8)
+    let _ = sh.font(FACE_CODE_ITALIC, code_italic, 0u8)
     let code_pt = cfg.font_size.to_f32()
-    let measured = sh.measure_text("M", code_pt, 0u8, cfg.code_font)
+    let glyph = sh.host_text().line(ui.Font.sized(code_pt, FACE_CODE), std.bytes.of_str("M"), 0u32, 1u32)
+    let measured = if glyph.w > 4.0 && glyph.w < 32.0 {
+        glyph.w
+    } else {
+        sh.measure_text("M", code_pt, 0u8, code_reg)
+    }
     let cell_w = if measured > 4.0 && measured < 32.0 { measured } else { code_pt * 0.6 }
     let cell_h = (code_pt * 1.48).to_u64().to_f32()
     let chrome_h = (chrome_font_size_for(cfg).to_f32() * 1.4).to_u64().to_f32()
@@ -157,13 +188,14 @@ priv fn flush_clipboard_out(sh: ui.Window, mut ed: Editor) needs { ui.WindowHost
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, ui.WindowHost } {
+        let cfg = load_config()
+        let init_theme = if theme_for(cfg.theme).is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
         let init_w: f32 = 1280.0
         let init_h: f32 = 800.0
-        let sh = ui.Window.open(init_w, init_h, "bim", .Dark, .Standard)
+        let sh = ui.Window.open(init_w, init_h, "bim", init_theme, .Standard)
         if !sh.is_open() { return 2u8 }
         let _ = sh.set_min_size(640.0, 420.0)
 
-        let cfg = load_config()
         let cwd0 = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
         let (dir_override, cli_files, open_config) = parse_cli_targets()
         let cwd = match dir_override {
@@ -412,6 +444,7 @@ pub fn main() -> u8 {
 
             if !app.ed.icons.uploaded || app.ed.icons.theme_id != app.ed.theme.id {
                 sync_icon_atlas(mut app.ed.icons, app.ed.theme.id, mut sh)
+                let _ = sh.set_theme(if app.ed.theme.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark })
                 dirty = true
             }
 

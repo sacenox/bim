@@ -2,9 +2,9 @@ namespace bim
 
 @derive(Eq)
 pub struct Config {
-    pub theme: ThemeId = .Jellybeans,
-    pub code_font: str = "JetBrainsMono Nerd Font",
-    pub chrome_font: str = "Figtree",
+    pub theme: ThemeId = .Blood,
+    pub code_font: str = "OpenMono Kinky",
+    pub chrome_font: str = "OpenMono Kinky",
     pub font_size: u64 = 15u64,
     pub leader_key: LeaderKey = .Space,
     pub respect_gitignore: bool = true,
@@ -48,6 +48,9 @@ pub fn parse_config(raw: str) -> Config {
     let .Ok(val) = parsed else { return cfg }
     if val.get_str("theme") is .Some(v) {
         cfg.theme = theme_id_from_name(v)
+        let (def_code, def_chrome) = theme_default_fonts(cfg.theme)
+        cfg.code_font = def_code
+        cfg.chrome_font = def_chrome
     }
     if val.get_str("code_font") is .Some(v) {
         if !v.is_empty() { cfg.code_font = v }

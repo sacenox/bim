@@ -49,8 +49,55 @@ priv fn rgba(hex: u32, a: f32) -> ui.Color {
     ui.Color.from_rgb(hex, a)
 }
 
+pub fn theme_default_fonts(id: ThemeId) -> (str, str) {
+    match id {
+        .Blood => ("OpenMono Kinky", "OpenMono Kinky")
+        .Jellybeans | .Slate | .Paper | .Bone => ("JetBrainsMono Nerd Font", "Figtree")
+    }
+}
+
 pub fn theme_for(id: ThemeId) -> Theme {
     match id {
+        .Blood => Theme {
+            id: .Blood,
+            is_light: false,
+            bg: rgb(0x0a0a0au32),
+            surface: rgb(0x111111u32),
+            raised: rgb(0x1b1a19u32),
+            fg: rgb(0xe3e1ddu32),
+            muted: rgb(0x8a8782u32),
+            faint: rgb(0x5c5a57u32),
+            line: rgb(0x262422u32),
+            accent: rgb(0xdc1f3au32),
+            accent_fg: rgb(0x0a0a0au32),
+            danger: rgb(0xff4258u32),
+            scrim: rgba(0x000000u32, 0.62),
+            selection: rgb(0x3d161fu32),
+            current_line: rgb(0x131212u32),
+            cursor: rgb(0xdc1f3au32),
+            cursor_fg: rgb(0x0a0a0au32),
+            search_bg: rgb(0x4d3a1bu32),
+            search_fg: rgb(0xe3e1ddu32),
+            git_add: rgb(0x7ea676u32),
+            git_mod: rgb(0xd1bc8cu32),
+            git_del: rgb(0xdc1f3au32),
+            mode_normal: rgb(0xdc1f3au32),
+            mode_insert: rgb(0xd1bc8cu32),
+            mode_visual: rgb(0xe85d72u32),
+            mode_cmd: rgb(0xf2f0ecu32),
+            syn_keyword: rgb(0xdc1f3au32),
+            syn_string: rgb(0xd1bc8cu32),
+            syn_comment: rgb(0x686868u32),
+            syn_number: rgb(0xd1bc8cu32),
+            syn_type: rgb(0xa8a195u32),
+            syn_function: rgb(0xf7f5f0u32),
+            syn_constant: rgb(0xe85d72u32),
+            syn_operator: rgb(0xa8a195u32),
+            syn_punctuation: rgb(0x787570u32),
+            syn_heading: rgb(0xdc1f3au32),
+            syn_code: rgb(0xd1bc8cu32),
+            syn_link: rgb(0xff4258u32),
+        }
         .Jellybeans => Theme {
             id: .Jellybeans,
             is_light: false,

@@ -18,14 +18,26 @@ pub struct Pos {
 
 @derive(Copy, Eq, Show)
 pub enum ThemeId {
+    Blood,
     Jellybeans,
     Slate,
     Paper,
     Bone,
 }
 
+pub const THEME_COUNT: u64 = 5u64
+
+pub fn theme_id_at(idx: u64) -> ThemeId {
+    if idx == 1u64 { return .Jellybeans }
+    if idx == 2u64 { return .Slate }
+    if idx == 3u64 { return .Paper }
+    if idx == 4u64 { return .Bone }
+    .Blood
+}
+
 pub fn theme_id_name(id: ThemeId) -> str {
     match id {
+        .Blood => "blood"
         .Jellybeans => "jellybeans"
         .Slate => "slate"
         .Paper => "paper"
@@ -33,11 +45,35 @@ pub fn theme_id_name(id: ThemeId) -> str {
     }
 }
 
+pub fn theme_id_label(id: ThemeId) -> str {
+    match id {
+        .Blood => "Blood"
+        .Jellybeans => "Jellybeans"
+        .Slate => "Slate"
+        .Paper => "Paper"
+        .Bone => "Bone"
+    }
+}
+
 pub fn theme_id_from_name(name: str) -> ThemeId {
+    if name == "jellybeans" { return .Jellybeans }
     if name == "slate" { return .Slate }
     if name == "paper" { return .Paper }
     if name == "bone" { return .Bone }
-    .Jellybeans
+    .Blood
+}
+
+pub fn theme_id_step(id: ThemeId, delta: i64) -> ThemeId {
+    let idx: i64 = match id {
+        .Blood => 0
+        .Jellybeans => 1
+        .Slate => 2
+        .Paper => 3
+        .Bone => 4
+    }
+    let n = THEME_COUNT.to_i64()
+    let next = ((idx + delta) % n + n) % n
+    theme_id_at(next.to_u64())
 }
 
 @derive(Copy, Eq, Show)
@@ -218,6 +254,7 @@ pub enum Msg {
     CloseOverlay,
     ConfigSelect { pub idx: u64 },
     ConfigAdjust { pub idx: u64, pub delta: i64 },
+    ConfigSetTheme { pub theme: ThemeId },
     ToggleSidebar,
 }
 
