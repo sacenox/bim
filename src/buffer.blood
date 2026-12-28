@@ -928,143 +928,223 @@ pub fn is_word_char(ch: u32) -> bool {
         || ch == '_'
 }
 
-priv fn char_class(ch: u32) -> u8 {
-    if ch == ' ' || ch == '\t' { return 0u8 }
-    if is_word_char(ch) { return 1u8 }
+pub fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+}
+
+pub fn byte_class(b: u8) -> u8 {
+    if b == ' ' || b == '\t' { return 0u8 }
+    if is_word_byte(b) { return 1u8 }
     2u8
+}
+
+pub fn next_char_byte(b: [u8], pos: u64) -> u64 {
+    let n = b.len()
+    if pos >= n { return n }
+    let step = utf8_char_len(b[pos])
+    if pos + step <= n { pos + step } else { n }
+}
+
+pub fn prev_char_byte(b: [u8], pos: u64) -> u64 {
+    if pos == 0u64 { return 0u64 }
+    let p = pos - 1u64
+    while p > 0u64 && (b[p] & 0xc0u8) == 0x80u8 {
+        p -= 1u64
+    }
+    p
+}
+
+pub fn locate_char_byte(b: [u8], target_col: u64) -> (u64, u64) {
+    let n = b.len()
+    let p = 0u64
+    let c = 0u64
+    while p < n && c < target_col {
+        let step = utf8_char_len(b[p])
+        p = if p + step <= n { p + step } else { n }
+        c += 1u64
+    }
+    (p, c)
+}
+
+priv fn word_forward_in_bytes(bytes: [u8], target_col: u64) -> (Option<u64>, u64) {
+    let n = bytes.len()
+    let (p, c) = locate_char_byte(bytes, target_col)
+    if p < n {
+        let cls = byte_class(bytes[p])
+        while p < n && byte_class(bytes[p]) == cls {
+            p = next_char_byte(bytes, p)
+            c += 1u64
+        }
+        while p < n {
+            if byte_class(bytes[p]) != 0u8 { return (.Some(c), c) }
+            p = next_char_byte(bytes, p)
+            c += 1u64
+        }
+    }
+    (.None, c)
 }
 
 pub fn word_forward(b: Buffer, pos: Pos) -> Pos {
     let line = pos.line
-    let col = pos.col
-    let cur = buffer_line_cached(b, line)
-    let len = char_count(cur)
-    if col < len {
-        let cls = match char_at(cur, col) {
-            .Some(ch) => char_class(ch)
-            .None => 0u8
+    let scratch = std.bytes.Bytes.new()
+    let (found, end_len) = match buffer_line_bytes_cached(b, line) {
+        .Some(bytes) => word_forward_in_bytes(bytes, pos.col)
+        .None => {
+            buffer_copy_line_bytes_into(b, line, mut scratch)
+            word_forward_in_bytes(scratch.view_of(), pos.col)
         }
-        while col < len {
-            let c = match char_at(cur, col) {
-                .Some(ch) => char_class(ch)
-                .None => 0u8
-            }
-            if c != cls { break }
-            col += 1u64
-        }
-        while col < len {
-            let c = match char_at(cur, col) {
-                .Some(ch) => char_class(ch)
-                .None => 0u8
-            }
-            if c != 0u8 { return Pos { line, col } }
-            col += 1u64
-        }
+    }
+    if found is .Some(col) {
+        return Pos { line, col }
     }
     if line + 1u64 < buffer_line_count(b) {
         let nl = line + 1u64
-        return Pos { line: nl, col: first_non_blank(buffer_line_cached(b, nl)) }
+        let col = match buffer_line_bytes_cached(b, nl) {
+            .Some(bytes) => first_non_blank_bytes(bytes)
+            .None => {
+                buffer_copy_line_bytes_into(b, nl, mut scratch)
+                first_non_blank_bytes(scratch.view_of())
+            }
+        }
+        return Pos { line: nl, col }
     }
-    clamp_pos(b, Pos { line, col: len }, false)
+    clamp_pos(b, Pos { line, col: end_len }, false)
+}
+
+priv fn word_backward_in_bytes(bytes: [u8], col_after: u64, from_eol: bool) -> u64 {
+    let n = bytes.len()
+    if n == 0u64 { return 0u64 }
+    let p = 0u64
+    let c = 0u64
+    if from_eol {
+        let len = char_count_bytes(bytes)
+        if len == 0u64 { return 0u64 }
+        p = prev_char_byte(bytes, n)
+        c = len - 1u64
+    } else {
+        let (p_end, c_end) = locate_char_byte(bytes, col_after)
+        if c_end == 0u64 { return 0u64 }
+        p = prev_char_byte(bytes, p_end)
+        c = c_end - 1u64
+    }
+    while c > 0u64 && byte_class(bytes[p]) == 0u8 {
+        p = prev_char_byte(bytes, p)
+        c -= 1u64
+    }
+    let cls = byte_class(bytes[p])
+    while c > 0u64 {
+        let pp = prev_char_byte(bytes, p)
+        if byte_class(bytes[pp]) != cls { break }
+        p = pp
+        c -= 1u64
+    }
+    c
 }
 
 pub fn word_backward(b: Buffer, pos: Pos) -> Pos {
-    let line = pos.line
-    let col = pos.col
-    if col == 0u64 {
-        if line == 0u64 { return Pos {} }
-        line -= 1u64
-        let prev = buffer_line_cached(b, line)
-        let len = char_count(prev)
-        if len == 0u64 { return Pos { line, col: 0u64 } }
-        col = len - 1u64
-    } else {
-        col -= 1u64
-    }
-    let cur = buffer_line_cached(b, line)
-    while col > 0u64 {
-        let c = match char_at(cur, col) {
-            .Some(ch) => char_class(ch)
-            .None => 0u8
+    let scratch = std.bytes.Bytes.new()
+    if pos.col == 0u64 {
+        if pos.line == 0u64 { return Pos {} }
+        let line = pos.line - 1u64
+        let col = match buffer_line_bytes_cached(b, line) {
+            .Some(bytes) => word_backward_in_bytes(bytes, 0u64, true)
+            .None => {
+                buffer_copy_line_bytes_into(b, line, mut scratch)
+                word_backward_in_bytes(scratch.view_of(), 0u64, true)
+            }
         }
-        if c != 0u8 { break }
-        col -= 1u64
+        return Pos { line, col }
     }
-    let cls = match char_at(cur, col) {
-        .Some(ch) => char_class(ch)
-        .None => 0u8
-    }
-    while col > 0u64 {
-        let c = match char_at(cur, col - 1u64) {
-            .Some(ch) => char_class(ch)
-            .None => 0u8
+    let col = match buffer_line_bytes_cached(b, pos.line) {
+        .Some(bytes) => word_backward_in_bytes(bytes, pos.col, false)
+        .None => {
+            buffer_copy_line_bytes_into(b, pos.line, mut scratch)
+            word_backward_in_bytes(scratch.view_of(), pos.col, false)
         }
-        if c != cls { break }
-        col -= 1u64
     }
-    Pos { line, col }
+    Pos { line: pos.line, col }
+}
+
+priv fn word_end_scan_bytes(bytes: [u8], start_col: u64) -> (bool, Option<u64>, u64) {
+    let n = bytes.len()
+    let (p, c) = locate_char_byte(bytes, start_col)
+    if p >= n { return (true, .None, c) }
+    while p < n && byte_class(bytes[p]) == 0u8 {
+        p = next_char_byte(bytes, p)
+        c += 1u64
+    }
+    if p >= n { return (false, .None, c) }
+    let cls = byte_class(bytes[p])
+    loop {
+        let np = next_char_byte(bytes, p)
+        if np >= n || byte_class(bytes[np]) != cls { break }
+        p = np
+        c += 1u64
+    }
+    (false, .Some(c), c)
 }
 
 pub fn word_end(b: Buffer, pos: Pos) -> Pos {
     let line = pos.line
-    let col = pos.col
-    let cur = buffer_line_cached(b, line)
-    let len = char_count(cur)
-    if col + 1u64 >= len {
-        if line + 1u64 >= buffer_line_count(b) {
-            return clamp_pos(b, Pos { line, col: len }, false)
+    let scratch = std.bytes.Bytes.new()
+    let (past_eol, found, end_len) = match buffer_line_bytes_cached(b, line) {
+        .Some(bytes) => word_end_scan_bytes(bytes, pos.col + 1u64)
+        .None => {
+            buffer_copy_line_bytes_into(b, line, mut scratch)
+            word_end_scan_bytes(scratch.view_of(), pos.col + 1u64)
         }
-        line += 1u64
-        cur = buffer_line_cached(b, line)
-        len = char_count(cur)
-        col = 0u64
-    } else {
-        col += 1u64
     }
-    while col < len {
-        let c = match char_at(cur, col) {
-            .Some(ch) => char_class(ch)
-            .None => 0u8
+    if found is .Some(col) {
+        return Pos { line, col }
+    }
+    if !past_eol || line + 1u64 >= buffer_line_count(b) {
+        return clamp_pos(b, Pos { line, col: end_len }, false)
+    }
+    let nl = line + 1u64
+    let (_, found2, end_len2) = match buffer_line_bytes_cached(b, nl) {
+        .Some(bytes) => word_end_scan_bytes(bytes, 0u64)
+        .None => {
+            buffer_copy_line_bytes_into(b, nl, mut scratch)
+            word_end_scan_bytes(scratch.view_of(), 0u64)
         }
-        if c != 0u8 { break }
-        col += 1u64
     }
-    if col >= len { return clamp_pos(b, Pos { line, col: len }, false) }
-    let cls = match char_at(cur, col) {
-        .Some(ch) => char_class(ch)
-        .None => 0u8
+    match found2 {
+        .Some(col) => Pos { line: nl, col }
+        .None => clamp_pos(b, Pos { line: nl, col: end_len2 }, false)
     }
-    while col + 1u64 < len {
-        let c = match char_at(cur, col + 1u64) {
-            .Some(ch) => char_class(ch)
-            .None => 0u8
-        }
-        if c != cls { break }
-        col += 1u64
+}
+
+priv fn word_under_cursor_bytes(bytes: [u8], col: u64) -> str {
+    let n = bytes.len()
+    if n == 0u64 { return "" }
+    let (bp, _) = locate_char_byte(bytes, col)
+    if bp >= n || !is_word_byte(bytes[bp]) { return "" }
+    let b0 = bp
+    while b0 > 0u64 && is_word_byte(bytes[b0 - 1u64]) {
+        b0 -= 1u64
     }
-    Pos { line, col }
+    let b1 = bp + 1u64
+    while b1 < n && is_word_byte(bytes[b1]) {
+        b1 += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(b1 - b0)
+    out.push_bytes(bytes[b0..b1])
+    bytes_to_str_lossless(move out)
 }
 
 pub fn word_under_cursor(b: Buffer, pos: Pos) -> str {
     let p = clamp_pos(b, pos, false)
-    let cur = buffer_line_cached(b, p.line)
-    let len = char_count(cur)
-    if len == 0u64 { return "" }
-    let .Some(ch) = char_at(cur, p.col) else { return "" }
-    if !is_word_char(ch) { return "" }
-    let c0 = p.col
-    while c0 > 0u64 {
-        let .Some(prev) = char_at(cur, c0 - 1u64) else { break }
-        if !is_word_char(prev) { break }
-        c0 -= 1u64
+    match buffer_line_bytes_cached(b, p.line) {
+        .Some(bytes) => word_under_cursor_bytes(bytes, p.col)
+        .None => {
+            let scratch = std.bytes.Bytes.new()
+            buffer_copy_line_bytes_into(b, p.line, mut scratch)
+            word_under_cursor_bytes(scratch.view_of(), p.col)
+        }
     }
-    let c1 = p.col + 1u64
-    while c1 < len {
-        let .Some(nxt) = char_at(cur, c1) else { break }
-        if !is_word_char(nxt) { break }
-        c1 += 1u64
-    }
-    slice_chars(cur, c0, c1)
 }
 
 @derive(Copy, Eq)
@@ -1075,42 +1155,112 @@ pub struct CharFind {
 }
 
 pub fn find_char_in_line(line: str, col: u64, spec: CharFind) -> Option<u64> {
+    let b: [u8] = line
+    let n = b.len()
+    if n == 0u64 { return .None }
     let target = spec.target
-    let forward = spec.forward
     let till = spec.till
-    let len = char_count(line)
-    if len == 0u64 { return .None }
-    if forward {
-        let c = col + 1u64
-        while c < len {
-            if char_at(line, c) is .Some(ch) {
-                if ch == target {
+    if spec.forward {
+        let (start_b, start_c) = locate_char_byte(b, col)
+        if start_b >= n { return .None }
+        let from_b = next_char_byte(b, start_b)
+        if from_b >= n { return .None }
+        let from_c = start_c + 1u64
+        if target < 0x80u32 {
+            let hit = std.bytes.find_byte(b, from_b, n, target.to_u8())
+            if hit >= n { return .None }
+            let c = char_of_byte_from_bytes(b, from_b, from_c, hit)
+            return .Some(if till && c > 0u64 { c - 1u64 } else { c })
+        }
+        let p = from_b
+        let c = from_c
+        while p < n {
+            if b[p] >= 0x80u8 {
+                let dec = std.text.decode_char(line, p)
+                if dec.c == target {
                     return .Some(if till && c > 0u64 { c - 1u64 } else { c })
                 }
             }
+            p = next_char_byte(b, p)
             c += 1u64
         }
         return .None
     }
     if col == 0u64 { return .None }
-    let c = col - 1u64
-    loop {
-        if char_at(line, c) is .Some(ch) {
-            if ch == target {
+    let (end_b, end_c) = locate_char_byte(b, col)
+    if end_b == 0u64 { return .None }
+    if target < 0x80u32 {
+        let .Some(hit) = std.bytes.rfind_byte(b[0u64..end_b], target.to_u8()) else { return .None }
+        let c = char_of_byte_bytes(b, hit)
+        return .Some(if till { c + 1u64 } else { c })
+    }
+    let p = end_b
+    let c = end_c
+    while p > 0u64 {
+        p = prev_char_byte(b, p)
+        c -= 1u64
+        if b[p] >= 0x80u8 {
+            let dec = std.text.decode_char(line, p)
+            if dec.c == target {
                 return .Some(if till { c + 1u64 } else { c })
             }
         }
-        if c == 0u64 { break }
-        c -= 1u64
+    }
+    .None
+}
+
+priv fn match_bracket_scan_fwd(bytes: [u8], from_b: u64, open: u8, close: u8, mut depth: u64) -> Option<u64> {
+    let n = bytes.len()
+    let bp = from_b
+    while bp < n {
+        let hit = std.bytes.find_byte2(bytes, bp, n, open, close)
+        if hit >= n { break }
+        if bytes[hit] == open {
+            depth += 1u64
+        } else {
+            depth -= 1u64
+            if depth == 0u64 { return .Some(hit) }
+        }
+        bp = hit + 1u64
+    }
+    .None
+}
+
+priv fn match_bracket_scan_bwd(bytes: [u8], end_excl: u64, open: u8, close: u8, mut depth: u64) -> Option<u64> {
+    let i = end_excl
+    while i > 0u64 {
+        i -= 1u64
+        let k = bytes[i]
+        if k == open {
+            depth += 1u64
+        } else if k == close {
+            depth -= 1u64
+            if depth == 0u64 { return .Some(i) }
+        }
     }
     .None
 }
 
 pub fn match_bracket(b: Buffer, pos: Pos) -> Option<Pos> {
     let p = clamp_pos(b, pos, false)
-    let .Some(ch) = char_at(buffer_line_cached(b, p.line), p.col) else { return .None }
-    let open: u32 = 0u32
-    let close: u32 = 0u32
+    let scratch = std.bytes.Bytes.new()
+    let (start_b, ch_opt) = match buffer_line_bytes_cached(b, p.line) {
+        .Some(bytes) => {
+            let (sb, _) = locate_char_byte(bytes, p.col)
+            let ch: Option<u8> = if sb < bytes.len() { .Some(bytes[sb]) } else { .None }
+            (sb, ch)
+        }
+        .None => {
+            buffer_copy_line_bytes_into(b, p.line, mut scratch)
+            let bytes = scratch.view_of()
+            let (sb, _) = locate_char_byte(bytes, p.col)
+            let ch: Option<u8> = if sb < bytes.len() { .Some(bytes[sb]) } else { .None }
+            (sb, ch)
+        }
+    }
+    let .Some(ch) = ch_opt else { return .None }
+    let open: u8 = 0u8
+    let close: u8 = 0u8
     let forward = true
     if ch == '(' {
         open = '('
@@ -1145,45 +1295,55 @@ pub fn match_bracket(b: Buffer, pos: Pos) -> Option<Pos> {
     let scanned = 0u64
     if forward {
         let l = p.line
-        let c = p.col
         while l < n && scanned < limit {
-            let line = buffer_line_cached(b, l)
-            let len = char_count(line)
-            while c < len {
-                if char_at(line, c) is .Some(k) {
-                    if k == open { depth += 1u64 }
-                    else if k == close {
-                        depth -= 1u64
-                        if depth == 0u64 { return .Some(Pos { line: l, col: c }) }
+            let from_b = if l == p.line { start_b } else { 0u64 }
+            let hit_col: Option<u64> = match buffer_line_bytes_cached(b, l) {
+                .Some(bytes) => match match_bracket_scan_fwd(bytes, from_b, open, close, mut depth) {
+                    .Some(hit) => .Some(char_of_byte_bytes(bytes, hit))
+                    .None => .None
+                }
+                .None => {
+                    buffer_copy_line_bytes_into(b, l, mut scratch)
+                    let bytes = scratch.view_of()
+                    match match_bracket_scan_fwd(bytes, from_b, open, close, mut depth) {
+                        .Some(hit) => .Some(char_of_byte_bytes(bytes, hit))
+                        .None => .None
                     }
                 }
-                c += 1u64
+            }
+            if hit_col is .Some(col) {
+                return .Some(Pos { line: l, col })
             }
             l += 1u64
-            c = 0u64
             scanned += 1u64
         }
         return .None
     }
     let l = p.line
-    let c = p.col
     while scanned < limit {
-        let line = buffer_line_cached(b, l)
-        loop {
-            if char_at(line, c) is .Some(k) {
-                if k == open { depth += 1u64 }
-                else if k == close {
-                    depth -= 1u64
-                    if depth == 0u64 { return .Some(Pos { line: l, col: c }) }
+        let hit_col: Option<u64> = match buffer_line_bytes_cached(b, l) {
+            .Some(bytes) => {
+                let end_excl = if l == p.line { start_b + 1u64 } else { bytes.len() }
+                match match_bracket_scan_bwd(bytes, end_excl, open, close, mut depth) {
+                    .Some(hit) => .Some(char_of_byte_bytes(bytes, hit))
+                    .None => .None
                 }
             }
-            if c == 0u64 { break }
-            c -= 1u64
+            .None => {
+                buffer_copy_line_bytes_into(b, l, mut scratch)
+                let bytes = scratch.view_of()
+                let end_excl = if l == p.line { start_b + 1u64 } else { bytes.len() }
+                match match_bracket_scan_bwd(bytes, end_excl, open, close, mut depth) {
+                    .Some(hit) => .Some(char_of_byte_bytes(bytes, hit))
+                    .None => .None
+                }
+            }
+        }
+        if hit_col is .Some(col) {
+            return .Some(Pos { line: l, col })
         }
         if l == 0u64 { break }
         l -= 1u64
-        let prev_len = char_count(buffer_line_cached(b, l))
-        c = if prev_len == 0u64 { 0u64 } else { prev_len - 1u64 }
         scanned += 1u64
     }
     .None
@@ -1222,7 +1382,7 @@ pub fn is_smart_case_sensitive(needle: str) -> bool {
     false
 }
 
-priv fn find_bytes_from(hay: [u8], pat: [u8], sensitive: bool, at: u64) -> Option<u64> {
+pub fn find_bytes_from(hay: [u8], pat: [u8], sensitive: bool, at: u64) -> Option<u64> {
     let n = hay.len()
     let plen = pat.len()
     if plen == 0u64 || at + plen > n { return .None }

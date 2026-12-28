@@ -43,6 +43,31 @@ pub struct IndexResp {
     pub batch: IndexBatch,
 }
 
+pub enum PickerReq {
+    CollectFiles {
+        pub gen: u64,
+        pub root: str,
+        pub respect_gitignore: bool,
+    },
+    LiveGrep {
+        pub gen: u64,
+        pub query: str,
+    },
+}
+
+pub enum PickerResp {
+    Files {
+        pub gen: u64,
+        pub root: str,
+        pub respect_gitignore: bool,
+        pub files: Vec<PickerFile>,
+    },
+    Grep {
+        pub gen: u64,
+        pub items: Vec<PickerItem>,
+    },
+}
+
 priv struct PendingDiffReq {
     pub buffer_id: BufferId,
     pub revision: u64,
@@ -195,6 +220,205 @@ pub fn run_index_worker(
         }
         std.sys.Fs.close_quiet(move fd)
     }
+}
+
+pub fn run_picker_worker(
+    req_ch: std.sync.Channel<PickerReq>,
+    resp_ch: std.sync.Channel<PickerResp>,
+    latest_grep_gen: std.sync.Atomic<u64>,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    let worker_files: Vec<PickerFile> = []
+    loop {
+        let first_r = try req_ch.recv()
+        let .Ok(first) = first_r else { break }
+        let want_files = false
+        let f_gen = 0u64
+        let f_root = ""
+        let f_gi = true
+        let want_grep = false
+        let g_gen = 0u64
+        let g_query = ""
+
+        match move first {
+            .CollectFiles { gen, root, respect_gitignore } => {
+                want_files = true
+                f_gen = gen
+                f_root = root
+                f_gi = respect_gitignore
+            }
+            .LiveGrep { gen, query } => {
+                want_grep = true
+                g_gen = gen
+                g_query = query
+            }
+        }
+
+        loop {
+            match req_ch.try_recv() {
+                .Ok(more) => {
+                    match move more {
+                        .CollectFiles { gen, root, respect_gitignore } => {
+                            if !want_files || gen >= f_gen {
+                                want_files = true
+                                f_gen = gen
+                                f_root = root
+                                f_gi = respect_gitignore
+                            }
+                        }
+                        .LiveGrep { gen, query } => {
+                            if !want_grep || gen >= g_gen {
+                                want_grep = true
+                                g_gen = gen
+                                g_query = query
+                            }
+                        }
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+
+        if want_files {
+            let files = picker_collect_files(f_root, f_gi)
+            worker_files = files.clone()
+            let _ = resp_ch.try_send(PickerResp.Files {
+                gen: f_gen,
+                root: f_root,
+                respect_gitignore: f_gi,
+                files,
+            })
+            let re_files = false
+            let re_gen = f_gen
+            let re_root = ""
+            let re_gi = f_gi
+            loop {
+                match req_ch.try_recv() {
+                    .Ok(more) => {
+                        match move more {
+                            .CollectFiles { gen, root, respect_gitignore } => {
+                                if gen > re_gen {
+                                    re_files = true
+                                    re_gen = gen
+                                    re_root = root
+                                    re_gi = respect_gitignore
+                                }
+                            }
+                            .LiveGrep { gen, query } => {
+                                if !want_grep || gen >= g_gen {
+                                    want_grep = true
+                                    g_gen = gen
+                                    g_query = query
+                                }
+                            }
+                        }
+                    }
+                    .Err(_) => break
+                }
+            }
+            if re_files {
+                let refreshed = picker_collect_files(re_root, re_gi)
+                worker_files = refreshed.clone()
+                let _ = resp_ch.try_send(PickerResp.Files {
+                    gen: re_gen,
+                    root: re_root,
+                    respect_gitignore: re_gi,
+                    files: refreshed,
+                })
+            }
+        }
+
+        if want_grep && latest_grep_gen.load(std.sync.Ordering.Acquire) == g_gen {
+            let items = picker_grep_files_parallel(
+                worker_files.view_of(),
+                g_query,
+                PICKER_MAX_GREP,
+                latest_grep_gen,
+                g_gen,
+            )
+            if latest_grep_gen.load(std.sync.Ordering.Acquire) == g_gen {
+                let _ = resp_ch.try_send(PickerResp.Grep {
+                    gen: g_gen,
+                    items,
+                })
+            }
+        }
+    }
+}
+
+pub fn dispatch_picker_jobs(
+    mut ed: Editor,
+    picker_req_ch: std.sync.Channel<PickerReq>,
+    latest_grep_gen: std.sync.Atomic<u64>,
+) {
+    latest_grep_gen.store(ed.picker.grep_gen, std.sync.Ordering.Release)
+    if ed.picker.files_job == PickerJobState.Queued {
+        ed.picker.files_job = .Running
+        let _ = picker_req_ch.try_send(PickerReq.CollectFiles {
+            gen: ed.picker.files_gen,
+            root: ed.cwd.clone(),
+            respect_gitignore: ed.config.respect_gitignore,
+        })
+    }
+    if ed.picker.grep_job == PickerJobState.Queued {
+        ed.picker.grep_job = .Running
+        let _ = picker_req_ch.try_send(PickerReq.LiveGrep {
+            gen: ed.picker.grep_gen,
+            query: ed.picker.query.clone(),
+        })
+    }
+}
+
+pub fn drain_picker_responses(
+    mut ed: Editor,
+    picker_resp_ch: std.sync.Channel<PickerResp>,
+) -> bool {
+    let changed = false
+    loop {
+        match picker_resp_ch.try_recv() {
+            .Ok(resp) => {
+                match move resp {
+                    .Files { gen, root, respect_gitignore, files } => {
+                        if gen < ed.picker.files_gen { continue }
+                        if gen == ed.picker.files_gen {
+                            ed.picker.files_job = .Idle
+                        }
+                        let files_changed = !picker_files_equal(ed.picker.all_files.view_of(), files.view_of())
+                        ed.picker.all_files = files
+                        ed.picker.files_cache = .Ready { root, respect_gitignore }
+                        if ed.focus == Focus.Picker {
+                            match ed.picker.kind {
+                                .FindFiles => {
+                                    if files_changed || ed.picker.items.is_empty() {
+                                        picker_update_files(mut ed.picker)
+                                    }
+                                }
+                                .LiveGrep => {
+                                    if !ed.picker.query.is_empty() && files_changed && ed.picker.grep_job == PickerJobState.Idle {
+                                        ed.picker.grep_gen += 1u64
+                                        ed.picker.grep_job = .Queued
+                                    }
+                                }
+                                .OpenBuffers => ()
+                            }
+                        }
+                        changed = true
+                    }
+                    .Grep { gen, items } => {
+                        if gen != ed.picker.grep_gen { continue }
+                        ed.picker.grep_job = .Idle
+                        if ed.focus == Focus.Picker && ed.picker.kind == PickerKind.LiveGrep {
+                            ed.picker.items = items
+                            ed.picker.selected = 0u64
+                            ed.picker.scroll = 0u64
+                            changed = true
+                        }
+                    }
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    changed
 }
 
 pub fn dispatch_bg_jobs(

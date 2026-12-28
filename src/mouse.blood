@@ -248,37 +248,51 @@ pub fn screen_to_text_pos(mut ed: Editor, m: Metrics, split_idx: u64, x: f32, y:
     .Some(pos_on_visual_row(vrows[clamped_vi], vcol, insert_mode))
 }
 
-priv fn token_class(ch: u32) -> u8 {
-    if ch == ' ' || ch == '\t' { return 0u8 }
-    if is_word_char(ch) { return 1u8 }
-    2u8
+priv fn double_click_token_cols(bytes: [u8], target_col: u64) -> (Option<u8>, u64, u64) {
+    let n = bytes.len()
+    if n == 0u64 { return (.None, target_col, target_col) }
+    let (bp, col) = locate_char_byte(bytes, target_col)
+    if bp >= n { return (.None, col, col) }
+    let ch = bytes[bp]
+    let cls = byte_class(ch)
+    let b0 = bp
+    let c0 = col
+    while c0 > 0u64 {
+        let prev_b = prev_char_byte(bytes, b0)
+        if byte_class(bytes[prev_b]) != cls { break }
+        b0 = prev_b
+        c0 -= 1u64
+    }
+    let b1 = bp
+    let c1 = col
+    loop {
+        let next_b = next_char_byte(bytes, b1)
+        if next_b >= n { break }
+        if byte_class(bytes[next_b]) != cls { break }
+        b1 = next_b
+        c1 += 1u64
+    }
+    (.Some(ch), c0, c1)
 }
 
 pub fn double_click_range(mut b: Buffer, pos: Pos) -> (Pos, Pos) needs { std.sys.Fs } {
     let p = clamp_pos_io(mut b, pos, false)
-    let line = buffer_line(mut b, p.line)
-    let len = char_count(line)
-    if len == 0u64 { return (p, p) }
-    let .Some(ch) = char_at(line, p.col) else { return (p, p) }
+    buffer_ensure_lines(mut b, p.line, p.line)
+    let (ch_opt, c0, c1) = match buffer_line_bytes_cached(b, p.line) {
+        .Some(bytes) => double_click_token_cols(bytes, p.col)
+        .None => {
+            let scratch = std.bytes.Bytes.new()
+            buffer_copy_line_bytes_into(b, p.line, mut scratch)
+            double_click_token_cols(scratch.view_of(), p.col)
+        }
+    }
+    let .Some(ch) = ch_opt else { return (p, p) }
     if ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == '{' || ch == '}' {
         let lo = if p.line > 256u64 { p.line - 256u64 } else { 0u64 }
         buffer_ensure_lines(mut b, lo, p.line + 256u64)
         if match_bracket(b, p) is .Some(other) {
             return order_pos(p, other)
         }
-    }
-    let cls = token_class(ch)
-    let c0 = p.col
-    while c0 > 0u64 {
-        let .Some(prev) = char_at(line, c0 - 1u64) else { break }
-        if token_class(prev) != cls { break }
-        c0 -= 1u64
-    }
-    let c1 = p.col
-    while c1 + 1u64 < len {
-        let .Some(nxt) = char_at(line, c1 + 1u64) else { break }
-        if token_class(nxt) != cls { break }
-        c1 += 1u64
     }
     (Pos { line: p.line, col: c0 }, Pos { line: p.line, col: c1 })
 }

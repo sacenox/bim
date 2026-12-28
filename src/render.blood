@@ -1187,6 +1187,10 @@ priv fn draw_picker_overlay(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
                 if ed.picker.items.is_empty() {
                     let empty_msg = if ed.picker.kind == PickerKind.LiveGrep && ed.picker.query.is_empty() {
                         "Type to search across project files"
+                    } else if ed.picker.files_job != PickerJobState.Idle && ed.picker.all_files.is_empty() {
+                        "Scanning files..."
+                    } else if ed.picker.kind == PickerKind.LiveGrep && ed.picker.grep_job != PickerJobState.Idle {
+                        "Searching..."
                     } else {
                         "No matches"
                     }

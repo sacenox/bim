@@ -1,10 +1,38 @@
 namespace bim
 
+pub const PICKER_MAX_FILES: u64 = 200u64
+pub const PICKER_MAX_GREP: u64 = 150u64
+pub const PICKER_COLLECT_CAP: u64 = 10000u64
+pub const PICKER_GREP_FILE_MAX_BYTES: u64 = 524288u64
+
 @derive(Copy, Eq)
 pub enum PickerKind {
     FindFiles,
     LiveGrep,
     OpenBuffers,
+}
+
+@derive(Copy, Eq)
+pub enum PickerJobState {
+    Idle,
+    Queued,
+    Running,
+}
+
+@derive(Eq)
+pub enum PickerFilesCache {
+    Empty,
+    Ready {
+        pub root: str,
+        pub respect_gitignore: bool,
+    },
+}
+
+@derive(Eq)
+pub struct PickerFile {
+    pub path: str,
+    pub rel: str,
+    pub is_image: bool = false,
 }
 
 pub struct PickerItem {
@@ -23,10 +51,25 @@ pub struct PickerState {
     pub items: Vec<PickerItem> = [],
     pub selected: u64 = 0u64,
     pub scroll: u64 = 0u64,
-    pub all_files: Vec<str> = [],
+    pub all_files: Vec<PickerFile> = [],
+    pub files_cache: PickerFilesCache = .Empty,
+    pub files_gen: u64 = 0u64,
+    pub files_job: PickerJobState = .Idle,
+    pub grep_gen: u64 = 0u64,
+    pub grep_job: PickerJobState = .Idle,
 }
 
-pub fn picker_collect_files(root: str, respect_gitignore: bool) -> Vec<str> needs { std.sys.Fs } {
+pub fn picker_files_equal(a: [PickerFile], b: [PickerFile]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i].path != b[i].path || a[i].rel != b[i].rel {
+            return false
+        }
+    }
+    true
+}
+
+pub fn picker_collect_files(root: str, respect_gitignore: bool) -> Vec<PickerFile> needs { std.sys.Fs } {
     let opts = walk.Options.new([root.clone()])
     opts.hidden = true
     opts.no_ignore = !respect_gitignore
@@ -35,123 +78,309 @@ pub fn picker_collect_files(root: str, respect_gitignore: bool) -> Vec<str> need
     opts.enter_git = false
     opts.excludes = [walk.Glob.parse(".git"), walk.Glob.parse("node_modules")]
     let w = walk.Walk.new(opts)
-    let files: Vec<str> = []
+    let files: Vec<PickerFile> = []
     loop {
         let .Some(e) = w.next() else { break }
         if e.kind == std.sys.FileKind.File {
             if !e.rel.starts_with(".git/") && !e.rel.contains("/.git/") && !e.rel.contains("node_modules/") {
-                files.push(e.path)
+                let rel = if !e.rel.is_empty() && !e.rel.starts_with("..") {
+                    if e.rel.starts_with("./") {
+                        let trimmed = ""
+                        trimmed.push(e.rel[2u64..e.rel.len()])
+                        trimmed
+                    } else {
+                        e.rel
+                    }
+                } else {
+                    let r = std.path.relative(root, e.path)
+                    if !r.is_empty() && !r.starts_with("..") { r } else { e.path.clone() }
+                }
+                let is_img = is_image_path(e.path)
+                files.push(PickerFile {
+                    path: e.path,
+                    rel,
+                    is_image: is_img,
+                })
             }
         }
-        if files.len() >= 10000u64 { break }
+        if files.len() >= PICKER_COLLECT_CAP { break }
     }
     files
 }
 
-priv fn sort_picker_items(mut items: Vec<PickerItem>) {
-    let n = items.len()
-    if n <= 1u64 { return }
-    let i = 1u64
-    while i < n {
-        let cur = items[i].clone()
-        let j = i
-        while j > 0u64 && items[j - 1u64].score < cur.score {
-            items[j] = items[j - 1u64].clone()
-            j -= 1u64
-        }
-        items[j] = cur
-        i += 1u64
+@derive(Copy, Eq)
+priv struct ScoredIdx {
+    pub score: i64,
+    pub idx: u64,
+}
+
+priv fn scored_worse(a: ScoredIdx, b: ScoredIdx) -> bool {
+    a.score < b.score || (a.score == b.score && a.idx > b.idx)
+}
+
+priv fn top_heap_sift_up(mut h: Vec<ScoredIdx>, start: u64) {
+    let i = start
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        if !scored_worse(h[i], h[parent]) { break }
+        let tmp = h[i]
+        h[i] = h[parent]
+        h[parent] = tmp
+        i = parent
     }
 }
 
-pub fn picker_update_files(mut p: PickerState, root: str) {
-    let out: Vec<PickerItem> = []
-    let matcher = fuzzy.Matcher.new(.Smart)
-    for i in 0u64..p.all_files.len() {
-        let full = p.all_files[i].clone()
-        let rel = std.path.relative(root, full)
-        let display = if !rel.is_empty() && !rel.starts_with("..") { rel } else { full.clone() }
-        if p.query.is_empty() {
-            out.push(PickerItem {
-                label: display,
-                detail: "",
-                path: full,
-                score: 0,
-            })
-            if out.len() >= 200u64 { break }
-        } else {
-            if matcher.match_indices(p.query, display) is .Some(m) {
-                out.push(PickerItem {
-                    label: display,
-                    detail: "",
-                    path: full,
-                    score: m.score,
-                    positions: m.positions,
-                })
-            }
-        }
+priv fn top_heap_sift_down(mut h: Vec<ScoredIdx>, start: u64) {
+    let n = h.len()
+    let i = start
+    loop {
+        let left = i * 2u64 + 1u64
+        if left >= n { break }
+        let right = left + 1u64
+        let worst = if right < n && scored_worse(h[right], h[left]) { right } else { left }
+        if !scored_worse(h[worst], h[i]) { break }
+        let tmp = h[i]
+        h[i] = h[worst]
+        h[worst] = tmp
+        i = worst
     }
-    if !p.query.is_empty() {
-        sort_picker_items(mut out)
-        if out.len() > 200u64 {
-            let capped: Vec<PickerItem> = []
-            for k in 0u64..200u64 { capped.push(out[k].clone()) }
-            out = capped
-        }
-    }
-    p.items = out
-    p.selected = 0u64
-    p.scroll = 0u64
 }
 
-pub fn picker_update_grep(mut p: PickerState, root: str) needs { std.sys.Fs } {
-    let out: Vec<PickerItem> = []
-    if p.query.is_empty() {
-        p.items = out
-        p.selected = 0u64
-        p.scroll = 0u64
+priv fn top_heap_push(mut h: Vec<ScoredIdx>, cap: u64, cand: ScoredIdx) {
+    if cap == 0u64 { return }
+    if h.len() < cap {
+        h.push(cand)
+        top_heap_sift_up(mut h, h.len() - 1u64)
         return
     }
-    let sensitive = is_smart_case_sensitive(p.query)
-    let pat = if sensitive { p.query.clone() } else { lower_ascii(p.query) }
-    for fi in 0u64..p.all_files.len() {
-        if out.len() >= 150u64 { break }
-        let full = p.all_files[fi].clone()
-        if is_image_path(full) { continue }
-        let raw_r = try std.sys.Fs.read_regular_bounded(full, 524288u64)
-        let .Ok(raw) = raw_r else { continue }
-        let txt_r = try raw.to_str()
-        let .Ok(txt) = txt_r else { continue }
-        let rel = std.path.relative(root, full)
-        let display = if !rel.is_empty() && !rel.starts_with("..") { rel } else { full.clone() }
-        let lines = split_lines_preserve(txt)
-        for li in 0u64..lines.len() {
-            if out.len() >= 150u64 { break }
-            let ln = lines[li].clone()
-            let hay = if sensitive { ln.clone() } else { lower_ascii(ln) }
-            if (try hay.find(pat)) is .Ok(_) {
-                let snippet = ln.trim()
-                let clipped = if snippet.len() > 96u64 {
-                    let end = snippet.floor_char_boundary(96u64)
-                    let s = ""
-                    s.push(snippet[0u64..end])
-                    s
-                } else {
-                    snippet
-                }
-                out.push(PickerItem {
-                    label: "${display}:${li + 1u64}",
-                    detail: clipped,
-                    path: full.clone(),
-                    line: li,
-                    score: 100,
-                })
+    if scored_worse(h[0u64], cand) {
+        h[0u64] = cand
+        top_heap_sift_down(mut h, 0u64)
+    }
+}
+
+priv fn cmp_scored_desc(a: ScoredIdx, b: ScoredIdx) -> Ordering {
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    if a.idx < b.idx { return .Less }
+    if a.idx > b.idx { return .Greater }
+    .Equal
+}
+
+priv fn cmp_picker_item_desc(a: PickerItem, b: PickerItem) -> Ordering {
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    .Equal
+}
+
+pub fn picker_update_files(mut p: PickerState) {
+    let out: Vec<PickerItem> = []
+    if p.query.is_empty() {
+        let lim = if p.all_files.len() < PICKER_MAX_FILES { p.all_files.len() } else { PICKER_MAX_FILES }
+        for i in 0u64..lim {
+            out.push(PickerItem {
+                label: p.all_files[i].rel.clone(),
+                detail: "",
+                path: p.all_files[i].path.clone(),
+                score: 0,
+            })
+        }
+    } else {
+        let matcher = fuzzy.Matcher.new(.Smart)
+        let fold = fuzzy.fold_of(.Smart, p.query)
+        let top: Vec<ScoredIdx> = Vec.with_capacity<ScoredIdx>(PICKER_MAX_FILES)
+        for i in 0u64..p.all_files.len() {
+            if matcher.score_only_folded(p.query, p.all_files[i].rel, fold) is .Some(sc) {
+                top_heap_push(mut top, PICKER_MAX_FILES, ScoredIdx { score: sc, idx: i })
             }
+        }
+        top.sort_by(cmp_scored_desc)
+        for k in 0u64..top.len() {
+            let fi = top[k].idx
+            let pos: Vec<u64> = []
+            let _ = matcher.match_indices_folded_into(p.query, p.all_files[fi].rel, fold, mut pos)
+            out.push(PickerItem {
+                label: p.all_files[fi].rel.clone(),
+                detail: "",
+                path: p.all_files[fi].path.clone(),
+                score: top[k].score,
+                positions: move pos,
+            })
         }
     }
     p.items = out
     p.selected = 0u64
     p.scroll = 0u64
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn trim_and_clip_line_bytes(line: [u8], max_bytes: u64) -> str {
+    let s0 = 0u64
+    let s1 = line.len()
+    while s0 < s1 && is_ascii_ws(line[s0]) {
+        s0 += 1u64
+    }
+    while s1 > s0 && is_ascii_ws(line[s1 - 1u64]) {
+        s1 -= 1u64
+    }
+    if s0 >= s1 { return "" }
+    let end = if s1 - s0 > max_bytes {
+        let e = s0 + max_bytes
+        while e > s0 && (line[e] & 0xc0u8) == 0x80u8 {
+            e -= 1u64
+        }
+        e
+    } else {
+        s1
+    }
+    let out = std.bytes.Bytes.with_capacity(end - s0)
+    out.push_bytes(line[s0..end])
+    bytes_to_str_lossless(move out)
+}
+
+priv fn grep_file_raw_bytes(
+    f: PickerFile,
+    pat_bytes: [u8],
+    sensitive: bool,
+    limit: u64,
+    mut out: Vec<PickerItem>,
+) needs { std.sys.Fs } {
+    if f.is_image || limit == 0u64 || pat_bytes.is_empty() { return }
+    let raw_r = try std.sys.Fs.read_regular_bounded(f.path, PICKER_GREP_FILE_MAX_BYTES)
+    let .Ok(raw) = raw_r else { return }
+    let data: [u8] = raw.view_of()
+    let .Some(first_hit) = find_bytes_from(data, pat_bytes, sensitive, 0u64) else { return }
+    if (try std.bytes.validate_utf8(data)) is .Err(_) { return }
+    let added = 0u64
+    let scan_off = 0u64
+    let line_no = 0u64
+    let hit_opt: Option<u64> = .Some(first_hit)
+    let plen = pat_bytes.len()
+    let dlen = data.len()
+    while added < limit {
+        let .Some(hit) = hit_opt else { break }
+        line_no += std.bytes.count_byte(data[scan_off..hit], '\n')
+        let line_start = match std.bytes.rfind_byte(data[0u64..hit], '\n') {
+            .Some(nl) => nl + 1u64
+            .None => 0u64
+        }
+        let line_end_nl = std.bytes.find_byte(data, hit, dlen, '\n')
+        let line_end = if line_end_nl > line_start && data[line_end_nl - 1u64] == '\r' {
+            line_end_nl - 1u64
+        } else {
+            line_end_nl
+        }
+        if hit + plen <= line_end {
+            let clipped = trim_and_clip_line_bytes(data[line_start..line_end], 96u64)
+            out.push(PickerItem {
+                label: "${f.rel}:${line_no + 1u64}",
+                detail: clipped,
+                path: f.path.clone(),
+                line: line_no,
+                score: 100,
+            })
+            added += 1u64
+        }
+        if line_end_nl >= dlen { break }
+        let next_pos = line_end_nl + 1u64
+        scan_off = next_pos
+        line_no += 1u64
+        hit_opt = find_bytes_from(data, pat_bytes, sensitive, next_pos)
+    }
+}
+
+priv struct FileGrepBatch {
+    pub file_idx: u64,
+    pub items: Vec<PickerItem>,
+}
+
+priv fn cmp_file_grep_batch(a: FileGrepBatch, b: FileGrepBatch) -> Ordering {
+    if a.file_idx < b.file_idx { return .Less }
+    if a.file_idx > b.file_idx { return .Greater }
+    .Equal
+}
+
+pub fn picker_grep_files_parallel(
+    files: [PickerFile],
+    query: str,
+    max_results: u64,
+    latest_gen: std.sync.Atomic<u64>,
+    my_gen: u64,
+) -> Vec<PickerItem> needs { std.sys.Fs, std.tasks.Tasks } {
+    if query.is_empty() || files.is_empty() || max_results == 0u64 { return [] }
+    let sensitive = is_smart_case_sensitive(query)
+    let pat = if sensitive { query.clone() } else { lower_ascii(query) }
+    let pat_bytes: [u8] = pat
+    let n = files.len()
+    let pool_w = std.tasks.Tasks.width()
+    let n_workers = if pool_w <= 1u64 || n < 16u64 {
+        1u64
+    } else {
+        let w = (n + 7u64) / 8u64
+        let c1 = if w < pool_w { w } else { pool_w }
+        if c1 > 8u64 { 8u64 } else { c1 }
+    }
+    if n_workers <= 1u64 {
+        let out: Vec<PickerItem> = []
+        for fi in 0u64..n {
+            if out.len() >= max_results || latest_gen.load(std.sync.Ordering.Acquire) != my_gen { break }
+            grep_file_raw_bytes(files[fi], pat_bytes, sensitive, max_results - out.len(), mut out)
+        }
+        if latest_gen.load(std.sync.Ordering.Acquire) != my_gen { return [] }
+        return out
+    }
+    let next_idx = std.sync.Atomic.new(0u64)
+    let found_count = std.sync.Atomic.new(0u64)
+    let batch_sz = 8u64
+    let per_worker = std.tasks.run_workers(n_workers) { _ =>
+        let local: Vec<FileGrepBatch> = []
+        loop {
+            if found_count.load(std.sync.Ordering.Relaxed) >= max_results
+                || latest_gen.load(std.sync.Ordering.Acquire) != my_gen
+            {
+                break
+            }
+            let start = next_idx.fetch_add(batch_sz, std.sync.Ordering.Relaxed)
+            if start >= n { break }
+            let end = if start + batch_sz < n { start + batch_sz } else { n }
+            for fi in start..end {
+                let so_far = found_count.load(std.sync.Ordering.Relaxed)
+                if so_far >= max_results || latest_gen.load(std.sync.Ordering.Acquire) != my_gen {
+                    break
+                }
+                let file_out: Vec<PickerItem> = []
+                grep_file_raw_bytes(files[fi], pat_bytes, sensitive, max_results - so_far, mut file_out)
+                if !file_out.is_empty() {
+                    let _ = found_count.fetch_add(file_out.len(), std.sync.Ordering.Relaxed)
+                    local.push(FileGrepBatch { file_idx: fi, items: move file_out })
+                }
+            }
+        }
+        local
+    }
+    if latest_gen.load(std.sync.Ordering.Acquire) != my_gen { return [] }
+    let merged: Vec<FileGrepBatch> = []
+    for wi in 0u64..per_worker.len() {
+        let chunk = std.mem.replace(mut per_worker[wi], [])
+        for bi in 0u64..chunk.len() {
+            let item = std.mem.replace(mut chunk[bi], FileGrepBatch { file_idx: 0u64, items: [] })
+            merged.push(move item)
+        }
+    }
+    merged.sort_by(cmp_file_grep_batch)
+    let out: Vec<PickerItem> = []
+    for bi in 0u64..merged.len() {
+        let items = std.mem.replace(mut merged[bi].items, [])
+        for ii in 0u64..items.len() {
+            if out.len() >= max_results { return out }
+            let moved = std.mem.replace(mut items[ii], PickerItem { label: "", detail: "", path: "" })
+            out.push(move moved)
+        }
+    }
+    out
 }
 
 pub fn picker_update_buffers(mut p: PickerState, buffers: [Buffer], cwd: str) {
@@ -183,7 +412,7 @@ pub fn picker_update_buffers(mut p: PickerState, buffers: [Buffer], cwd: str) {
         }
     }
     if !p.query.is_empty() {
-        sort_picker_items(mut out)
+        out.sort_by(cmp_picker_item_desc)
     }
     p.items = out
     p.selected = 0u64

@@ -246,3 +246,30 @@ test "mouse middle paste right popup_setpos and cmdline guard" {
         assert(ed.splits[0u64].cursor == Pos { line: 0u64, col: 9u64 })
     }
 }
+
+test "double click range handles utf8 tokens, brackets, and long lines" {
+    provide { std.sys.MemFs } {
+        let b = buffer_from_text(BufferId { raw: 10u64 }, .None, "héllo   (alpha_1) :: world")
+        let (a0, a1) = double_click_range(mut b, Pos { line: 0u64, col: 3u64 })
+        assert(a0 == Pos { line: 0u64, col: 2u64 })
+        assert(a1 == Pos { line: 0u64, col: 4u64 })
+
+        let (p0, p1) = double_click_range(mut b, Pos { line: 0u64, col: 8u64 })
+        assert(p0 == Pos { line: 0u64, col: 8u64 })
+        assert(p1 == Pos { line: 0u64, col: 16u64 })
+
+        let (s0, s1) = double_click_range(mut b, Pos { line: 0u64, col: 6u64 })
+        assert(s0 == Pos { line: 0u64, col: 5u64 })
+        assert(s1 == Pos { line: 0u64, col: 7u64 })
+
+        let big = std.bytes.Bytes.with_capacity(20000u64)
+        for _ in 0u64..3000u64 {
+            big.push_str("tok ")
+        }
+        big.push_str("target_ident")
+        let lb = buffer_from_text(BufferId { raw: 11u64 }, .None, bytes_to_str_lossless(move big))
+        let (w0, w1) = double_click_range(mut lb, Pos { line: 0u64, col: 12004u64 })
+        assert(w0 == Pos { line: 0u64, col: 12000u64 })
+        assert(w1 == Pos { line: 0u64, col: 12011u64 })
+    }
+}

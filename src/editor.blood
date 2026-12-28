@@ -634,21 +634,55 @@ pub fn editor_find_hl_cache_idx(ed: Editor, sid: SplitId) -> Option<u64> {
     .None
 }
 
-pub fn editor_open_picker(mut ed: Editor, kind: PickerKind, initial_query: str) needs { std.sys.Fs } {
+pub fn editor_close_picker(mut ed: Editor) {
+    ed.picker.grep_gen += 1u64
+    ed.picker.grep_job = .Idle
+    ed.picker.files_job = .Idle
+    ed.focus = .Editor
+    ed.mode = .Normal
+    ed.pending = .None
+}
+
+pub fn editor_open_picker(mut ed: Editor, kind: PickerKind, initial_query: str) {
     ed.picker.kind = kind
     ed.picker.query = initial_query.clone()
     ed.picker.selected = 0u64
     ed.picker.scroll = 0u64
+    let cache_valid = match ed.picker.files_cache {
+        .Ready { root, respect_gitignore } => root == ed.cwd && respect_gitignore == ed.config.respect_gitignore
+        .Empty => false
+    }
+    if !cache_valid {
+        ed.picker.all_files.clear()
+        ed.picker.files_cache = .Empty
+    }
     match kind {
         .FindFiles => {
-            ed.picker.all_files = picker_collect_files(ed.cwd, ed.config.respect_gitignore)
-            picker_update_files(mut ed.picker, ed.cwd)
+            ed.picker.grep_gen += 1u64
+            ed.picker.grep_job = .Idle
+            if cache_valid {
+                picker_update_files(mut ed.picker)
+            } else {
+                ed.picker.items.clear()
+            }
+            ed.picker.files_gen += 1u64
+            ed.picker.files_job = .Queued
         }
         .LiveGrep => {
-            ed.picker.all_files = picker_collect_files(ed.cwd, ed.config.respect_gitignore)
-            picker_update_grep(mut ed.picker, ed.cwd)
+            ed.picker.items.clear()
+            ed.picker.files_gen += 1u64
+            ed.picker.files_job = .Queued
+            ed.picker.grep_gen += 1u64
+            if ed.picker.query.is_empty() {
+                ed.picker.grep_job = .Idle
+            } else {
+                ed.picker.grep_job = .Queued
+            }
         }
         .OpenBuffers => {
+            ed.picker.grep_gen += 1u64
+            ed.picker.grep_job = .Idle
+            ed.picker.files_job = .Idle
             picker_update_buffers(mut ed.picker, ed.buffers.view_of(), ed.cwd)
         }
     }
@@ -673,10 +707,10 @@ pub fn editor_open_picker_item(mut ed: Editor, idx: u64, in_vsplit: bool) needs 
             } else {
                 ed.splits[ed.active_split].content = .Text { buffer_id: bid }
             }
-            ed.focus = .Editor
-            ed.mode = .Normal
+            editor_close_picker(mut ed)
         }
         .None => {
+            editor_close_picker(mut ed)
             editor_open_path(mut ed, item.path, OpenOptions { in_vsplit })
             if item.line > 0u64 {
                 if editor_active_buffer_idx(ed) is .Some(bi) {
@@ -883,10 +917,14 @@ pub fn editor_apply_ui_msg(mut ed: Editor, msg: Msg) needs { std.sys.Env, std.sy
             }
         }
         .CloseOverlay => {
-            ed.focus = .Editor
+            if ed.focus == Focus.Picker {
+                editor_close_picker(mut ed)
+            } else {
+                ed.focus = .Editor
+                ed.mode = .Normal
+                ed.pending = .None
+            }
             ed.config_mode = .Browse
-            ed.mode = .Normal
-            ed.pending = .None
         }
         .ConfigSelect { row } => {
             ed.config_row = row

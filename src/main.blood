@@ -301,10 +301,15 @@ pub fn main() -> u8 {
         let git_resp_ch = std.sync.Channel.unbounded<GitResp>()
         let idx_req_ch = std.sync.Channel.unbounded<IndexReq>()
         let idx_resp_ch = std.sync.Channel.unbounded<IndexResp>()
+        let picker_req_ch = std.sync.Channel.unbounded<PickerReq>()
+        let picker_resp_ch = std.sync.Channel.unbounded<PickerResp>()
+        let picker_grep_gen = std.sync.Atomic.new(0u64)
         defer std.sync.Channel.release(move git_req_ch)
         defer std.sync.Channel.release(move git_resp_ch)
         defer std.sync.Channel.release(move idx_req_ch)
         defer std.sync.Channel.release(move idx_resp_ch)
+        defer std.sync.Channel.release(move picker_req_ch)
+        defer std.sync.Channel.release(move picker_resp_ch)
 
         let watcher_gitignore = app.ed.tree.respect_gitignore
         let watcher_opt: Option<watch.Watch> = .None
@@ -322,6 +327,7 @@ pub fn main() -> u8 {
         scope {
             let git_task = fork { run_git_worker(git_req_ch, git_resp_ch) }
             let idx_task = fork { run_index_worker(idx_req_ch, idx_resp_ch) }
+            let picker_task = fork { run_picker_worker(picker_req_ch, picker_resp_ch, picker_grep_gen) }
 
             dispatch_bg_jobs(
                 mut app.ed,
@@ -653,6 +659,9 @@ pub fn main() -> u8 {
                 if drain_bg_responses(mut app.ed, mut git_in_flight, git_resp_ch, idx_resp_ch) {
                     dirty = true
                 }
+                if drain_picker_responses(mut app.ed, picker_resp_ch) {
+                    dirty = true
+                }
                 dispatch_bg_jobs(
                     mut app.ed,
                     now_ns,
@@ -661,6 +670,7 @@ pub fn main() -> u8 {
                     git_req_ch,
                     idx_req_ch,
                 )
+                dispatch_picker_jobs(mut app.ed, picker_req_ch, picker_grep_gen)
 
                 for ii in 0u64..app.ed.images.len() {
                     if step_image_animation(mut app.ed.images[ii], now_ns) {
@@ -696,12 +706,16 @@ pub fn main() -> u8 {
                 }
             }
 
+            picker_grep_gen.store(app.ed.picker.grep_gen + 1u64, std.sync.Ordering.Release)
             std.sync.Channel.close(git_req_ch)
             std.sync.Channel.close(idx_req_ch)
+            std.sync.Channel.close(picker_req_ch)
             std.sync.Channel.close(git_resp_ch)
             std.sync.Channel.close(idx_resp_ch)
+            std.sync.Channel.close(picker_resp_ch)
             let _ = std.tasks.Task.join_ok(move git_task)
             let _ = std.tasks.Task.join_ok(move idx_task)
+            let _ = std.tasks.Task.join_ok(move picker_task)
         }
 
         for bi in 0u64..app.ed.buffers.len() {

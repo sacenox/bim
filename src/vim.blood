@@ -257,10 +257,20 @@ priv fn handle_config_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
     }
 }
 
-priv fn refresh_picker_query(mut ed: Editor) needs { std.sys.Fs } {
+priv fn refresh_picker_query(mut ed: Editor) {
     match ed.picker.kind {
-        .FindFiles => picker_update_files(mut ed.picker, ed.cwd)
-        .LiveGrep => picker_update_grep(mut ed.picker, ed.cwd)
+        .FindFiles => picker_update_files(mut ed.picker)
+        .LiveGrep => {
+            ed.picker.grep_gen += 1u64
+            if ed.picker.query.is_empty() {
+                ed.picker.items = []
+                ed.picker.selected = 0u64
+                ed.picker.scroll = 0u64
+                ed.picker.grep_job = .Idle
+            } else {
+                ed.picker.grep_job = .Queued
+            }
+        }
         .OpenBuffers => picker_update_buffers(mut ed.picker, ed.buffers.view_of(), ed.cwd)
     }
 }
@@ -291,7 +301,7 @@ priv fn handle_picker_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
                 } else if ch == 'v' {
                     editor_open_picker_item(mut ed, ed.picker.selected, true)
                 } else if ch == 'c' {
-                    ed.focus = .Editor
+                    editor_close_picker(mut ed)
                 }
             }
             _ => ()
@@ -299,7 +309,7 @@ priv fn handle_picker_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
         return
     }
     match key {
-        .Escape => { ed.focus = .Editor }
+        .Escape => { editor_close_picker(mut ed) }
         .Down => {
             if ed.picker.selected + 1u64 < ed.picker.items.len() { ed.picker.selected += 1u64 }
         }

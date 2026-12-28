@@ -541,13 +541,9 @@ pub fn editor_sync_workspace(
             changed = true
             if ed.focus == Focus.Picker {
                 match ed.picker.kind {
-                    .FindFiles => {
-                        ed.picker.all_files = picker_collect_files(ed.cwd, ed.config.respect_gitignore)
-                        picker_update_files(mut ed.picker, ed.cwd)
-                    }
-                    .LiveGrep => {
-                        ed.picker.all_files = picker_collect_files(ed.cwd, ed.config.respect_gitignore)
-                        picker_update_grep(mut ed.picker, ed.cwd)
+                    .FindFiles | .LiveGrep => {
+                        ed.picker.files_gen += 1u64
+                        ed.picker.files_job = .Queued
                     }
                     .OpenBuffers => ()
                 }
