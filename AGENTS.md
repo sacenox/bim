@@ -21,10 +21,6 @@
 - Keep work proportional to the visible viewport (chunked disk-backed text storage, viewport wrapping, checkpointed syntax highlighting) and avoid full-file scans or allocations on hot paths.
 - Guardrail: never reduce UX or cripple features for performance.
 
-### Next tasks
-
-1. **Event loop, sidebar, undo, & Blood hot loops:** Coalesce consecutive `Move` events and skip unchanged `set_cursor` calls; reuse `ed.wrap_cache` in mouse hit-testing and wheel scroll; precompute normalized paths and `is_image` in `tree_refresh` and avoid `lower_ascii` allocations in `cmp_entry_name`; cache visible search matches with a single sorted cursor; switch `undo_stack` to `std.VecDeque`; bind `let b: [u8] = s` once before tight byte loops.
-
 ## Reference
 
 - Blood lang https://blood-lang.org/
