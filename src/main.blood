@@ -86,11 +86,12 @@ priv fn on_bim_live(mut app: AppView, move msg: Msg, move cmds: ui.Cmds<Msg>) ->
     cmds
 }
 
-priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool) needs { std.sys.Env, std.sys.Fs } {
+priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, Option<u64>) needs { std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
     let dir_override: Option<str> = .None
     let files: Vec<str> = []
     let open_config = false
+    let start_line: Option<u64> = .None
     let i = 0u64
     while i < args.len() {
         let a = args[i].clone()
@@ -107,6 +108,16 @@ priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool) needs { std.sys.Env
             i += 1u64
             continue
         }
+        if a.starts_with("+") && a.len() > 1u64 {
+            let parsed_ln: Option<u64> = try std.num.parse_u64(a[1u64..a.len()])
+            if parsed_ln is .Some(ln) {
+                if ln > 0u64 {
+                    start_line = .Some(ln)
+                    i += 1u64
+                    continue
+                }
+            }
+        }
         let st_r = try std.sys.Fs.stat(a)
         if st_r is .Ok(st) {
             if st.kind == std.sys.FileKind.Dir {
@@ -120,7 +131,7 @@ priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool) needs { std.sys.Env
         }
         i += 1u64
     }
-    (dir_override, files, open_config)
+    (dir_override, files, open_config, start_line)
 }
 
 priv fn update_window_title(sh: ui.Window, ed: Editor) needs { ui.WindowHost } {
@@ -186,6 +197,16 @@ priv fn flush_clipboard_out(sh: ui.Window, mut ed: Editor) needs { ui.WindowHost
     }
 }
 
+priv fn first_non_blank_col(line: str) -> u64 {
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b != ' ' && b != '\t' { return i }
+        i += 1u64
+    }
+    0u64
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, ui.WindowHost } {
         let cfg = load_config()
@@ -197,7 +218,7 @@ pub fn main() -> u8 {
         let _ = sh.set_min_size(640.0, 420.0)
 
         let cwd0 = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
-        let (dir_override, cli_files, open_config) = parse_cli_targets()
+        let (dir_override, cli_files, open_config, start_line) = parse_cli_targets()
         let cwd = match dir_override {
             .Some(d) => d
             .None => cwd0
@@ -222,8 +243,20 @@ pub fn main() -> u8 {
             for fi in 0u64..cli_files.len() {
                 editor_open_path(mut ed, cli_files[fi], fi == 1u64 && cli_files.len() == 2u64)
             }
-            if cli_files.len() > 2u64 {
+            if cli_files.len() == 2u64 {
+                ed.active_split = 0u64
+                tree_reveal_path(mut ed.tree, editor_resolve_path(ed.cwd, cli_files[0u64]))
+            } else if cli_files.len() > 2u64 {
                 editor_open_path(mut ed, cli_files[0u64], false)
+            }
+        }
+        if start_line is .Some(ln) {
+            if editor_active_buffer_idx(ed) is .Some(bi) {
+                let target_line = if ln > 0u64 { ln - 1u64 } else { 0u64 }
+                let max_line = if ed.buffers[bi].lines.len() > 0u64 { ed.buffers[bi].lines.len() - 1u64 } else { 0u64 }
+                let clamped_line = if target_line > max_line { max_line } else { target_line }
+                let col = first_non_blank_col(ed.buffers[bi].lines[clamped_line])
+                ed.splits[ed.active_split].cursor = clamp_pos(ed.buffers[bi], Pos { line: clamped_line, col }, false)
             }
         }
         if open_config {
@@ -231,6 +264,7 @@ pub fn main() -> u8 {
         }
 
         update_split_geometry(mut ed, metrics)
+        editor_ensure_cursor_visible(mut ed)
         editor_ensure_highlights(mut ed)
         editor_ensure_wraps(mut ed)
         for ii in 0u64..ed.images.len() {
