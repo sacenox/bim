@@ -1,8 +1,23 @@
 namespace bim
 
+pub const APP_DEFAULT_CODE_FONT: str = "JetBrainsMono Nerd Font"
+pub const APP_DEFAULT_CHROME_FONT: str = "Figtree"
+
+@derive(Eq, Show)
+pub struct AccentPreset {
+    pub id: str,
+    pub label: str,
+    pub color: u32,
+    pub fg: u32,
+}
+
 pub struct Theme {
     pub id: ThemeId,
     pub is_light: bool,
+    pub radius: f32,
+    pub fg_hex: u32,
+    pub muted_hex: u32,
+    pub accent_hex: u32,
     pub bg: ui.Color,
     pub surface: ui.Color,
     pub raised: ui.Color,
@@ -49,11 +64,97 @@ priv fn rgba(hex: u32, a: f32) -> ui.Color {
     ui.Color.from_rgb(hex, a)
 }
 
-pub fn theme_default_fonts(id: ThemeId) -> (str, str) {
-    match id {
-        .Blood => ("OpenMono Kinky", "OpenMono Kinky")
-        .Jellybeans | .Slate | .Paper | .Bone => ("JetBrainsMono Nerd Font", "Figtree")
+priv fn hex_nibble(v: u32) -> u8 {
+    let n = (v & 0xfu32).to_u8()
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+pub fn hex_color_str(hex: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(7u64)
+    b.push_byte('#')
+    b.push_byte(hex_nibble(hex >> 20u32))
+    b.push_byte(hex_nibble(hex >> 16u32))
+    b.push_byte(hex_nibble(hex >> 12u32))
+    b.push_byte(hex_nibble(hex >> 8u32))
+    b.push_byte(hex_nibble(hex >> 4u32))
+    b.push_byte(hex_nibble(hex))
+    match try b.to_str() {
+        .Ok(s) => s
+        .Err(_) => "#888888"
     }
+}
+
+pub fn theme_prescribed_fonts(id: ThemeId) -> Option<(str, str)> {
+    match id {
+        .Blood => .Some(("OpenMono Kinky", "OpenMono Kinky"))
+        .SmuiDark | .SmuiLight => .Some(("JetBrainsMono Nerd Font", "JetBrainsMono Nerd Font"))
+        .Jellybeans | .Slate | .Paper | .Bone => .None
+    }
+}
+
+pub fn theme_default_fonts(id: ThemeId) -> (str, str) {
+    match theme_prescribed_fonts(id) {
+        .Some(pair) => pair
+        .None => (APP_DEFAULT_CODE_FONT, APP_DEFAULT_CHROME_FONT)
+    }
+}
+
+pub fn theme_accent_presets(id: ThemeId) -> Vec<AccentPreset> {
+    match id {
+        .SmuiDark => [
+            AccentPreset { id: "frost-2", label: "Frost", color: 0x88c0d0u32, fg: 0x1a1e24u32 },
+            AccentPreset { id: "frost-1", label: "Teal", color: 0x8fbcbbu32, fg: 0x1a1e24u32 },
+            AccentPreset { id: "frost-3", label: "Steel", color: 0x81a1c1u32, fg: 0x1a1e24u32 },
+            AccentPreset { id: "frost-4", label: "Cobalt", color: 0x5e81acu32, fg: 0xeceff4u32 },
+            AccentPreset { id: "green", label: "Green", color: 0xa3be8cu32, fg: 0x1a1e24u32 },
+            AccentPreset { id: "yellow", label: "Yellow", color: 0xebcb8bu32, fg: 0x1a1e24u32 },
+            AccentPreset { id: "orange", label: "Orange", color: 0xd08770u32, fg: 0x1a1e24u32 },
+            AccentPreset { id: "red", label: "Red", color: 0xd4737cu32, fg: 0x1a1e24u32 },
+            AccentPreset { id: "purple", label: "Purple", color: 0xb48eadu32, fg: 0x1a1e24u32 },
+        ]
+        .SmuiLight => [
+            AccentPreset { id: "frost-2", label: "Frost", color: 0x4c6d94u32, fg: 0xeceff4u32 },
+            AccentPreset { id: "frost-1", label: "Teal", color: 0x478c89u32, fg: 0xeceff4u32 },
+            AccentPreset { id: "frost-3", label: "Steel", color: 0x4c6d8eu32, fg: 0xeceff4u32 },
+            AccentPreset { id: "frost-4", label: "Cobalt", color: 0x456487u32, fg: 0xeceff4u32 },
+            AccentPreset { id: "green", label: "Green", color: 0x558040u32, fg: 0xeceff4u32 },
+            AccentPreset { id: "yellow", label: "Yellow", color: 0xa57e1du32, fg: 0xeceff4u32 },
+            AccentPreset { id: "orange", label: "Orange", color: 0xbe5637u32, fg: 0xeceff4u32 },
+            AccentPreset { id: "red", label: "Red", color: 0xbe3744u32, fg: 0xeceff4u32 },
+            AccentPreset { id: "purple", label: "Purple", color: 0x8d5283u32, fg: 0xeceff4u32 },
+        ]
+        _ => []
+    }
+}
+
+pub fn theme_has_accent_presets(id: ThemeId) -> bool {
+    id == ThemeId.SmuiDark || id == ThemeId.SmuiLight
+}
+
+pub fn theme_summary_note(id: ThemeId) -> str {
+    match id {
+        .Blood => "Theme defaults: OpenMono Kinky"
+        .SmuiDark | .SmuiLight => "Theme defaults: JetBrainsMono · Sharp corners · 9 accents"
+        _ => ""
+    }
+}
+
+pub fn theme_active_accent_index(id: ThemeId, pref: AccentPref) -> u64 {
+    let presets = theme_accent_presets(id)
+    if presets.is_empty() { return 0u64 }
+    if pref is AccentPref.Preset { name } {
+        for i in 0u64..presets.len() {
+            if presets[i].id == name { return i }
+        }
+    }
+    0u64
+}
+
+pub fn theme_active_accent_label(id: ThemeId, pref: AccentPref) -> str {
+    let presets = theme_accent_presets(id)
+    if presets.is_empty() { return "" }
+    let idx = theme_active_accent_index(id, pref)
+    presets[idx].label.clone()
 }
 
 pub fn theme_for(id: ThemeId) -> Theme {
@@ -61,6 +162,10 @@ pub fn theme_for(id: ThemeId) -> Theme {
         .Blood => Theme {
             id: .Blood,
             is_light: false,
+            radius: 4.0,
+            fg_hex: 0xe3e1ddu32,
+            muted_hex: 0x787570u32,
+            accent_hex: 0xdc1f3au32,
             bg: rgb(0x0a0a0au32),
             surface: rgb(0x111111u32),
             raised: rgb(0x1b1a19u32),
@@ -98,9 +203,101 @@ pub fn theme_for(id: ThemeId) -> Theme {
             syn_code: rgb(0xd1bc8cu32),
             syn_link: rgb(0xff4258u32),
         }
+        .SmuiDark => Theme {
+            id: .SmuiDark,
+            is_light: false,
+            radius: 0.0,
+            fg_hex: 0xd8dee9u32,
+            muted_hex: 0x8e99a8u32,
+            accent_hex: 0x88c0d0u32,
+            bg: rgb(0x1a1e24u32),
+            surface: rgb(0x21262eu32),
+            raised: rgb(0x282e37u32),
+            fg: rgb(0xd8dee9u32),
+            muted: rgb(0x8e99a8u32),
+            faint: rgb(0x5c6778u32),
+            line: rgb(0x3b4252u32),
+            accent: rgb(0x88c0d0u32),
+            accent_fg: rgb(0x1a1e24u32),
+            danger: rgb(0xd4737cu32),
+            scrim: rgba(0x0d1014u32, 0.62),
+            selection: rgb(0x2f3640u32),
+            current_line: rgb(0x21262eu32),
+            cursor: rgb(0x88c0d0u32),
+            cursor_fg: rgb(0x1a1e24u32),
+            search_bg: rgb(0xebcb8bu32),
+            search_fg: rgb(0x1a1e24u32),
+            git_add: rgb(0xa3be8cu32),
+            git_mod: rgb(0xebcb8bu32),
+            git_del: rgb(0xd4737cu32),
+            mode_normal: rgb(0x88c0d0u32),
+            mode_insert: rgb(0xa3be8cu32),
+            mode_visual: rgb(0xb48eadu32),
+            mode_cmd: rgb(0xebcb8bu32),
+            syn_keyword: rgb(0x81a1c1u32),
+            syn_string: rgb(0xa3be8cu32),
+            syn_comment: rgb(0x6c788bu32),
+            syn_number: rgb(0xb48eadu32),
+            syn_type: rgb(0x8fbcbbu32),
+            syn_function: rgb(0x88c0d0u32),
+            syn_constant: rgb(0xd08770u32),
+            syn_operator: rgb(0x81a1c1u32),
+            syn_punctuation: rgb(0x8e99a8u32),
+            syn_heading: rgb(0x88c0d0u32),
+            syn_code: rgb(0xa3be8cu32),
+            syn_link: rgb(0x8fbcbbu32),
+        }
+        .SmuiLight => Theme {
+            id: .SmuiLight,
+            is_light: true,
+            radius: 0.0,
+            fg_hex: 0x2e3440u32,
+            muted_hex: 0x4c566au32,
+            accent_hex: 0x4c6d94u32,
+            bg: rgb(0xeceff4u32),
+            surface: rgb(0xe5e9f0u32),
+            raised: rgb(0xd8dee9u32),
+            fg: rgb(0x2e3440u32),
+            muted: rgb(0x4c566au32),
+            faint: rgb(0x7b8599u32),
+            line: rgb(0xc9cfdau32),
+            accent: rgb(0x4c6d94u32),
+            accent_fg: rgb(0xeceff4u32),
+            danger: rgb(0xbe3744u32),
+            scrim: rgba(0x2e3440u32, 0.25),
+            selection: rgb(0xc9cfdau32),
+            current_line: rgb(0xe5e9f0u32),
+            cursor: rgb(0x4c6d94u32),
+            cursor_fg: rgb(0xeceff4u32),
+            search_bg: rgb(0xebcb8bu32),
+            search_fg: rgb(0x2e3440u32),
+            git_add: rgb(0x558040u32),
+            git_mod: rgb(0xa57e1du32),
+            git_del: rgb(0xbe3744u32),
+            mode_normal: rgb(0x4c6d94u32),
+            mode_insert: rgb(0x558040u32),
+            mode_visual: rgb(0x8d5283u32),
+            mode_cmd: rgb(0xa57e1du32),
+            syn_keyword: rgb(0x456487u32),
+            syn_string: rgb(0x558040u32),
+            syn_comment: rgb(0x6c778bu32),
+            syn_number: rgb(0x8d5283u32),
+            syn_type: rgb(0x478c89u32),
+            syn_function: rgb(0x407a95u32),
+            syn_constant: rgb(0xbe5637u32),
+            syn_operator: rgb(0x4c6d8eu32),
+            syn_punctuation: rgb(0x4c566au32),
+            syn_heading: rgb(0x4c6d94u32),
+            syn_code: rgb(0x558040u32),
+            syn_link: rgb(0x407a95u32),
+        }
         .Jellybeans => Theme {
             id: .Jellybeans,
             is_light: false,
+            radius: 4.0,
+            fg_hex: 0xe8e8d3u32,
+            muted_hex: 0x888888u32,
+            accent_hex: 0x8fbfdcu32,
             bg: rgb(0x151515u32),
             surface: rgb(0x1a1a1au32),
             raised: rgb(0x242424u32),
@@ -141,6 +338,10 @@ pub fn theme_for(id: ThemeId) -> Theme {
         .Slate => Theme {
             id: .Slate,
             is_light: false,
+            radius: 4.0,
+            fg_hex: 0xdce3ecu32,
+            muted_hex: 0x7f8ea3u32,
+            accent_hex: 0x66b2ffu32,
             bg: rgb(0x12161cu32),
             surface: rgb(0x181e26u32),
             raised: rgb(0x212934u32),
@@ -181,6 +382,10 @@ pub fn theme_for(id: ThemeId) -> Theme {
         .Paper => Theme {
             id: .Paper,
             is_light: true,
+            radius: 4.0,
+            fg_hex: 0x24211du32,
+            muted_hex: 0x6b655cu32,
+            accent_hex: 0x2d6699u32,
             bg: rgb(0xf4f1eau32),
             surface: rgb(0xebe7deu32),
             raised: rgb(0xe1dcd0u32),
@@ -221,6 +426,10 @@ pub fn theme_for(id: ThemeId) -> Theme {
         .Bone => Theme {
             id: .Bone,
             is_light: true,
+            radius: 4.0,
+            fg_hex: 0x1f2328u32,
+            muted_hex: 0x60666eu32,
+            accent_hex: 0x1f6b75u32,
             bg: rgb(0xf1f0ecu32),
             surface: rgb(0xe8e7e2u32),
             raised: rgb(0xdddddau32),
@@ -259,6 +468,21 @@ pub fn theme_for(id: ThemeId) -> Theme {
             syn_link: rgb(0x285680u32),
         }
     }
+}
+
+pub fn theme_for_config(id: ThemeId, accent: AccentPref) -> Theme {
+    let t = theme_for(id)
+    let presets = theme_accent_presets(id)
+    if presets.is_empty() { return t }
+    let idx = theme_active_accent_index(id, accent)
+    let p = presets[idx].clone()
+    t.accent_hex = p.color
+    t.accent = rgb(p.color)
+    t.accent_fg = rgb(p.fg)
+    t.cursor = rgb(p.color)
+    t.cursor_fg = rgb(p.fg)
+    t.mode_normal = rgb(p.color)
+    t
 }
 
 pub fn syntax_color(t: Theme, role: SyntaxRole) -> ui.Color {

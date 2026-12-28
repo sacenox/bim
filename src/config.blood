@@ -3,8 +3,9 @@ namespace bim
 @derive(Eq)
 pub struct Config {
     pub theme: ThemeId = .Blood,
-    pub code_font: str = "OpenMono Kinky",
-    pub chrome_font: str = "OpenMono Kinky",
+    pub accent: AccentPref = .ThemeDefault,
+    pub code_font: FontPref = .ThemeDefault,
+    pub chrome_font: FontPref = .ThemeDefault,
     pub font_size: u64 = 15u64,
     pub leader_key: LeaderKey = .Space,
     pub respect_gitignore: bool = true,
@@ -16,6 +17,20 @@ pub struct Config {
 
 pub fn default_config() -> Config {
     Config {}
+}
+
+pub fn effective_code_font(cfg: Config) -> str {
+    match cfg.code_font {
+        .ThemeDefault => theme_default_fonts(cfg.theme).0
+        .Custom { family } => family.clone()
+    }
+}
+
+pub fn effective_chrome_font(cfg: Config) -> str {
+    match cfg.chrome_font {
+        .ThemeDefault => theme_default_fonts(cfg.theme).1
+        .Custom { family } => family.clone()
+    }
 }
 
 pub fn chrome_font_size_for(cfg: Config) -> u64 {
@@ -42,21 +57,37 @@ priv fn clamp_u64(v: i64, lo: u64, hi: u64) -> u64 {
     if u > hi { hi } else { u }
 }
 
+priv fn parse_font_pref(raw: str) -> FontPref {
+    let s = raw.trim()
+    if s.is_empty() || s == "default" {
+        return .ThemeDefault
+    }
+    .Custom { family: s }
+}
+
+priv fn parse_accent_pref(raw: str) -> AccentPref {
+    let s = raw.trim()
+    if s.is_empty() || s == "default" {
+        return .ThemeDefault
+    }
+    .Preset { name: s }
+}
+
 pub fn parse_config(raw: str) -> Config {
     let cfg = default_config()
     let parsed = try toml.parse(raw)
     let .Ok(val) = parsed else { return cfg }
     if val.get_str("theme") is .Some(v) {
         cfg.theme = theme_id_from_name(v)
-        let (def_code, def_chrome) = theme_default_fonts(cfg.theme)
-        cfg.code_font = def_code
-        cfg.chrome_font = def_chrome
+    }
+    if val.get_str("accent") is .Some(v) {
+        cfg.accent = parse_accent_pref(v)
     }
     if val.get_str("code_font") is .Some(v) {
-        if !v.is_empty() { cfg.code_font = v }
+        cfg.code_font = parse_font_pref(v)
     }
     if val.get_str("chrome_font") is .Some(v) {
-        if !v.is_empty() { cfg.chrome_font = v }
+        cfg.chrome_font = parse_font_pref(v)
     }
     if val.get_int("font_size") is .Some(v) {
         cfg.font_size = clamp_u64(v, 10u64, 32u64)
@@ -90,10 +121,18 @@ pub fn serialize_config(cfg: Config) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("theme = ")
     out.push_str(toml.format_toml_string(theme_id_name(cfg.theme)))
-    out.push_str("\ncode_font = ")
-    out.push_str(toml.format_toml_string(cfg.code_font))
-    out.push_str("\nchrome_font = ")
-    out.push_str(toml.format_toml_string(cfg.chrome_font))
+    if cfg.accent is AccentPref.Preset { name } {
+        out.push_str("\naccent = ")
+        out.push_str(toml.format_toml_string(name))
+    }
+    if cfg.code_font is FontPref.Custom { family } {
+        out.push_str("\ncode_font = ")
+        out.push_str(toml.format_toml_string(family))
+    }
+    if cfg.chrome_font is FontPref.Custom { family } {
+        out.push_str("\nchrome_font = ")
+        out.push_str(toml.format_toml_string(family))
+    }
     out.push_str("\nfont_size = ")
     out.push_u64(cfg.font_size)
     out.push_str("\nleader_key = ")

@@ -46,11 +46,13 @@ priv fn resolve_font_spec(name: str, variant: FontVariant, cwd: str) -> str need
 }
 
 priv fn apply_fonts(mut sh: ui.Window, cfg: Config, cwd: str) -> Metrics needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
-    let chrome_reg = resolve_font_spec(cfg.chrome_font, .Regular, cwd)
-    let chrome_med = resolve_font_spec(cfg.chrome_font, .Medium, cwd)
-    let code_reg = resolve_font_spec(cfg.code_font, .Regular, cwd)
-    let code_bold = resolve_font_spec(cfg.code_font, .Bold, cwd)
-    let code_italic = resolve_font_spec(cfg.code_font, .Italic, cwd)
+    let chrome_family = effective_chrome_font(cfg)
+    let code_family = effective_code_font(cfg)
+    let chrome_reg = resolve_font_spec(chrome_family, .Regular, cwd)
+    let chrome_med = resolve_font_spec(chrome_family, .Medium, cwd)
+    let code_reg = resolve_font_spec(code_family, .Regular, cwd)
+    let code_bold = resolve_font_spec(code_family, .Bold, cwd)
+    let code_italic = resolve_font_spec(code_family, .Italic, cwd)
     let _ = sh.font(FACE_CHROME, chrome_reg, 0u8)
     let _ = sh.font(FACE_CHROME_MED, chrome_med, 2u8)
     let _ = sh.font(FACE_CODE, code_reg, 0u8)
@@ -210,7 +212,7 @@ priv fn first_non_blank_col(line: str) -> u64 {
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, ui.WindowHost } {
         let cfg = load_config()
-        let init_theme = if theme_for(cfg.theme).is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+        let init_theme = if theme_for_config(cfg.theme, cfg.accent).is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
         let init_w: f32 = 1280.0
         let init_h: f32 = 800.0
         let sh = ui.Window.open(init_w, init_h, "bim", init_theme, .Standard)
@@ -232,7 +234,7 @@ pub fn main() -> u8 {
         tree_refresh(mut ed.tree)
         ed.git_branch = git_branch_for(cwd)
         ed.tree.git_status = git_worktree_statuses(cwd)
-        sync_icon_atlas(mut ed.icons, ed.theme.id, mut sh)
+        sync_icon_atlas(mut ed.icons, ed.theme, mut sh)
         if cli_files.is_empty() {
             let readme = std.path.join(cwd, "AGENTS.md")
             let has_agents = std.sys.Fs.exists(readme) catch { std.sys.IoError { .. } => false }
@@ -478,9 +480,17 @@ pub fn main() -> u8 {
 
             flush_clipboard_out(sh, mut app.ed)
 
-            if !app.ed.icons.uploaded || app.ed.icons.theme_id != app.ed.theme.id {
-                sync_icon_atlas(mut app.ed.icons, app.ed.theme.id, mut sh)
+            if !icon_atlas_matches(app.ed.icons, app.ed.theme) {
+                sync_icon_atlas(mut app.ed.icons, app.ed.theme, mut sh)
                 let _ = sh.set_theme(if app.ed.theme.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark })
+                dirty = true
+            }
+
+            if app.ed.system_fonts_requested && !app.ed.system_fonts_loaded {
+                app.ed.system_fonts = discover_local_fonts()
+                app.ed.system_fonts_loaded = true
+                app.ed.system_fonts_requested = false
+                editor_refresh_font_picker(mut app.ed, true)
                 dirty = true
             }
 

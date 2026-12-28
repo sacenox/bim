@@ -58,7 +58,12 @@ pub struct Editor {
     pub git_branch: Option<str> = .None,
     pub tree: TreeState,
     pub picker: PickerState = PickerState {},
-    pub config_selected: u64 = 0u64,
+    pub config_row: ConfigRow = .Theme,
+    pub config_mode: ConfigMode = .Browse,
+    pub font_picker: FontPickerState = FontPickerState {},
+    pub system_fonts: Vec<FontFamily> = [],
+    pub system_fonts_loaded: bool = false,
+    pub system_fonts_requested: bool = false,
     pub fonts_dirty: bool = false,
     pub should_quit: bool = false,
     pub hl_cache: Vec<HighlightCacheEntry> = [],
@@ -71,7 +76,7 @@ pub fn editor_new(cwd: str, config: Config) -> Editor {
         id: SplitId { raw: 1u64 },
         content: .Text { buffer_id: b0.id },
     }
-    let th = theme_for(config.theme)
+    let th = theme_for_config(config.theme, config.accent)
     let tr = tree_new(cwd, config.respect_gitignore)
     Editor {
         cwd: cwd.clone(),
@@ -80,6 +85,7 @@ pub fn editor_new(cwd: str, config: Config) -> Editor {
         buffers: [b0],
         splits: [s0],
         tree: tr,
+        system_fonts: bundled_fonts(),
     }
 }
 
@@ -664,26 +670,118 @@ pub fn editor_open_picker_item(mut ed: Editor, idx: u64, in_vsplit: bool) needs 
     }
 }
 
-pub const CONFIG_ITEM_COUNT: u64 = 3u64
+pub fn config_rows_for_theme(id: ThemeId) -> Vec<ConfigRow> {
+    if theme_has_accent_presets(id) {
+        [.Theme, .Accent, .CodeFont, .ChromeFont, .FontSize, .LeaderKey]
+    } else {
+        [.Theme, .CodeFont, .ChromeFont, .FontSize, .LeaderKey]
+    }
+}
+
+pub fn config_row_step(id: ThemeId, cur: ConfigRow, delta: i64) -> ConfigRow {
+    let rows = config_rows_for_theme(id)
+    let idx = 0u64
+    for i in 0u64..rows.len() {
+        if rows[i] == cur {
+            idx = i
+            break
+        }
+    }
+    let next = idx.to_i64() + delta
+    if next < 0 { return rows[0u64] }
+    if next.to_u64() >= rows.len() { return rows[rows.len() - 1u64] }
+    rows[next.to_u64()]
+}
 
 pub fn editor_apply_theme(mut ed: Editor, next_theme: ThemeId) {
-    let old_theme = ed.config.theme
-    let (old_code, old_chrome) = theme_default_fonts(old_theme)
-    let (new_code, new_chrome) = theme_default_fonts(next_theme)
+    let old_code = effective_code_font(ed.config)
+    let old_chrome = effective_chrome_font(ed.config)
     ed.config.theme = next_theme
-    ed.theme = theme_for(next_theme)
-    if ed.config.code_font == old_code || ed.config.code_font.is_empty() {
-        if ed.config.code_font != new_code {
-            ed.config.code_font = new_code
-            ed.fonts_dirty = true
+    ed.theme = theme_for_config(next_theme, ed.config.accent)
+    if !theme_has_accent_presets(next_theme) && ed.config_row == ConfigRow.Accent {
+        ed.config_row = .Theme
+    }
+    let new_code = effective_code_font(ed.config)
+    let new_chrome = effective_chrome_font(ed.config)
+    if old_code != new_code || old_chrome != new_chrome {
+        ed.fonts_dirty = true
+    }
+}
+
+pub fn editor_apply_accent(mut ed: Editor, preset_idx: u64) {
+    let presets = theme_accent_presets(ed.config.theme)
+    if presets.is_empty() || preset_idx >= presets.len() { return }
+    ed.config.accent = if preset_idx == 0u64 {
+        .ThemeDefault
+    } else {
+        .Preset { name: presets[preset_idx].id.clone() }
+    }
+    ed.theme = theme_for_config(ed.config.theme, ed.config.accent)
+}
+
+pub fn editor_step_accent(mut ed: Editor, delta: i64) {
+    let presets = theme_accent_presets(ed.config.theme)
+    if presets.is_empty() { return }
+    let n = presets.len().to_i64()
+    let cur = theme_active_accent_index(ed.config.theme, ed.config.accent).to_i64()
+    let next = ((cur + delta) % n + n) % n
+    editor_apply_accent(mut ed, next.to_u64())
+}
+
+pub fn editor_apply_font(mut ed: Editor, target: FontTarget, pref: FontPref) {
+    let old_font = match target {
+        .Code => effective_code_font(ed.config)
+        .Chrome => effective_chrome_font(ed.config)
+    }
+    match target {
+        .Code => { ed.config.code_font = pref.clone() }
+        .Chrome => { ed.config.chrome_font = pref.clone() }
+    }
+    let new_font = match target {
+        .Code => effective_code_font(ed.config)
+        .Chrome => effective_chrome_font(ed.config)
+    }
+    if old_font != new_font {
+        ed.fonts_dirty = true
+    }
+}
+
+priv fn editor_font_is_non_mono(ed: Editor, family: str) -> bool {
+    for i in 0u64..ed.system_fonts.len() {
+        if ed.system_fonts[i].name == family {
+            return !ed.system_fonts[i].monospace
         }
     }
-    if ed.config.chrome_font == old_chrome || ed.config.chrome_font.is_empty() {
-        if ed.config.chrome_font != new_chrome {
-            ed.config.chrome_font = new_chrome
-            ed.fonts_dirty = true
-        }
+    false
+}
+
+pub fn editor_refresh_font_picker(mut ed: Editor, select_active: bool) {
+    font_picker_rebuild(mut ed.font_picker, ed.system_fonts.view_of(), ed.config, select_active)
+}
+
+pub fn editor_open_font_picker(mut ed: Editor, target: FontTarget) {
+    ed.config_row = match target {
+        .Code => .CodeFont
+        .Chrome => .ChromeFont
     }
+    ed.config_mode = .PickFont { target }
+    ed.font_picker.target = target
+    ed.font_picker.query = ""
+    let mono_default = match target {
+        .Code => {
+            if ed.config.code_font is FontPref.Custom { family } {
+                !editor_font_is_non_mono(ed, family)
+            } else {
+                true
+            }
+        }
+        .Chrome => false
+    }
+    ed.font_picker.mono_only = mono_default
+    if !ed.system_fonts_loaded {
+        ed.system_fonts_requested = true
+    }
+    editor_refresh_font_picker(mut ed, true)
 }
 
 priv fn editor_persist_config(mut ed: Editor) needs { std.sys.Env, std.sys.Fs } {
@@ -695,17 +793,46 @@ priv fn editor_persist_config(mut ed: Editor) needs { std.sys.Env, std.sys.Fs } 
     }
 }
 
-pub fn editor_apply_config_adjust(mut ed: Editor, idx: u64, delta: i64) needs { std.sys.Env, std.sys.Fs } {
-    if idx == 0u64 {
-        editor_apply_theme(mut ed, theme_id_step(ed.config.theme, delta))
-    } else if idx == 1u64 {
-        let next = ed.config.font_size.to_i64() + delta
-        ed.config.font_size = if next < 10 { 10u64 } else if next > 32 { 32u64 } else { next.to_u64() }
-        ed.fonts_dirty = true
-    } else if idx == 2u64 {
-        ed.config.leader_key = leader_key_step(ed.config.leader_key, delta)
+pub fn editor_apply_selected_font(mut ed: Editor) needs { std.sys.Env, std.sys.Fs } {
+    if ed.font_picker.selected < ed.font_picker.items.len() {
+        let pref = ed.font_picker.items[ed.font_picker.selected].pref.clone()
+        let target = ed.font_picker.target
+        editor_apply_font(mut ed, target, pref)
+        editor_persist_config(mut ed)
     }
+    ed.config_mode = .Browse
+}
+
+pub fn editor_reset_font(mut ed: Editor, target: FontTarget) needs { std.sys.Env, std.sys.Fs } {
+    editor_apply_font(mut ed, target, .ThemeDefault)
     editor_persist_config(mut ed)
+}
+
+pub fn editor_apply_leader_key(mut ed: Editor, key: LeaderKey) needs { std.sys.Env, std.sys.Fs } {
+    ed.config.leader_key = key
+    ed.config_mode = .Browse
+    editor_persist_config(mut ed)
+    editor_set_status(mut ed, "Leader key set to ${leader_key_label(key)}", false)
+}
+
+pub fn editor_apply_config_adjust(mut ed: Editor, row: ConfigRow, delta: i64) needs { std.sys.Env, std.sys.Fs } {
+    match row {
+        .Theme => {
+            editor_apply_theme(mut ed, theme_id_step(ed.config.theme, delta))
+            editor_persist_config(mut ed)
+        }
+        .Accent => {
+            editor_step_accent(mut ed, delta)
+            editor_persist_config(mut ed)
+        }
+        .FontSize => {
+            let next = ed.config.font_size.to_i64() + delta
+            ed.config.font_size = if next < 10 { 10u64 } else if next > 32 { 32u64 } else { next.to_u64() }
+            ed.fonts_dirty = true
+            editor_persist_config(mut ed)
+        }
+        _ => ()
+    }
 }
 
 pub fn editor_apply_ui_msg(mut ed: Editor, msg: Msg) needs { std.sys.Env, std.sys.Fs } {
@@ -729,32 +856,67 @@ pub fn editor_apply_ui_msg(mut ed: Editor, msg: Msg) needs { std.sys.Env, std.sy
         .ClickConfigOpen => {
             if ed.focus == Focus.Config {
                 ed.focus = .Editor
+                ed.config_mode = .Browse
             } else {
                 ed.focus = .Config
+                ed.config_mode = .Browse
                 ed.mode = .Normal
                 ed.pending = .None
             }
         }
         .CloseOverlay => {
             ed.focus = .Editor
+            ed.config_mode = .Browse
             ed.mode = .Normal
             ed.pending = .None
         }
-        .ConfigSelect { idx } => {
-            if idx < CONFIG_ITEM_COUNT {
-                ed.config_selected = idx
+        .ConfigSelect { row } => {
+            ed.config_row = row
+            if ed.config_mode == ConfigMode.CaptureLeader && row != ConfigRow.LeaderKey {
+                ed.config_mode = .Browse
             }
         }
-        .ConfigAdjust { idx, delta } => {
-            if idx < CONFIG_ITEM_COUNT {
-                ed.config_selected = idx
-                editor_apply_config_adjust(mut ed, idx, delta)
-            }
+        .ConfigAdjust { row, delta } => {
+            ed.config_row = row
+            ed.config_mode = .Browse
+            editor_apply_config_adjust(mut ed, row, delta)
         }
         .ConfigSetTheme { theme } => {
-            ed.config_selected = 0u64
+            ed.config_row = .Theme
+            ed.config_mode = .Browse
             editor_apply_theme(mut ed, theme)
             editor_persist_config(mut ed)
+        }
+        .ConfigSetAccent { idx } => {
+            ed.config_row = .Accent
+            ed.config_mode = .Browse
+            editor_apply_accent(mut ed, idx)
+            editor_persist_config(mut ed)
+        }
+        .ConfigOpenFontPicker { target } => {
+            editor_open_font_picker(mut ed, target)
+        }
+        .ConfigResetFont { target } => {
+            ed.config_row = match target { .Code => .CodeFont, .Chrome => .ChromeFont }
+            ed.config_mode = .Browse
+            editor_reset_font(mut ed, target)
+        }
+        .ConfigPickFontItem { idx } => {
+            if idx < ed.font_picker.items.len() {
+                ed.font_picker.selected = idx
+                editor_apply_selected_font(mut ed)
+            }
+        }
+        .ConfigToggleMonoOnly => {
+            ed.font_picker.mono_only = !ed.font_picker.mono_only
+            editor_refresh_font_picker(mut ed, false)
+        }
+        .ConfigCloseSubView => {
+            ed.config_mode = .Browse
+        }
+        .ConfigStartLeaderCapture => {
+            ed.config_row = .LeaderKey
+            ed.config_mode = if ed.config_mode == ConfigMode.CaptureLeader { .Browse } else { .CaptureLeader }
         }
         .ToggleSidebar => {
             ed.tree.visible = !ed.tree.visible

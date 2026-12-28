@@ -813,6 +813,17 @@ pub fn mouse_wheel(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f3
         return changed
     }
     if ed.focus == Focus.Config {
+        if ed.config_mode is ConfigMode.PickFont { .. } {
+            if ed.font_picker.items.is_empty() { return false }
+            let dir: i64 = if step > 0 { 1 } else { -1 }
+            let next_i = ed.font_picker.selected.to_i64() + dir
+            let max_idx = ed.font_picker.items.len() - 1u64
+            let next = if next_i < 0 { 0u64 } else if next_i.to_u64() > max_idx { max_idx } else { next_i.to_u64() }
+            let changed = next != ed.font_picker.selected
+            ed.font_picker.selected = next
+            font_picker_ensure_visible(mut ed.font_picker)
+            return changed
+        }
         return false
     }
     match hit_test_zone(ed, m, x, y) {

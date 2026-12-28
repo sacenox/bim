@@ -119,24 +119,139 @@ priv fn paste_over_visual(mut ed: Editor, bi: u64, force_charwise: bool) needs {
     }
 }
 
-priv fn handle_config_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Env, std.sys.Fs } {
-    let _ = mods
+priv fn handle_config_font_picker_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Env, std.sys.Fs } {
+    if mods.ctrl || mods.cmd {
+        if key is ui.KeyIn.Char { ch } {
+            if ch == 'j' || ch == 'n' {
+                if ed.font_picker.selected + 1u64 < ed.font_picker.items.len() {
+                    ed.font_picker.selected += 1u64
+                    font_picker_ensure_visible(mut ed.font_picker)
+                }
+            } else if ch == 'k' || ch == 'p' {
+                if ed.font_picker.selected > 0u64 {
+                    ed.font_picker.selected -= 1u64
+                    font_picker_ensure_visible(mut ed.font_picker)
+                }
+            } else if ch == 'c' {
+                ed.config_mode = .Browse
+            }
+        }
+        return
+    }
     match key {
-        .Escape => { ed.focus = .Editor }
+        .Escape => { ed.config_mode = .Browse }
+        .Tab => {
+            ed.font_picker.mono_only = !ed.font_picker.mono_only
+            editor_refresh_font_picker(mut ed, false)
+        }
         .Down => {
-            if ed.config_selected + 1u64 < CONFIG_ITEM_COUNT { ed.config_selected += 1u64 }
+            if ed.font_picker.selected + 1u64 < ed.font_picker.items.len() {
+                ed.font_picker.selected += 1u64
+                font_picker_ensure_visible(mut ed.font_picker)
+            }
         }
         .Up => {
-            if ed.config_selected > 0u64 { ed.config_selected -= 1u64 }
+            if ed.font_picker.selected > 0u64 {
+                ed.font_picker.selected -= 1u64
+                font_picker_ensure_visible(mut ed.font_picker)
+            }
         }
-        .Left => { editor_apply_config_adjust(mut ed, ed.config_selected, -1) }
-        .Right | .Enter | .Space => { editor_apply_config_adjust(mut ed, ed.config_selected, 1) }
+        .Enter => {
+            editor_apply_selected_font(mut ed)
+        }
+        .Backspace => {
+            ed.font_picker.query = pop_last_char(ed.font_picker.query)
+            editor_refresh_font_picker(mut ed, false)
+        }
+        .Space => {
+            ed.font_picker.query.push(" ")
+            editor_refresh_font_picker(mut ed, false)
+        }
         .Char { ch } => {
-            if ch == 'q' { ed.focus = .Editor }
-            else if ch == 'j' && ed.config_selected + 1u64 < CONFIG_ITEM_COUNT { ed.config_selected += 1u64 }
-            else if ch == 'k' && ed.config_selected > 0u64 { ed.config_selected -= 1u64 }
-            else if ch == 'h' { editor_apply_config_adjust(mut ed, ed.config_selected, -1) }
-            else if ch == 'l' { editor_apply_config_adjust(mut ed, ed.config_selected, 1) }
+            if ch >= 32u32 {
+                ed.font_picker.query.push(encode_char(ch))
+                editor_refresh_font_picker(mut ed, false)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn handle_config_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Env, std.sys.Fs } {
+    match ed.config_mode {
+        .CaptureLeader => {
+            if key == ui.KeyIn.Escape {
+                ed.config_mode = .Browse
+                return
+            }
+            if mods.ctrl || mods.cmd || mods.opt { return }
+            if leader_key_from_key_in(key) is .Some(lk) {
+                editor_apply_leader_key(mut ed, lk)
+            }
+            return
+        }
+        .PickFont { .. } => {
+            handle_config_font_picker_key(mut ed, key, mods)
+            return
+        }
+        .Browse => ()
+    }
+    match key {
+        .Escape => {
+            ed.focus = .Editor
+            ed.config_mode = .Browse
+        }
+        .Down => {
+            ed.config_row = config_row_step(ed.config.theme, ed.config_row, 1)
+        }
+        .Up => {
+            ed.config_row = config_row_step(ed.config.theme, ed.config_row, -1)
+        }
+        .Left => {
+            let row = ed.config_row
+            editor_apply_config_adjust(mut ed, row, -1)
+        }
+        .Right => {
+            let row = ed.config_row
+            editor_apply_config_adjust(mut ed, row, 1)
+        }
+        .Enter | .Space => {
+            let row = ed.config_row
+            match row {
+                .CodeFont => { editor_open_font_picker(mut ed, .Code) }
+                .ChromeFont => { editor_open_font_picker(mut ed, .Chrome) }
+                .LeaderKey => { ed.config_mode = .CaptureLeader }
+                _ => { editor_apply_config_adjust(mut ed, row, 1) }
+            }
+        }
+        .Backspace => {
+            match ed.config_row {
+                .CodeFont => { editor_reset_font(mut ed, .Code) }
+                .ChromeFont => { editor_reset_font(mut ed, .Chrome) }
+                _ => ()
+            }
+        }
+        .Char { ch } => {
+            if ch == 'q' {
+                ed.focus = .Editor
+                ed.config_mode = .Browse
+            } else if ch == 'j' {
+                ed.config_row = config_row_step(ed.config.theme, ed.config_row, 1)
+            } else if ch == 'k' {
+                ed.config_row = config_row_step(ed.config.theme, ed.config_row, -1)
+            } else if ch == 'h' {
+                let row = ed.config_row
+                editor_apply_config_adjust(mut ed, row, -1)
+            } else if ch == 'l' {
+                let row = ed.config_row
+                editor_apply_config_adjust(mut ed, row, 1)
+            } else if ch == 'r' {
+                match ed.config_row {
+                    .CodeFont => { editor_reset_font(mut ed, .Code) }
+                    .ChromeFont => { editor_reset_font(mut ed, .Chrome) }
+                    _ => ()
+                }
+            }
         }
         _ => ()
     }

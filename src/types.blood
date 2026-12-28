@@ -19,25 +19,31 @@ pub struct Pos {
 @derive(Copy, Eq, Show)
 pub enum ThemeId {
     Blood,
+    SmuiDark,
+    SmuiLight,
     Jellybeans,
     Slate,
     Paper,
     Bone,
 }
 
-pub const THEME_COUNT: u64 = 5u64
+pub const THEME_COUNT: u64 = 7u64
 
 pub fn theme_id_at(idx: u64) -> ThemeId {
-    if idx == 1u64 { return .Jellybeans }
-    if idx == 2u64 { return .Slate }
-    if idx == 3u64 { return .Paper }
-    if idx == 4u64 { return .Bone }
+    if idx == 1u64 { return .SmuiDark }
+    if idx == 2u64 { return .SmuiLight }
+    if idx == 3u64 { return .Jellybeans }
+    if idx == 4u64 { return .Slate }
+    if idx == 5u64 { return .Paper }
+    if idx == 6u64 { return .Bone }
     .Blood
 }
 
 pub fn theme_id_name(id: ThemeId) -> str {
     match id {
         .Blood => "blood"
+        .SmuiDark => "smui-dark"
+        .SmuiLight => "smui-light"
         .Jellybeans => "jellybeans"
         .Slate => "slate"
         .Paper => "paper"
@@ -48,6 +54,8 @@ pub fn theme_id_name(id: ThemeId) -> str {
 pub fn theme_id_label(id: ThemeId) -> str {
     match id {
         .Blood => "Blood"
+        .SmuiDark => "SMUI Dark"
+        .SmuiLight => "SMUI Light"
         .Jellybeans => "Jellybeans"
         .Slate => "Slate"
         .Paper => "Paper"
@@ -56,6 +64,8 @@ pub fn theme_id_label(id: ThemeId) -> str {
 }
 
 pub fn theme_id_from_name(name: str) -> ThemeId {
+    if name == "smui-dark" || name == "smui" { return .SmuiDark }
+    if name == "smui-light" { return .SmuiLight }
     if name == "jellybeans" { return .Jellybeans }
     if name == "slate" { return .Slate }
     if name == "paper" { return .Paper }
@@ -66,70 +76,104 @@ pub fn theme_id_from_name(name: str) -> ThemeId {
 pub fn theme_id_step(id: ThemeId, delta: i64) -> ThemeId {
     let idx: i64 = match id {
         .Blood => 0
-        .Jellybeans => 1
-        .Slate => 2
-        .Paper => 3
-        .Bone => 4
+        .SmuiDark => 1
+        .SmuiLight => 2
+        .Jellybeans => 3
+        .Slate => 4
+        .Paper => 5
+        .Bone => 6
     }
     let n = THEME_COUNT.to_i64()
     let next = ((idx + delta) % n + n) % n
     theme_id_at(next.to_u64())
 }
 
+@derive(Eq, Show)
+pub enum FontPref {
+    ThemeDefault,
+    Custom { pub family: str },
+}
+
+@derive(Eq, Show)
+pub enum AccentPref {
+    ThemeDefault,
+    Preset { pub name: str },
+}
+
+@derive(Copy, Eq, Show)
+pub enum FontTarget {
+    Code,
+    Chrome,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConfigRow {
+    Theme,
+    Accent,
+    CodeFont,
+    ChromeFont,
+    FontSize,
+    LeaderKey,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConfigMode {
+    Browse,
+    CaptureLeader,
+    PickFont { pub target: FontTarget },
+}
+
 @derive(Copy, Eq, Show)
 pub enum LeaderKey {
     Space,
-    Comma,
-    Backslash,
-    Semicolon,
+    Char { pub ch: u32 },
+}
+
+pub fn leader_key_from_key_in(key: ui.KeyIn) -> Option<LeaderKey> {
+    match key {
+        .Space => .Some(.Space)
+        .Char { ch } => {
+            if ch >= 33u32 && ch != 127u32 {
+                .Some(.Char { ch })
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
 }
 
 pub fn leader_key_name(k: LeaderKey) -> str {
     match k {
         .Space => "space"
-        .Comma => ","
-        .Backslash => "\\"
-        .Semicolon => ";"
+        .Char { ch } => encode_char(ch)
     }
 }
 
 pub fn leader_key_label(k: LeaderKey) -> str {
     match k {
         .Space => "Space"
-        .Comma => ","
-        .Backslash => "\\"
-        .Semicolon => ";"
+        .Char { ch } => encode_char(ch)
     }
 }
 
 pub fn leader_key_from_name(raw: str) -> LeaderKey {
     let s = raw.trim()
-    if s == "," || s == "comma" { return .Comma }
-    if s == "\\" || s == "backslash" { return .Backslash }
-    if s == ";" || s == "semicolon" { return .Semicolon }
-    .Space
-}
-
-pub fn leader_key_step(k: LeaderKey, delta: i64) -> LeaderKey {
-    let idx: i64 = match k {
-        .Space => 0
-        .Comma => 1
-        .Backslash => 2
-        .Semicolon => 3
+    if s.is_empty() || s == "space" || s == "Space" { return .Space }
+    if s == "comma" { return .Char { ch: ',' } }
+    if s == "backslash" { return .Char { ch: '\\' } }
+    if s == "semicolon" { return .Char { ch: ';' } }
+    let dec = std.text.decode_char(s, 0u64)
+    if dec.len > 0u64 && dec.c >= 33u32 && dec.c != 127u32 {
+        return .Char { ch: dec.c }
     }
-    let next = (idx + delta + 4) % 4
-    if next == 1 { return .Comma }
-    if next == 2 { return .Backslash }
-    if next == 3 { return .Semicolon }
     .Space
 }
 
 pub fn key_matches_leader(key: ui.KeyIn, leader: LeaderKey) -> bool {
     match leader {
         .Space => key == ui.KeyIn.Space
-        .Comma => key == ui.KeyIn.Char { ch: ',' }
-        .Backslash => key == ui.KeyIn.Char { ch: '\\' }
-        .Semicolon => key == ui.KeyIn.Char { ch: ';' }
+        .Char { ch } => key == ui.KeyIn.Char { ch }
     }
 }
 
@@ -252,9 +296,16 @@ pub enum Msg {
     ClickPickerItem { pub idx: u64 },
     ClickConfigOpen,
     CloseOverlay,
-    ConfigSelect { pub idx: u64 },
-    ConfigAdjust { pub idx: u64, pub delta: i64 },
+    ConfigSelect { pub row: ConfigRow },
+    ConfigAdjust { pub row: ConfigRow, pub delta: i64 },
     ConfigSetTheme { pub theme: ThemeId },
+    ConfigSetAccent { pub idx: u64 },
+    ConfigOpenFontPicker { pub target: FontTarget },
+    ConfigResetFont { pub target: FontTarget },
+    ConfigPickFontItem { pub idx: u64 },
+    ConfigToggleMonoOnly,
+    ConfigCloseSubView,
+    ConfigStartLeaderCapture,
     ToggleSidebar,
 }
 

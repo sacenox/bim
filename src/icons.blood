@@ -2,7 +2,9 @@ namespace bim
 
 @derive(Copy, Eq)
 pub struct IconAtlas {
-    pub theme_id: ThemeId = .Blood,
+    pub fg_hex: u32 = 0u32,
+    pub muted_hex: u32 = 0u32,
+    pub accent_hex: u32 = 0u32,
     pub uploaded: bool = false,
     pub gear: ui.ImageId = ui.ImageId.none(),
     pub gear_active: ui.ImageId = ui.ImageId.none(),
@@ -12,16 +14,6 @@ pub struct IconAtlas {
     pub folder_open: ui.ImageId = ui.ImageId.none(),
     pub file: ui.ImageId = ui.ImageId.none(),
     pub file_image: ui.ImageId = ui.ImageId.none(),
-}
-
-priv fn theme_icon_colors(id: ThemeId) -> (str, str, str) {
-    match id {
-        .Blood => ("#e3e1dd", "#787570", "#dc1f3a")
-        .Jellybeans => ("#e8e8d3", "#888888", "#8fbfdc")
-        .Slate => ("#dce3ec", "#7f8ea3", "#66b2ff")
-        .Paper => ("#24211d", "#6b655c", "#2d6699")
-        .Bone => ("#1f2328", "#60666e", "#1f6b75")
-    }
 }
 
 pub fn svg_gear(color: str) -> str {
@@ -89,9 +81,15 @@ priv fn upload_svg_icon(cur: ui.ImageId, markup: str, w: u64, h: u64, mut sh: ui
     }
 }
 
-pub fn sync_icon_atlas(mut atlas: IconAtlas, theme_id: ThemeId, mut sh: ui.Window) needs { ui.WindowHost } {
-    if atlas.uploaded && atlas.theme_id == theme_id { return }
-    let (fg, muted, accent) = theme_icon_colors(theme_id)
+pub fn icon_atlas_matches(atlas: IconAtlas, theme: Theme) -> bool {
+    atlas.uploaded && atlas.fg_hex == theme.fg_hex && atlas.muted_hex == theme.muted_hex && atlas.accent_hex == theme.accent_hex
+}
+
+pub fn sync_icon_atlas(mut atlas: IconAtlas, theme: Theme, mut sh: ui.Window) needs { ui.WindowHost } {
+    if icon_atlas_matches(atlas, theme) { return }
+    let fg = hex_color_str(theme.fg_hex)
+    let muted = hex_color_str(theme.muted_hex)
+    let accent = hex_color_str(theme.accent_hex)
     atlas.gear = upload_svg_icon(atlas.gear, svg_gear(muted), 32u64, 32u64, mut sh)
     atlas.gear_active = upload_svg_icon(atlas.gear_active, svg_gear(fg), 32u64, 32u64, mut sh)
     atlas.chev_right = upload_svg_icon(atlas.chev_right, svg_chev_right(muted), 24u64, 24u64, mut sh)
@@ -100,6 +98,8 @@ pub fn sync_icon_atlas(mut atlas: IconAtlas, theme_id: ThemeId, mut sh: ui.Windo
     atlas.folder_open = upload_svg_icon(atlas.folder_open, svg_folder_open(accent), 30u64, 30u64, mut sh)
     atlas.file = upload_svg_icon(atlas.file, svg_file(muted), 30u64, 30u64, mut sh)
     atlas.file_image = upload_svg_icon(atlas.file_image, svg_file_image(muted), 30u64, 30u64, mut sh)
-    atlas.theme_id = theme_id
+    atlas.fg_hex = theme.fg_hex
+    atlas.muted_hex = theme.muted_hex
+    atlas.accent_hex = theme.accent_hex
     atlas.uploaded = true
 }
