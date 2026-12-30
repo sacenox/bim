@@ -153,7 +153,10 @@ priv fn window_title_base(ed: Editor) -> str {
             }
             .None => match editor_active_image_idx(ed) {
                 .Some(ii) => std.path.file_name(ed.images[ii].path) catch { std.NotFound { .. } => ed.images[ii].path.clone() }
-                .None => "bim"
+                .None => match editor_active_video_idx(ed) {
+                    .Some(vi) => std.path.file_name(ed.videos[vi].path) catch { std.NotFound { .. } => ed.videos[vi].path.clone() }
+                    .None => "bim"
+                }
             }
         }
     }
@@ -239,7 +242,7 @@ priv fn sync_pointer_cursor(
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, ui.WindowHost, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, std.tasks.PoolTasks, video.Native } {
         let cfg = load_config()
         let init_theme = if theme_for_config(cfg.theme, cfg.accent).is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
         let init_w: f32 = 1280.0
@@ -313,6 +316,7 @@ pub fn main() -> u8 {
         for ii in 0u64..ed.images.len() {
             sync_image_gpu(mut ed.images[ii], mut sh)
         }
+        let _ = sync_videos_host(mut ed, mut sh, std.perf.now_ns())
         update_window_title(sh, ed)
 
         let app = AppView { ed, m: metrics }
@@ -388,7 +392,13 @@ pub fn main() -> u8 {
                 }
 
                 pending_events.clear()
-                let poll_ms = if dirty { 0u64 } else { 16u64 }
+                let poll_ms = if dirty {
+                    0u64
+                } else if editor_has_playing_video(app.ed) {
+                    4u64
+                } else {
+                    16u64
+                }
                 let batch_n = {
                     let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 64u64)
                     sh.poll(poll_ms, mut into)
@@ -738,6 +748,9 @@ pub fn main() -> u8 {
                     }
                     sync_image_gpu(mut app.ed.images[ii], mut sh)
                 }
+                if sync_videos_host(mut app.ed, mut sh, now_ns) {
+                    dirty = true
+                }
 
                 if dirty {
                     update_split_geometry(mut app.ed, app.m)
@@ -774,6 +787,7 @@ pub fn main() -> u8 {
             let _ = std.tasks.Task.join_ok(move picker_task)
         }
 
+        close_all_videos_host(mut app.ed, mut sh)
         for bi in 0u64..app.ed.buffers.len() {
             store_close_fd(mut app.ed.buffers[bi].store)
         }

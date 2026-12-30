@@ -1491,6 +1491,98 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
         }
         return
     }
+    if editor_active_video_idx(ed) is .Some(vi) {
+        if key == ui.KeyIn.Escape {
+            ed.count_buf = 0u64
+            ed.pending = .None
+            editor_set_status(mut ed, "", false)
+            return
+        }
+        if key == ui.KeyIn.Space {
+            ed.count_buf = 0u64
+            video_enqueue_cmd(mut ed.videos[vi], .TogglePlay)
+            return
+        }
+        if key is ui.KeyIn.Char { ch } {
+            if ch == ':' {
+                ed.mode = .Command
+                ed.cmdline = ""
+                ed.count_buf = 0u64
+                return
+            }
+            if ch == 'k' {
+                video_enqueue_cmd(mut ed.videos[vi], .TogglePlay)
+                return
+            }
+            if ch == 'h' {
+                let delta = if mods.shift { -30000i64 } else { -5000i64 }
+                video_enqueue_cmd(mut ed.videos[vi], .SeekRelMs { delta_ms: delta })
+                return
+            }
+            if ch == 'l' {
+                let delta = if mods.shift { 30000i64 } else { 5000i64 }
+                video_enqueue_cmd(mut ed.videos[vi], .SeekRelMs { delta_ms: delta })
+                return
+            }
+            if ch == 'H' {
+                video_enqueue_cmd(mut ed.videos[vi], .SeekRelMs { delta_ms: -30000i64 })
+                return
+            }
+            if ch == 'L' {
+                video_enqueue_cmd(mut ed.videos[vi], .SeekRelMs { delta_ms: 30000i64 })
+                return
+            }
+            if ch == ',' {
+                video_enqueue_cmd(mut ed.videos[vi], .StepFrame { delta: -1i32 })
+                return
+            }
+            if ch == '.' {
+                video_enqueue_cmd(mut ed.videos[vi], .StepFrame { delta: 1i32 })
+                return
+            }
+            if ch == '0' {
+                video_enqueue_cmd(mut ed.videos[vi], .SeekMs { pos_ms: 0i64 })
+                return
+            }
+            if ch == 'm' {
+                video_enqueue_cmd(mut ed.videos[vi], .ToggleMute)
+                return
+            }
+            if ch == '-' {
+                video_enqueue_cmd(mut ed.videos[vi], .DeltaVolume { delta: -0.1 })
+                return
+            }
+            if ch == '=' || ch == '+' {
+                video_enqueue_cmd(mut ed.videos[vi], .DeltaVolume { delta: 0.1 })
+                return
+            }
+            if ch == 'r' {
+                video_enqueue_cmd(mut ed.videos[vi], .ToggleLoop)
+                return
+            }
+        }
+        match key {
+            .Left => {
+                let delta = if mods.shift { -30000i64 } else { -5000i64 }
+                video_enqueue_cmd(mut ed.videos[vi], .SeekRelMs { delta_ms: delta })
+                return
+            }
+            .Right => {
+                let delta = if mods.shift { 30000i64 } else { 5000i64 }
+                video_enqueue_cmd(mut ed.videos[vi], .SeekRelMs { delta_ms: delta })
+                return
+            }
+            .Home => {
+                video_enqueue_cmd(mut ed.videos[vi], .SeekMs { pos_ms: 0i64 })
+                return
+            }
+            _ => ()
+        }
+        if key_matches_leader(key, ed.config.leader_key) {
+            ed.pending = .Leader
+        }
+        return
+    }
     if key_matches_leader(key, ed.config.leader_key) {
         ed.pending = .Leader
         return

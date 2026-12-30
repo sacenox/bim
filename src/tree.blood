@@ -6,6 +6,7 @@ pub struct TreeEntry {
     pub name: str,
     pub is_dir: bool,
     pub is_image: bool,
+    pub is_video: bool = false,
     pub is_ignored: bool = false,
     pub depth: u64,
     pub expanded: bool,
@@ -198,6 +199,7 @@ priv fn tree_walk_dir(
         let (path, name, is_dir) = item
         let norm_path = std.path.normalize(path)
         let is_image = !is_dir && is_image_path(path)
+        let is_video = !is_dir && is_video_path(path)
         let child_rel = if ig_ctx.active {
             if rel_dir.is_empty() { name.clone() } else { "${rel_dir}/${name}" }
         } else {
@@ -212,6 +214,7 @@ priv fn tree_walk_dir(
             name,
             is_dir,
             is_image,
+            is_video,
             is_ignored,
             depth,
             expanded: exp,

@@ -4,6 +4,7 @@ namespace bim
 pub enum SplitContent {
     Text { pub buffer_id: BufferId },
     Image { pub image_idx: u64 },
+    Video { pub video_id: VideoId },
     MarkdownPreview { pub source_buffer_id: BufferId },
 }
 
@@ -56,10 +57,13 @@ pub struct Editor {
     pub icons: IconAtlas = IconAtlas {},
     pub buffers: Vec<Buffer>,
     pub images: Vec<ImageAsset> = [],
+    pub videos: Vec<VideoAsset> = [],
+    pub external_slots: ExternalSlotPool = ExternalSlotPool {},
     pub splits: Vec<Split>,
     pub active_split: u64 = 0u64,
     pub next_buffer_id: u64 = 2u64,
     pub next_split_id: u64 = 2u64,
+    pub next_video_id: u64 = 1u64,
     pub mode: Mode = .Normal,
     pub visual_return_insert: bool = false,
     pub hover_divider: Option<DividerId> = .None,
@@ -127,7 +131,7 @@ pub fn editor_active_buffer_idx(ed: Editor) -> Option<u64> {
     if ed.active_split >= ed.splits.len() { return .None }
     match ed.splits[ed.active_split].content {
         .Text { buffer_id } => editor_find_buffer_idx(ed, buffer_id)
-        .Image { .. } | .MarkdownPreview { .. } => .None
+        .Image { .. } | .Video { .. } | .MarkdownPreview { .. } => .None
     }
 }
 
@@ -135,15 +139,49 @@ pub fn editor_active_image_idx(ed: Editor) -> Option<u64> {
     if ed.active_split >= ed.splits.len() { return .None }
     match ed.splits[ed.active_split].content {
         .Image { image_idx } => if image_idx < ed.images.len() { .Some(image_idx) } else { .None }
-        .Text { .. } | .MarkdownPreview { .. } => .None
+        .Text { .. } | .Video { .. } | .MarkdownPreview { .. } => .None
     }
+}
+
+pub fn editor_find_video_idx(ed: Editor, id: VideoId) -> Option<u64> {
+    for i in 0u64..ed.videos.len() {
+        if ed.videos[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn editor_active_video_idx(ed: Editor) -> Option<u64> {
+    if ed.active_split >= ed.splits.len() { return .None }
+    match ed.splits[ed.active_split].content {
+        .Video { video_id } => editor_find_video_idx(ed, video_id)
+        .Text { .. } | .Image { .. } | .MarkdownPreview { .. } => .None
+    }
+}
+
+pub fn editor_has_playing_video(ed: Editor) -> bool {
+    for i in 0u64..ed.videos.len() {
+        if ed.videos[i].playing { return true }
+    }
+    false
+}
+
+pub fn editor_queue_video_cmd(mut ed: Editor, id: VideoId, cmd: VideoCmd) -> bool {
+    let .Some(vi) = editor_find_video_idx(ed, id) else { return false }
+    video_enqueue_cmd(mut ed.videos[vi], cmd)
+    true
+}
+
+pub fn editor_queue_active_video_cmd(mut ed: Editor, cmd: VideoCmd) -> bool {
+    let .Some(vi) = editor_active_video_idx(ed) else { return false }
+    video_enqueue_cmd(mut ed.videos[vi], cmd)
+    true
 }
 
 pub fn editor_active_preview_buffer_idx(ed: Editor) -> Option<u64> {
     if ed.active_split >= ed.splits.len() { return .None }
     match ed.splits[ed.active_split].content {
         .MarkdownPreview { source_buffer_id } => editor_find_buffer_idx(ed, source_buffer_id)
-        .Text { .. } | .Image { .. } => .None
+        .Text { .. } | .Image { .. } | .Video { .. } => .None
     }
 }
 
@@ -180,6 +218,9 @@ pub fn editor_open_markdown_preview(mut ed: Editor) {
         }
         .Image { .. } => {
             editor_set_status(mut ed, "Active pane holds an image", false)
+        }
+        .Video { .. } => {
+            editor_set_status(mut ed, "Active pane holds a video", false)
         }
         .Text { buffer_id } => {
             let .Some(bi) = editor_find_buffer_idx(ed, buffer_id) else { return }
@@ -323,6 +364,37 @@ pub fn editor_mark_active_git_dirty(mut ed: Editor) {
 
 pub fn editor_open_path(mut ed: Editor, raw_path: str, opts: OpenOptions = OpenOptions {}) needs { std.sys.Fs } {
     let full = editor_resolve_path(ed.cwd, raw_path)
+    if is_video_file(full) {
+        let vid = for i in 0u64..ed.videos.len() {
+            if ed.videos[i].path == full {
+                break ed.videos[i].id
+            }
+        } else {
+            let id = VideoId { raw: ed.next_video_id }
+            ed.next_video_id += 1u64
+            let slot = slot_pool_alloc(mut ed.external_slots)
+            ed.videos.push(video_asset_new(id, full, slot))
+            id
+        }
+        if opts.in_vsplit {
+            let sid = SplitId { raw: ed.next_split_id }
+            ed.next_split_id += 1u64
+            ed.splits.push(Split {
+                id: sid,
+                content: .Video { video_id: vid },
+            })
+            ed.active_split = ed.splits.len() - 1u64
+        } else {
+            ed.splits[ed.active_split].content = .Video { video_id: vid }
+        }
+        ed.focus = .Editor
+        ed.mode = .Normal
+        if opts.reveal_in_tree {
+            tree_reveal_path(mut ed.tree, full)
+        }
+        editor_set_status(mut ed, "", false)
+        return
+    }
     if is_image_path(full) {
         let img_idx = for i in 0u64..ed.images.len() {
             if ed.images[i].path == full {
@@ -464,6 +536,8 @@ pub fn editor_save_active(mut ed: Editor, opt_path: Option<str>) needs { std.sys
     let .Some(bi) = editor_active_buffer_idx(ed) else {
         if editor_active_preview_buffer_idx(ed).is_some() {
             editor_set_status(mut ed, "Markdown preview is read-only", false)
+        } else if editor_active_video_idx(ed).is_some() {
+            editor_set_status(mut ed, "Active pane holds a video", false)
         } else {
             editor_set_status(mut ed, "Active pane holds an image", false)
         }

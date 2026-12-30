@@ -19,8 +19,16 @@ pub struct IconAtlas {
     pub folder_open_dim: ui.ImageId = ui.ImageId.none(),
     pub file: ui.ImageId = ui.ImageId.none(),
     pub file_image: ui.ImageId = ui.ImageId.none(),
+    pub file_video: ui.ImageId = ui.ImageId.none(),
     pub file_dim: ui.ImageId = ui.ImageId.none(),
     pub file_image_dim: ui.ImageId = ui.ImageId.none(),
+    pub file_video_dim: ui.ImageId = ui.ImageId.none(),
+    pub vid_play: ui.ImageId = ui.ImageId.none(),
+    pub vid_pause: ui.ImageId = ui.ImageId.none(),
+    pub vid_vol: ui.ImageId = ui.ImageId.none(),
+    pub vid_mute: ui.ImageId = ui.ImageId.none(),
+    pub vid_loop: ui.ImageId = ui.ImageId.none(),
+    pub vid_loop_active: ui.ImageId = ui.ImageId.none(),
 }
 
 pub fn svg_gear(color: str) -> str {
@@ -77,6 +85,56 @@ pub fn svg_file_image(color: str) -> str {
     s
 }
 
+pub fn svg_file_video(color: str) -> str {
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" width=\"30\" height=\"30\">"
+    s.push("<rect x=\"3.5\" y=\"4.5\" width=\"17\" height=\"15\" rx=\"2\" fill=\"none\" stroke=\"${color}\" stroke-width=\"1.65\"/>")
+    s.push("<polygon points=\"10,8.5 16,12 10,15.5\" fill=\"${color}\"/>")
+    s.push("</svg>")
+    s
+}
+
+pub fn svg_vid_play(color: str) -> str {
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" width=\"28\" height=\"28\">"
+    s.push("<polygon points=\"7,5 19,12 7,19\" fill=\"${color}\"/>")
+    s.push("</svg>")
+    s
+}
+
+pub fn svg_vid_pause(color: str) -> str {
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" width=\"28\" height=\"28\">"
+    s.push("<rect x=\"6\" y=\"5\" width=\"4\" height=\"14\" rx=\"1\" fill=\"${color}\"/>")
+    s.push("<rect x=\"14\" y=\"5\" width=\"4\" height=\"14\" rx=\"1\" fill=\"${color}\"/>")
+    s.push("</svg>")
+    s
+}
+
+pub fn svg_vid_vol(color: str) -> str {
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" width=\"28\" height=\"28\">"
+    s.push("<path d=\"M4 9.5 H8 L13 5.5 V18.5 L8 14.5 H4 Z\" fill=\"none\" stroke=\"${color}\" stroke-width=\"1.65\" stroke-linejoin=\"round\"/>")
+    s.push("<path d=\"M16.5 9 C18 10.5 18 13.5 16.5 15\" fill=\"none\" stroke=\"${color}\" stroke-width=\"1.65\" stroke-linecap=\"round\"/>")
+    s.push("<path d=\"M19 6.5 C21.5 9.5 21.5 14.5 19 17.5\" fill=\"none\" stroke=\"${color}\" stroke-width=\"1.65\" stroke-linecap=\"round\"/>")
+    s.push("</svg>")
+    s
+}
+
+pub fn svg_vid_mute(color: str) -> str {
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" width=\"28\" height=\"28\">"
+    s.push("<path d=\"M4 9.5 H8 L13 5.5 V18.5 L8 14.5 H4 Z\" fill=\"none\" stroke=\"${color}\" stroke-width=\"1.65\" stroke-linejoin=\"round\"/>")
+    s.push("<path d=\"M16.5 9.5 L21 14 M21 9.5 L16.5 14\" fill=\"none\" stroke=\"${color}\" stroke-width=\"1.65\" stroke-linecap=\"round\"/>")
+    s.push("</svg>")
+    s
+}
+
+pub fn svg_vid_loop(color: str) -> str {
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" width=\"28\" height=\"28\">"
+    s.push("<path d=\"M17 5 L20 8 L17 11\" fill=\"none\" stroke=\"${color}\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>")
+    s.push("<path d=\"M4 12 V10 C4 8.9 4.9 8 6 8 H20\" fill=\"none\" stroke=\"${color}\" stroke-width=\"1.65\" stroke-linecap=\"round\"/>")
+    s.push("<path d=\"M7 19 L4 16 L7 13\" fill=\"none\" stroke=\"${color}\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>")
+    s.push("<path d=\"M20 12 V14 C20 15.1 19.1 16 18 16 H4\" fill=\"none\" stroke=\"${color}\" stroke-width=\"1.65\" stroke-linecap=\"round\"/>")
+    s.push("</svg>")
+    s
+}
+
 priv fn upload_svg_icon(cur: ui.ImageId, markup: str, w: u64, h: u64, mut sh: ui.Window) -> ui.ImageId needs { ui.WindowHost } {
     let raw = std.bytes.of_str(markup)
     let surf_r = try svg.render(raw.view_of(), w, h)
@@ -114,8 +172,16 @@ pub fn sync_icon_atlas(mut atlas: IconAtlas, theme: Theme, mut sh: ui.Window) ne
     atlas.folder_open_dim = upload_svg_icon(atlas.folder_open_dim, svg_folder_open(faint), 30u64, 30u64, mut sh)
     atlas.file = upload_svg_icon(atlas.file, svg_file(muted), 30u64, 30u64, mut sh)
     atlas.file_image = upload_svg_icon(atlas.file_image, svg_file_image(muted), 30u64, 30u64, mut sh)
+    atlas.file_video = upload_svg_icon(atlas.file_video, svg_file_video(muted), 30u64, 30u64, mut sh)
     atlas.file_dim = upload_svg_icon(atlas.file_dim, svg_file(faint), 30u64, 30u64, mut sh)
     atlas.file_image_dim = upload_svg_icon(atlas.file_image_dim, svg_file_image(faint), 30u64, 30u64, mut sh)
+    atlas.file_video_dim = upload_svg_icon(atlas.file_video_dim, svg_file_video(faint), 30u64, 30u64, mut sh)
+    atlas.vid_play = upload_svg_icon(atlas.vid_play, svg_vid_play(fg), 28u64, 28u64, mut sh)
+    atlas.vid_pause = upload_svg_icon(atlas.vid_pause, svg_vid_pause(fg), 28u64, 28u64, mut sh)
+    atlas.vid_vol = upload_svg_icon(atlas.vid_vol, svg_vid_vol(fg), 28u64, 28u64, mut sh)
+    atlas.vid_mute = upload_svg_icon(atlas.vid_mute, svg_vid_mute(muted), 28u64, 28u64, mut sh)
+    atlas.vid_loop = upload_svg_icon(atlas.vid_loop, svg_vid_loop(muted), 28u64, 28u64, mut sh)
+    atlas.vid_loop_active = upload_svg_icon(atlas.vid_loop_active, svg_vid_loop(accent), 28u64, 28u64, mut sh)
     atlas.fg_hex = theme.fg_hex
     atlas.muted_hex = theme.muted_hex
     atlas.faint_hex = theme.faint_hex

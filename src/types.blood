@@ -10,6 +10,11 @@ pub struct SplitId {
     pub raw: u64,
 }
 
+@derive(Copy, Eq, Hash, Show)
+pub struct VideoId {
+    pub raw: u64,
+}
+
 @derive(Copy, Eq, Show)
 pub struct Pos {
     pub line: u64 = 0u64,

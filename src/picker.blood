@@ -33,6 +33,7 @@ pub struct PickerFile {
     pub path: str,
     pub rel: str,
     pub is_image: bool = false,
+    pub is_video: bool = false,
 }
 
 pub struct PickerItem {
@@ -99,10 +100,12 @@ pub fn picker_collect_files(root: str, respect_gitignore: bool) -> Vec<PickerFil
                     if !r.is_empty() && !r.starts_with("..") { r } else { e_path.clone() }
                 }
                 let is_img = is_image_path(e_path)
+                let is_vid = is_video_path(e_path)
                 files.push(PickerFile {
                     path: e_path,
                     rel,
                     is_image: is_img,
+                    is_video: is_vid,
                 })
             }
         }
@@ -251,7 +254,7 @@ priv fn grep_file_raw_bytes(
     limit: u64,
     mut out: Vec<PickerItem>,
 ) needs { std.sys.Fs } {
-    if f.is_image || limit == 0u64 || pat_bytes.is_empty() { return }
+    if f.is_image || f.is_video || limit == 0u64 || pat_bytes.is_empty() { return }
     let raw_r = try std.sys.Fs.read_regular_bounded(f.path, PICKER_GREP_FILE_MAX_BYTES)
     let .Ok(raw) = raw_r else { return }
     let data: [u8] = raw.view_of()

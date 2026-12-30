@@ -142,7 +142,10 @@ priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
             .Some(bi) => ed.buffers[bi].norm_path.clone()
             .None => match editor_active_image_idx(ed) {
                 .Some(ii) => std.path.normalize(ed.images[ii].path)
-                .None => ""
+                .None => match editor_active_video_idx(ed) {
+                    .Some(vi) => std.path.normalize(ed.videos[vi].path)
+                    .None => ""
+                }
             }
         }
     }
@@ -206,6 +209,7 @@ priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
                 let is_dir = ed.tree.entries[idx].is_dir
                 let is_exp = ed.tree.entries[idx].expanded
                 let is_img = ed.tree.entries[idx].is_image
+                let is_vid = ed.tree.entries[idx].is_video
                 let is_ignored = ed.tree.entries[idx].is_ignored
                 let is_sel = idx == ed.tree.selected
                 let is_open = !is_dir && !norm_active.is_empty() && ed.tree.entries[idx].norm_path == norm_active
@@ -254,6 +258,8 @@ priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
                             }
                         } else if is_img {
                             if is_ignored { ed.icons.file_image_dim } else { ed.icons.file_image }
+                        } else if is_vid {
+                            if is_ignored { ed.icons.file_video_dim } else { ed.icons.file_video }
                         } else {
                             if is_ignored { ed.icons.file_dim } else { ed.icons.file }
                         }
@@ -355,6 +361,224 @@ priv fn draw_image_split(ed: Editor, split_idx: u64, asset: ImageAsset, pane_w: 
             v.text("img_meta", "${asset.width}x${asset.height} · ${asset.format_label} · ${pct}%", cap_st)
         } else {
             v.text("img_loading", "Loading image...", cap_st)
+        }
+    }
+}
+
+priv fn draw_video_split(ed: Editor, split_idx: u64, asset: VideoAsset, pane_w: f32, pane_h: f32, mut v: ui.View<Msg>) {
+    let t = ed.theme
+    let is_active = split_idx == ed.active_split && ed.focus == Focus.Editor
+    let chrome_pt = chrome_font_size_for(ed.config).to_f32()
+    let layout = compute_video_pane_layout(0.0, pane_w, pane_h, asset, chrome_pt)
+
+    let pane_st = v.style(ui.Style {
+        bg: .Some(t.bg),
+        clip_children: true,
+    })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        pad: ui.Insets.xy(VIDEO_BAR_PAD_X, 0.0),
+        clip_children: true,
+    })
+    let sep_st = v.style(ui.Style { bg: .Some(t.line) })
+    let btn_st = v.style(ui.Style {
+        hover_bg: .Some(t.raised),
+        radius: t.radius,
+    })
+    let btn_active_st = v.style(ui.Style {
+        bg: .Some(t.raised),
+        hover_bg: .Some(t.raised),
+        radius: t.radius,
+    })
+    let time_pt = if chrome_pt > 12.0 { chrome_pt - 1.5 } else { 10.5 }
+    let meta_pt = if chrome_pt > 12.5 { chrome_pt - 2.0 } else { 10.0 }
+    let tc_fg_st = v.style(ui.Style {
+        color: .Some(if is_active { t.fg } else { t.muted }),
+        font: ui.Font.sized(time_pt, FACE_CODE),
+    })
+    let tc_muted_st = v.style(ui.Style {
+        color: .Some(t.muted),
+        font: ui.Font.sized(time_pt, FACE_CODE),
+    })
+    let meta_st = v.style(ui.Style {
+        color: .Some(if is_active { t.muted } else { t.faint }),
+        font: ui.Font.sized(meta_pt, FACE_CHROME),
+    })
+    let msg_st = v.style(ui.Style {
+        color: .Some(t.muted),
+        font: ui.Font.sized(chrome_pt, FACE_CHROME),
+    })
+    let err_st = v.style(ui.Style {
+        color: .Some(t.danger),
+        font: ui.Font.sized(chrome_pt, FACE_CHROME),
+    })
+    let track_bg_st = v.style(ui.Style {
+        bg: .Some(t.raised),
+        radius: 2.0,
+    })
+    let track_fill_st = v.style(ui.Style {
+        bg: .Some(if is_active { t.accent } else { t.muted }),
+        radius: 2.0,
+    })
+    let track_muted_fill_st = v.style(ui.Style {
+        bg: .Some(t.faint),
+        radius: 2.0,
+    })
+    let head_st = v.style(ui.Style {
+        bg: .Some(t.fg),
+        radius: 1.0,
+    })
+
+    v.col_ix(split_idx, ui.Box {
+        w: .Fixed { pt: pane_w },
+        h: .Fill,
+        style: pane_st,
+    }) { mut v =>
+        v.col("vid_canvas", ui.Box {
+            w: .Fixed { pt: pane_w },
+            h: .Fixed { pt: layout.canvas_h },
+            align: .Center,
+            justify: .Center,
+            style: pane_st,
+        }) { mut v =>
+            if asset.error_msg is .Some(msg) {
+                v.text("vid_err", msg, err_st)
+            } else if asset.has_frame && asset.width > 0u32 && asset.height > 0u32 {
+                if asset.slot is .Some(vs) {
+                    let pad = 12.0
+                    let avail_w = if pane_w > pad * 2.0 { pane_w - pad * 2.0 } else { pane_w }
+                    let avail_h = if layout.canvas_h > pad * 2.0 { layout.canvas_h - pad * 2.0 } else { layout.canvas_h }
+                    let (dw, dh) = video_fit_rect(avail_w, avail_h, asset.width, asset.height)
+                    if dw > 0.0 && dh > 0.0 {
+                        v.image("vid_frame", ui.Size { w: dw, h: dh }, ui.ImageId.external(vs.slot))
+                    }
+                }
+            } else {
+                v.text("vid_loading", "Opening video...", msg_st)
+            }
+        }
+
+        v.rect("vid_sep", ui.Box { w: .Fixed { pt: pane_w }, h: .Fixed { pt: 1.0 }, style: sep_st })
+
+        v.row("vid_bar", ui.Box {
+            w: .Fixed { pt: pane_w },
+            h: .Fixed { pt: VIDEO_BAR_H },
+            align: .Center,
+            style: bar_st,
+        }) { mut v =>
+            v.row("vid_play_btn", ui.Box {
+                w: .Fixed { pt: layout.play_w },
+                h: .Fixed { pt: VIDEO_BTN_H },
+                align: .Center,
+                justify: .Center,
+                style: btn_st,
+            }) { mut v =>
+                let ico = if asset.playing { ed.icons.vid_pause } else { ed.icons.vid_play }
+                if !ico.is_none() {
+                    v.image("vid_play_ico", ui.Size { w: 14.0, h: 14.0 }, ico)
+                }
+            }
+
+            v.rect("vid_g1", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 1.0 } })
+
+            v.row("vid_tc", ui.Box {
+                w: .Fixed { pt: layout.time_w },
+                h: .Fixed { pt: VIDEO_BTN_H },
+                align: .Center,
+            }) { mut v =>
+                let cur_tc = format_timecode_ms(asset.position_ms)
+                v.text("vid_tc_cur", cur_tc, tc_fg_st)
+                if asset.duration_ms > 0i64 {
+                    let dur_tc = format_timecode_ms(asset.duration_ms)
+                    v.text("vid_tc_dur", " / ${dur_tc}", tc_muted_st)
+                }
+            }
+
+            v.rect("vid_g2", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 1.0 } })
+
+            let frac = video_progress_fraction(asset.position_ms, asset.duration_ms)
+            let head_w: f32 = 2.0
+            let usable_w = if layout.scrub_w > head_w { layout.scrub_w - head_w } else { 0.0 }
+            let fill_w = (usable_w * frac).to_u64().to_f32()
+            let rem_w = if usable_w > fill_w { usable_w - fill_w } else { 0.0 }
+            v.row("vid_scrub", ui.Box {
+                w: .Fixed { pt: layout.scrub_w },
+                h: .Fixed { pt: VIDEO_BTN_H },
+                align: .Center,
+            }) { mut v =>
+                if fill_w > 0.0 {
+                    v.rect("vid_sc_fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fixed { pt: 4.0 }, style: track_fill_st })
+                }
+                v.rect("vid_sc_head", ui.Box { w: .Fixed { pt: head_w }, h: .Fixed { pt: 12.0 }, style: head_st })
+                if rem_w > 0.0 {
+                    v.rect("vid_sc_rem", ui.Box { w: .Fixed { pt: rem_w }, h: .Fixed { pt: 4.0 }, style: track_bg_st })
+                }
+            }
+
+            v.rect("vid_g3", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 1.0 } })
+
+            if layout.show_audio {
+                v.row("vid_mute_btn", ui.Box {
+                    w: .Fixed { pt: layout.mute_w },
+                    h: .Fixed { pt: VIDEO_BTN_H },
+                    align: .Center,
+                    justify: .Center,
+                    style: btn_st,
+                }) { mut v =>
+                    let ico = if asset.muted || asset.volume <= 0.001 { ed.icons.vid_mute } else { ed.icons.vid_vol }
+                    if !ico.is_none() {
+                        v.image("vid_mute_ico", ui.Size { w: 15.0, h: 15.0 }, ico)
+                    }
+                }
+                if layout.show_vol_bar {
+                    v.rect("vid_g4", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 1.0 } })
+                    let eff_vol = if asset.muted { 0.0 } else { video_clamp_volume(asset.volume) }
+                    let vfill_w = (layout.vol_w * eff_vol).to_u64().to_f32()
+                    let vrem_w = if layout.vol_w > vfill_w { layout.vol_w - vfill_w } else { 0.0 }
+                    v.row("vid_vol", ui.Box {
+                        w: .Fixed { pt: layout.vol_w },
+                        h: .Fixed { pt: VIDEO_BTN_H },
+                        align: .Center,
+                    }) { mut v =>
+                        if vfill_w > 0.0 {
+                            v.rect("vid_vf", ui.Box {
+                                w: .Fixed { pt: vfill_w },
+                                h: .Fixed { pt: 4.0 },
+                                style: if asset.muted { track_muted_fill_st } else { track_fill_st },
+                            })
+                        }
+                        if vrem_w > 0.0 {
+                            v.rect("vid_vr", ui.Box { w: .Fixed { pt: vrem_w }, h: .Fixed { pt: 4.0 }, style: track_bg_st })
+                        }
+                    }
+                }
+                v.rect("vid_g5", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 1.0 } })
+            }
+
+            v.row("vid_loop_btn", ui.Box {
+                w: .Fixed { pt: layout.loop_w },
+                h: .Fixed { pt: VIDEO_BTN_H },
+                align: .Center,
+                justify: .Center,
+                style: if asset.looping { btn_active_st } else { btn_st },
+            }) { mut v =>
+                let ico = if asset.looping { ed.icons.vid_loop_active } else { ed.icons.vid_loop }
+                if !ico.is_none() {
+                    v.image("vid_loop_ico", ui.Size { w: 14.0, h: 14.0 }, ico)
+                }
+            }
+
+            if layout.show_meta {
+                v.rect("vid_g6", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 1.0 } })
+                v.row("vid_meta", ui.Box {
+                    w: .Fixed { pt: layout.meta_w },
+                    h: .Fixed { pt: VIDEO_BTN_H },
+                    align: .Center,
+                    justify: .End,
+                }) { mut v =>
+                    v.text("vid_meta_t", video_meta_label(asset), meta_st)
+                }
+            }
         }
     }
 }
@@ -1104,6 +1328,7 @@ priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
     v.rect("status_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
 
     let preview_bi = editor_active_preview_buffer_idx(ed)
+    let active_vi = editor_active_video_idx(ed)
     let fname = match editor_active_buffer_idx(ed) {
         .Some(bi) => buffer_display_name(ed.buffers[bi], ed.cwd)
         .None => match preview_bi {
@@ -1113,7 +1338,13 @@ priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
                     let rel = std.path.relative(ed.cwd, ed.images[ii].path)
                     if !rel.is_empty() && !rel.starts_with("..") { rel } else { ed.images[ii].path.clone() }
                 }
-                .None => "[No Name]"
+                .None => match active_vi {
+                    .Some(vi) => {
+                        let rel = std.path.relative(ed.cwd, ed.videos[vi].path)
+                        if !rel.is_empty() && !rel.starts_with("..") { rel } else { ed.videos[vi].path.clone() }
+                    }
+                    .None => "[No Name]"
+                }
             }
         }
     }
@@ -1137,12 +1368,20 @@ priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
             .Some(_) => "markdown · preview"
             .None => match editor_active_image_idx(ed) {
                 .Some(ii) => lower_ascii(ed.images[ii].format_label.clone())
-                .None => "plain"
+                .None => match active_vi {
+                    .Some(vi) => {
+                        let ext = path_ext_lower(ed.videos[vi].path)
+                        if !ext.is_empty() { ext } else { "video" }
+                    }
+                    .None => "plain"
+                }
             }
         }
     }
     let st_mode_text = if ed.mode == Mode.Normal && preview_bi.is_some() {
         "PREVIEW"
+    } else if ed.mode == Mode.Normal && active_vi.is_some() {
+        "VIDEO"
     } else {
         mode_label(ed.mode)
     }
@@ -1844,6 +2083,11 @@ pub fn draw_bim(app: AppView, mut v: ui.View<Msg>) {
                             .Image { image_idx } => {
                                 if image_idx < ed.images.len() {
                                     draw_image_split(ed, si, ed.images[image_idx], sw, body_h, mut v)
+                                }
+                            }
+                            .Video { video_id } => {
+                                if editor_find_video_idx(ed, video_id) is .Some(vi) {
+                                    draw_video_split(ed, si, ed.videos[vi], sw, body_h, mut v)
                                 }
                             }
                             .MarkdownPreview { source_buffer_id } => {

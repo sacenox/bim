@@ -364,12 +364,38 @@ pub fn detect_filetype(path: Option<str>) -> str {
     if le == "zig" { return "zig" }
     if le == "lua" { return "config" }
     if le == "png" || le == "jpg" || le == "jpeg" || le == "webp" || le == "gif" || le == "bmp" || le == "svg" { return "image" }
+    if le == "mp4" || le == "mkv" || le == "webm" || le == "mov" || le == "avi" || le == "m4v" || le == "ogv" || le == "mts" || le == "m2ts" || le == "flv" || le == "wmv" { return "video" }
     "plain"
 }
 
 pub fn is_image_path(path: str) -> bool {
     let le = path_ext_lower(path)
     le == "png" || le == "jpg" || le == "jpeg" || le == "webp" || le == "gif" || le == "bmp" || le == "svg"
+}
+
+pub fn is_video_path(path: str) -> bool {
+    let le = path_ext_lower(path)
+    le == "mp4" || le == "mkv" || le == "webm" || le == "mov" || le == "avi" || le == "m4v" || le == "ogv" || le == "mts" || le == "m2ts" || le == "flv" || le == "wmv"
+}
+
+pub fn is_mpeg_ts_video_bytes(data: [u8]) -> bool {
+    if data.len() >= 377u64 && data[0u64] == 0x47u8 && data[188u64] == 0x47u8 && data[376u64] == 0x47u8 {
+        return true
+    }
+    if data.len() >= 189u64 && data[0u64] == 0x47u8 && data[188u64] == 0x47u8 {
+        return (try std.bytes.validate_utf8(data)) is .Err(_)
+    }
+    false
+}
+
+pub fn is_video_file(path: str) -> bool needs { std.sys.Fs } {
+    if is_video_path(path) { return true }
+    if path_ext_lower(path) == "ts" {
+        if (try std.sys.Fs.read_regular_bounded(path, 564u64)) is .Ok(raw) {
+            return is_mpeg_ts_video_bytes(raw.view_of())
+        }
+    }
+    false
 }
 
 pub fn buffer_empty(id: BufferId) -> Buffer {

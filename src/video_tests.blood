@@ -1,0 +1,437 @@
+namespace bim
+
+priv fn test_slot_is_used(pool: ExternalSlotPool, num: u32) -> bool {
+    if num == 0u32 || num > ui.MAX_EXTERNAL { return false }
+    (pool.used_mask & (1u64 << (num - 1u32).to_u64())) != 0u64
+}
+
+priv fn test_slot_used_count(pool: ExternalSlotPool) -> u64 {
+    let count = 0u64
+    let i = 0u32
+    while i < ui.MAX_EXTERNAL {
+        if (pool.used_mask & (1u64 << i.to_u64())) != 0u64 {
+            count += 1u64
+        }
+        i += 1u32
+    }
+    count
+}
+
+priv fn run_ffmpeg_test(args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-hide_banner")
+    std.sys.arg(mut cmd, "-loglevel")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-y")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "video file detection covers common containers while preserving TypeScript .ts" {
+    assert(is_video_path("demo.mp4"))
+    assert(is_video_path("CLIP.MKV"))
+    assert(is_video_path("a/b/c.webm"))
+    assert(is_video_path("movie.mov"))
+    assert(is_video_path("old.avi"))
+    assert(is_video_path("clip.m4v"))
+    assert(is_video_path("clip.ogv"))
+    assert(is_video_path("cam.mts"))
+    assert(is_video_path("bluray.m2ts"))
+    assert(is_video_path("flash.flv"))
+    assert(is_video_path("win.wmv"))
+
+    assert(!is_video_path("src/app.ts"))
+    assert(!is_video_path("photo.png"))
+    assert(!is_video_path("notes.md"))
+
+    assert(detect_filetype(.Some("demo.mp4")) == "video")
+    assert(detect_filetype(.Some("movie.MOV")) == "video")
+    assert(detect_filetype(.Some("src/app.ts")) == "javascript")
+
+    // MPEG-TS sync byte (0x47 every 188 bytes) sniffing distinguishes MPEG-TS from TypeScript
+    let ts_text = std.bytes.of_str("export const x: number = 42;\n")
+    assert(!is_mpeg_ts_video_bytes(ts_text.view_of()))
+
+    let ts_pkt = std.bytes.Bytes.with_capacity(400u64)
+    for i in 0u64..400u64 {
+        if i == 0u64 || i == 188u64 || i == 376u64 {
+            ts_pkt.push_byte(0x47u8)
+        } else {
+            ts_pkt.push_byte(0x00u8)
+        }
+    }
+    assert(is_mpeg_ts_video_bytes(ts_pkt.view_of()))
+}
+
+test "external slot pool allocates 1..64, refuses 65th, and reuses released slots" {
+    let pool = ExternalSlotPool {}
+    assert(test_slot_used_count(pool) == 0u64)
+
+    let first = slot_pool_alloc(mut pool)
+    assert(first is .Some(_))
+    let .Some(s1) = first else { return }
+    assert(s1.num == 1u32)
+    assert(test_slot_is_used(pool, 1u32))
+    assert(test_slot_used_count(pool) == 1u64)
+
+    let slots: Vec<VideoSlot> = [s1]
+    for _ in 1u32..ui.MAX_EXTERNAL {
+        let next = slot_pool_alloc(mut pool)
+        assert(next is .Some(_))
+        if next is .Some(vs) {
+            slots.push(vs)
+        }
+    }
+    assert(test_slot_used_count(pool) == 64u64)
+    assert(slots[63u64].num == 64u32)
+    assert(slot_pool_alloc(mut pool) is .None)
+
+    // Release slot 17 and verify reuse
+    slot_pool_release(mut pool, slots[16u64])
+    assert(!test_slot_is_used(pool, 17u32))
+    assert(test_slot_used_count(pool) == 63u64)
+
+    let reused = slot_pool_alloc(mut pool)
+    assert(reused is .Some(_))
+    if reused is .Some(rs) {
+        assert(rs.num == 17u32)
+    }
+    assert(test_slot_used_count(pool) == 64u64)
+
+    // Release all
+    for i in 0u64..slots.len() {
+        slot_pool_release(mut pool, slots[i])
+    }
+    assert(test_slot_used_count(pool) == 0u64)
+}
+
+test "timecode, metadata, progress, scrub, volume, and aspect-fit helpers" {
+    assert(format_timecode_ms(-500i64) == "0:00")
+    assert(format_timecode_ms(0i64) == "0:00")
+    assert(format_timecode_ms(12_400i64) == "0:12")
+    assert(format_timecode_ms(105_000i64) == "1:45")
+    assert(format_timecode_ms(3_725_000i64) == "1:02:05")
+    assert(video_timecode_text(12_000i64, 105_000i64) == "0:12 / 1:45")
+    assert(video_timecode_text(5_000i64, 0i64) == "0:05")
+
+    let asset = video_asset_new(VideoId { raw: 1u64 }, "clip.mp4", .None)
+    asset.width = 1920u32
+    asset.height = 1080u32
+    asset.video_codec = "h264"
+    asset.hw_accel = true
+    assert(video_meta_label(asset) == "1920×1080 · h264 · VA-API")
+    asset.hw_accel = false
+    assert(video_meta_label(asset) == "1920×1080 · h264 · SW")
+
+    assert(video_progress_fraction(0i64, 10000i64) == 0.0)
+    assert(video_progress_fraction(5000i64, 10000i64) == 0.5)
+    assert(video_progress_fraction(15000i64, 10000i64) == 1.0)
+    assert(video_progress_fraction(5000i64, 0i64) == 0.0)
+
+    assert(video_scrub_pos_ms(100.0, 200.0, 100.0, 10000i64) == 0i64)
+    assert(video_scrub_pos_ms(100.0, 200.0, 200.0, 10000i64) == 5000i64)
+    assert(video_scrub_pos_ms(100.0, 200.0, 350.0, 10000i64) == 10000i64)
+    assert(video_scrub_pos_ms(100.0, 200.0, 50.0, 10000i64) == 0i64)
+
+    assert(video_volume_from_x(10.0, 56.0, 10.0) == 0.0)
+    assert(video_volume_from_x(10.0, 56.0, 38.0) == 0.5)
+    assert(video_volume_from_x(10.0, 56.0, 99.0) == 1.0)
+
+    let (fw, fh) = video_fit_rect(800.0, 600.0, 1920u32, 1080u32)
+    assert(fw == 800.0 && fh == 450.0)
+    let (pw, ph) = video_fit_rect(800.0, 600.0, 1080u32, 1920u32)
+    assert(pw == 337.0 && ph == 600.0)
+}
+
+test "video SVG icons rasterize cleanly" {
+    let icons: Vec<str> = [
+        svg_file_video("#888888"),
+        svg_vid_play("#eeeeee"),
+        svg_vid_pause("#eeeeee"),
+        svg_vid_vol("#eeeeee"),
+        svg_vid_mute("#888888"),
+        svg_vid_loop("#c84b31"),
+    ]
+    for i in 0u64..icons.len() {
+        let raw = std.bytes.of_str(icons[i])
+        let surf_r = try svg.render(raw.view_of(), 28u64, 28u64)
+        assert(surf_r is .Ok(_))
+    }
+}
+
+test "video keyboard controls queue exact commands without colliding with Ctrl-w or :" {
+    provide { std.sys.Host } {
+        let ed = editor_new(".", Config {})
+        editor_open_path(mut ed, "demo.mp4", OpenOptions { reveal_in_tree: false })
+        assert(editor_active_video_idx(ed) is .Some(0u64))
+        assert(ed.videos.len() == 1u64)
+        assert(ed.videos[0u64].slot is .Some(_))
+
+        let none_mods = ui.Mods {}
+        let shift_mods = ui.Mods { shift: true }
+        let ctrl_mods = ui.Mods { ctrl: true }
+
+        // Space and k toggle play/pause (Space does NOT trigger Leader on video split)
+        handle_key(mut ed, ui.KeyIn.Space, none_mods, .None)
+        assert(ed.pending == PendingOp.None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'k' }, none_mods, .None)
+
+        // Seek -5s / +5s and Shift ±30s
+        handle_key(mut ed, ui.KeyIn.Left, none_mods, .None)
+        handle_key(mut ed, ui.KeyIn.Right, none_mods, .None)
+        handle_key(mut ed, ui.KeyIn.Left, shift_mods, .None)
+        handle_key(mut ed, ui.KeyIn.Right, shift_mods, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'h' }, none_mods, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'l' }, none_mods, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'H' }, shift_mods, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'L' }, shift_mods, .None)
+
+        // Step frame, seek start, mute, volume, loop
+        handle_key(mut ed, ui.KeyIn.Char { ch: ',' }, none_mods, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: '.' }, none_mods, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: '0' }, none_mods, .None)
+        handle_key(mut ed, ui.KeyIn.Home, none_mods, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'm' }, none_mods, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: '-' }, none_mods, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: '=' }, none_mods, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: '+' }, shift_mods, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'r' }, none_mods, .None)
+
+        // Note: consecutive SeekMs ('0' then Home) coalesce into a single SeekMs
+        assert(ed.videos[0u64].pending_cmds.len() == 18u64)
+        assert(ed.videos[0u64].pending_cmds[0u64] == VideoCmd.TogglePlay)
+        assert(ed.videos[0u64].pending_cmds[1u64] == VideoCmd.TogglePlay)
+        assert(ed.videos[0u64].pending_cmds[2u64] == VideoCmd.SeekRelMs { delta_ms: -5000i64 })
+        assert(ed.videos[0u64].pending_cmds[3u64] == VideoCmd.SeekRelMs { delta_ms: 5000i64 })
+        assert(ed.videos[0u64].pending_cmds[4u64] == VideoCmd.SeekRelMs { delta_ms: -30000i64 })
+        assert(ed.videos[0u64].pending_cmds[5u64] == VideoCmd.SeekRelMs { delta_ms: 30000i64 })
+        assert(ed.videos[0u64].pending_cmds[6u64] == VideoCmd.SeekRelMs { delta_ms: -5000i64 })
+        assert(ed.videos[0u64].pending_cmds[7u64] == VideoCmd.SeekRelMs { delta_ms: 5000i64 })
+        assert(ed.videos[0u64].pending_cmds[8u64] == VideoCmd.SeekRelMs { delta_ms: -30000i64 })
+        assert(ed.videos[0u64].pending_cmds[9u64] == VideoCmd.SeekRelMs { delta_ms: 30000i64 })
+        assert(ed.videos[0u64].pending_cmds[10u64] == VideoCmd.StepFrame { delta: -1i32 })
+        assert(ed.videos[0u64].pending_cmds[11u64] == VideoCmd.StepFrame { delta: 1i32 })
+        assert(ed.videos[0u64].pending_cmds[12u64] == VideoCmd.SeekMs { pos_ms: 0i64 })
+        assert(ed.videos[0u64].pending_cmds[13u64] == VideoCmd.ToggleMute)
+        assert(ed.videos[0u64].pending_cmds[14u64] == VideoCmd.DeltaVolume { delta: -0.1 })
+        assert(ed.videos[0u64].pending_cmds[15u64] == VideoCmd.DeltaVolume { delta: 0.1 })
+        assert(ed.videos[0u64].pending_cmds[16u64] == VideoCmd.DeltaVolume { delta: 0.1 })
+        assert(ed.videos[0u64].pending_cmds[17u64] == VideoCmd.ToggleLoop)
+
+        // Ctrl-w still enters window pending mode
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'w' }, ctrl_mods, .None)
+        assert(ed.pending == PendingOp.Window)
+        handle_key(mut ed, ui.KeyIn.Escape, none_mods, .None)
+        assert(ed.pending == PendingOp.None)
+
+        // ':' still enters ex command mode
+        handle_key(mut ed, ui.KeyIn.Char { ch: ':' }, none_mods, .None)
+        assert(ed.mode == Mode.Command)
+    }
+}
+
+test "video mouse interactions: canvas click, play/pause, scrub drag, mute, volume drag, loop" {
+    provide { std.sys.Host } {
+        let ed = editor_new(".", Config {})
+        ed.tree.visible = false
+        editor_open_path(mut ed, "demo.mp4", OpenOptions { reveal_in_tree: false })
+        ed.videos[0u64].duration_ms = 10_000i64
+        ed.videos[0u64].has_audio = true
+        ed.videos[0u64].width = 1920u32
+        ed.videos[0u64].height = 1080u32
+        ed.videos[0u64].video_codec = "h264"
+
+        let m = Metrics { vp_w: 1000.0, vp_h: 700.0 }
+        let ms = MouseState {}
+        let body_h = workspace_body_h(ed, m)
+        let layout = compute_video_pane_layout(0.0, 1000.0, body_h, ed.videos[0u64], chrome_font_size_for(ed.config).to_f32())
+        assert(layout.show_audio)
+        assert(layout.show_vol_bar)
+        assert(layout.show_meta)
+        let bar_mid_y = layout.bar_y + VIDEO_BAR_H * 0.5
+
+        // Click canvas -> TogglePlay
+        let r1 = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, 500.0, 200.0, 100u64)
+        assert(r1 == MouseRoute.Handled)
+        assert(ed.videos[0u64].pending_cmds[0u64] == VideoCmd.TogglePlay)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, 500.0, 200.0)
+
+        // Click Play/Pause button -> TogglePlay
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, layout.play_x + 10.0, bar_mid_y, 200u64)
+        assert(ed.videos[0u64].pending_cmds[1u64] == VideoCmd.TogglePlay)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, layout.play_x + 10.0, bar_mid_y)
+
+        // Click + drag scrub bar -> SeekMs coalesced
+        let scrub_mid_x = layout.scrub_x + layout.scrub_w * 0.5
+        let scrub_end_x = layout.scrub_x + layout.scrub_w * 0.8
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, scrub_mid_x, bar_mid_y, 300u64)
+        assert(ms.drag is MouseDrag.VideoScrub { .. })
+        let (_, moved) = mouse_move(mut ed, m, mut ms, scrub_end_x, bar_mid_y - 40.0)
+        assert(moved)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, scrub_end_x, bar_mid_y - 40.0)
+        assert(ms.drag == MouseDrag.None)
+        assert(ed.videos[0u64].pending_cmds.len() == 3u64)
+        assert(ed.videos[0u64].pending_cmds[2u64] == VideoCmd.SeekMs { pos_ms: 8000i64 })
+
+        // Click mute button -> ToggleMute
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, layout.mute_x + 10.0, bar_mid_y, 400u64)
+        assert(ed.videos[0u64].pending_cmds[3u64] == VideoCmd.ToggleMute)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, layout.mute_x + 10.0, bar_mid_y)
+
+        // Click + drag volume bar -> SetVolume coalesced
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, layout.vol_x + layout.vol_w * 0.25, bar_mid_y, 500u64)
+        assert(ms.drag is MouseDrag.VideoVolume { .. })
+        let _ = mouse_move(mut ed, m, mut ms, layout.vol_x + layout.vol_w * 0.5, bar_mid_y)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, layout.vol_x + layout.vol_w * 0.5, bar_mid_y)
+        assert(ed.videos[0u64].pending_cmds[4u64] == VideoCmd.SetVolume { volume: 0.5 })
+
+        // Click loop button -> ToggleLoop
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, layout.loop_x + 10.0, bar_mid_y, 600u64)
+        assert(ed.videos[0u64].pending_cmds[5u64] == VideoCmd.ToggleLoop)
+        let _ = mouse_up(mut ed, m, mut ms, .Left, layout.loop_x + 10.0, bar_mid_y)
+    }
+}
+
+test "end-to-end mp4 open, decode, seek, step, volume, mute, loop, and close through bim video module" {
+    provide { std.sys.Host, video.Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bim_video_e2e_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let clip = tmp.join("sample.mp4")?
+
+        run_ffmpeg_test([
+            "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=1.5",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "15",
+            "-c:a", "aac", "-b:a", "128k",
+            "-shortest",
+            clip.clone(),
+        ])?
+
+        let ed = editor_new(tmp.path(), Config {})
+        editor_open_path(mut ed, clip, OpenOptions { reveal_in_tree: false })
+        assert(ed.videos.len() == 1u64)
+        assert(editor_active_video_idx(ed) == .Some(0u64))
+        assert(test_slot_used_count(ed.external_slots) == 1u64)
+
+        // Open natively via bim's video module (paused first so we can verify deterministic frame 0)
+        assert(video_open_native(mut ed.videos[0u64], false))
+        assert(ed.videos[0u64].opened)
+        assert(ed.videos[0u64].error_msg is .None)
+        assert(ed.videos[0u64].width == 320u32)
+        assert(ed.videos[0u64].height == 240u32)
+        assert(ed.videos[0u64].duration_ms >= 1300i64 && ed.videos[0u64].duration_ms <= 1800i64)
+        assert(ed.videos[0u64].has_audio)
+        assert(!ed.videos[0u64].video_codec.is_empty())
+
+        // Verify frame 0 planes + YUV enum conversion + release_frame()
+        let h_opt = std.mem.replace(mut ed.videos[0u64].handle, .None)
+        assert(h_opt is .Some(_))
+        if move h_opt is .Some(v) {
+            let f0 = v.current_frame()
+            assert(f0 is .Some(_))
+            if f0 is .Some(planes) {
+                assert(planes.width == 320u32 && planes.height == 240u32)
+                assert(planes.y_ptr != 0u64 && planes.y_stride >= 320u32)
+                assert(planes.u_ptr != 0u64 && planes.u_stride > 0u32)
+                let _ = to_ui_yuv_format(planes.format)
+                let _ = to_ui_yuv_color_space(planes.color_space)
+                let _ = to_ui_yuv_color_range(planes.color_range)
+                v.release_frame()
+            }
+            ed.videos[0u64].handle = .Some(move v)
+        }
+
+        // Apply queued commands: seek, step, mute, volume, loop, play/pause
+        video_enqueue_cmd(mut ed.videos[0u64], .SeekMs { pos_ms: 600i64 })
+        let (c1, need_up1, _) = video_apply_cmds_native(mut ed.videos[0u64])
+        assert(c1 && need_up1)
+        assert(ed.videos[0u64].position_ms >= 400i64 && ed.videos[0u64].position_ms <= 900i64)
+
+        video_enqueue_cmd(mut ed.videos[0u64], .StepFrame { delta: 1i32 })
+        let (c2, need_up2, _) = video_apply_cmds_native(mut ed.videos[0u64])
+        assert(c2 && need_up2)
+        assert(!ed.videos[0u64].playing)
+
+        video_enqueue_cmd(mut ed.videos[0u64], .ToggleMute)
+        video_enqueue_cmd(mut ed.videos[0u64], .ToggleLoop)
+        let (c3, _, _) = video_apply_cmds_native(mut ed.videos[0u64])
+        assert(c3)
+        assert(ed.videos[0u64].muted)
+        assert(ed.videos[0u64].looping)
+
+        video_enqueue_cmd(mut ed.videos[0u64], .SetVolume { volume: 0.4 })
+        let (c4, _, _) = video_apply_cmds_native(mut ed.videos[0u64])
+        assert(c4)
+        assert(!ed.videos[0u64].muted)
+        assert(ed.videos[0u64].volume > 0.35 && ed.videos[0u64].volume < 0.45)
+
+        // Toggle play & pause
+        video_enqueue_cmd(mut ed.videos[0u64], .TogglePlay)
+        let _ = video_apply_cmds_native(mut ed.videos[0u64])
+        assert(ed.videos[0u64].playing)
+        assert(editor_has_playing_video(ed))
+
+        video_enqueue_cmd(mut ed.videos[0u64], .TogglePlay)
+        let _ = video_apply_cmds_native(mut ed.videos[0u64])
+        assert(!ed.videos[0u64].playing)
+        assert(!editor_has_playing_video(ed))
+
+        // Close cleanly and verify external slot released
+        video_close_native(mut ed.videos[0u64], mut ed.external_slots)
+        assert(ed.videos[0u64].handle is .None)
+        assert(ed.videos[0u64].slot is .None)
+        assert(test_slot_used_count(ed.external_slots) == 0u64)
+    }
+}
+
+test "multiple video splits allocate distinct external slots and .ts sniffing preserves TypeScript files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bim_video_multi_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let ts_code = tmp.join("app.ts")?
+        std.sys.Fs.write(ts_code, std.bytes.of_str("export function greet(name: string): string { return name }\n"))?
+
+        let ts_vid = tmp.join("stream.ts")?
+        let pkt = std.bytes.Bytes.with_capacity(400u64)
+        for i in 0u64..400u64 {
+            if i == 0u64 || i == 188u64 || i == 376u64 {
+                pkt.push_byte(0x47u8)
+            } else {
+                pkt.push_byte(0x00u8)
+            }
+        }
+        std.sys.Fs.write(ts_vid, std.bytes.Bytes.into_vec(move pkt))?
+
+        assert(!is_video_file(ts_code))
+        assert(is_video_file(ts_vid))
+
+        let ed = editor_new(tmp.path(), Config {})
+        editor_open_path(mut ed, ts_code, OpenOptions { reveal_in_tree: false })
+        assert(editor_active_buffer_idx(ed).is_some())
+        assert(editor_active_video_idx(ed) is .None)
+
+        // Open two different videos in vertical splits
+        editor_open_path(mut ed, "a.mp4", OpenOptions { in_vsplit: true, reveal_in_tree: false })
+        editor_open_path(mut ed, "b.mkv", OpenOptions { in_vsplit: true, reveal_in_tree: false })
+        assert(ed.splits.len() == 3u64)
+        assert(ed.videos.len() == 2u64)
+        assert(test_slot_used_count(ed.external_slots) == 2u64)
+        if ed.videos[0u64].slot is .Some(sa) {
+            if ed.videos[1u64].slot is .Some(sb) {
+                assert(sa.num != sb.num)
+            }
+        }
+
+        // Opening an already-open video reuses its VideoId & slot
+        editor_open_path(mut ed, "a.mp4", OpenOptions { in_vsplit: true, reveal_in_tree: false })
+        assert(ed.videos.len() == 2u64)
+        assert(test_slot_used_count(ed.external_slots) == 2u64)
+
+        // Closing split leaves remaining splits intact
+        editor_close_split_or_buffer(mut ed, false)
+        assert(ed.splits.len() == 3u64)
+    }
+}

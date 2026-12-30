@@ -326,6 +326,15 @@ pub fn editor_reload_active(mut ed: Editor, force: bool) -> bool needs { std.sys
         editor_set_status(mut ed, "Reloaded ${name}", false)
         return true
     }
+    if editor_active_video_idx(ed) is .Some(vi) {
+        let path = ed.videos[vi].path.clone()
+        video_enqueue_cmd(mut ed.videos[vi], .Reload)
+        let rel = std.path.relative(ed.cwd, path)
+        let name = if !rel.is_empty() && !rel.starts_with("..") { rel } else { path }
+        editor_request_git_refresh(mut ed, false)
+        editor_set_status(mut ed, "Reloaded ${name}", false)
+        return true
+    }
     if editor_active_image_idx(ed) is .Some(ii) {
         let path = ed.images[ii].path.clone()
         let prev_zoom = ed.images[ii].zoom

@@ -5,8 +5,21 @@ Package {
     src: "src"
     ffi: .Some { value: Ffi {} }
     deps: [
-        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
-        Dep { name: "ui.tokens", source: .Blood }
+        Dep {
+            name: "ui"
+            source: .Git { url: "https://github.com/sacenox/blood.git", rev: "af1c4fe066fd1164fb8c8963a8b4f0cebcad2252", path: "pkg/ui" }
+            allow_ffi: true
+            allow_callbacks: ["blood_ui_live_relayout_cb"]
+        }
+        Dep {
+            name: "ui.tokens"
+            source: .Git { url: "https://github.com/sacenox/blood.git", rev: "af1c4fe066fd1164fb8c8963a8b4f0cebcad2252", path: "pkg/ui/tokens" }
+        }
+        Dep {
+            name: "video"
+            source: .Git { url: "https://github.com/sacenox/blood-video.git", rev: "321b304328ae06364f0ff7f4580b17184ec666f8" }
+            allow_ffi: true
+        }
         Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
         Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
         Dep { name: "fuzzy", source: .Blood }
@@ -14,7 +27,10 @@ Package {
         Dep { name: "diff", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
         Dep { name: "syntax", source: .Blood }
         Dep { name: "image", source: .Blood }
-        Dep { name: "svg", source: .Blood }
+        Dep {
+            name: "svg"
+            source: .Git { url: "https://github.com/sacenox/blood.git", rev: "af1c4fe066fd1164fb8c8963a8b4f0cebcad2252", path: "pkg/svg" }
+        }
         Dep { name: "toml", source: .Blood }
         Dep { name: "md", source: .Blood }
     ]

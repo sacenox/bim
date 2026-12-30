@@ -29,6 +29,7 @@ pub enum PointerZone {
     Divider { pub id: DividerId },
     SplitText { pub idx: u64, pub in_gutter: bool },
     SplitImage { pub idx: u64 },
+    SplitVideo { pub idx: u64 },
     SplitPreview { pub idx: u64 },
 }
 
@@ -59,6 +60,18 @@ pub enum MouseDrag {
         pub split_idx: u64,
         pub anchor_line: u64,
         pub from_insert: bool,
+    },
+    VideoScrub {
+        pub split_idx: u64,
+        pub video_id: VideoId,
+        pub bar_x: f32,
+        pub bar_w: f32,
+    },
+    VideoVolume {
+        pub split_idx: u64,
+        pub video_id: VideoId,
+        pub bar_x: f32,
+        pub bar_w: f32,
     },
 }
 
@@ -175,6 +188,9 @@ pub fn hit_test_zone(ed: Editor, m: Metrics, x: f32, y: f32) -> PointerZone {
                 .Image { .. } => {
                     return .SplitImage { idx: i }
                 }
+                .Video { .. } => {
+                    return .SplitVideo { idx: i }
+                }
                 .MarkdownPreview { .. } => {
                     return .SplitPreview { idx: i }
                 }
@@ -185,6 +201,7 @@ pub fn hit_test_zone(ed: Editor, m: Metrics, x: f32, y: f32) -> PointerZone {
         match ed.splits[0u64].content {
             .Text { .. } => .SplitText { idx: 0u64, in_gutter: true }
             .Image { .. } => .SplitImage { idx: 0u64 }
+            .Video { .. } => .SplitVideo { idx: 0u64 }
             .MarkdownPreview { .. } => .SplitPreview { idx: 0u64 }
         }
     } else {
@@ -192,10 +209,23 @@ pub fn hit_test_zone(ed: Editor, m: Metrics, x: f32, y: f32) -> PointerZone {
     }
 }
 
+priv fn video_layout_for_split(ed: Editor, m: Metrics, split_idx: u64) -> Option<(u64, VideoPaneLayout)> {
+    if split_idx >= ed.splits.len() { return .None }
+    let SplitContent.Video { video_id } = ed.splits[split_idx].content else { return .None }
+    let .Some(vi) = editor_find_video_idx(ed, video_id) else { return .None }
+    let bounds = split_x_bounds(ed, m)
+    if split_idx >= bounds.len() { return .None }
+    let (sx, sw) = bounds[split_idx]
+    let body_h = workspace_body_h(ed, m)
+    let chrome_pt = chrome_font_size_for(ed.config).to_f32()
+    .Some((vi, compute_video_pane_layout(sx, sw, body_h, ed.videos[vi], chrome_pt)))
+}
+
 pub fn pointer_cursor_for(ed: Editor, m: Metrics, ms: MouseState) -> ui.PointerCursor {
     match ms.drag {
         .Divider { .. } => return .ResizeEW
         .TextChar { .. } | .TextWord { .. } | .TextLine { .. } => return .Text
+        .VideoScrub { .. } | .VideoVolume { .. } => return .Pointer
         .None => ()
     }
     match hit_test_zone(ed, m, ms.x, ms.y) {
@@ -210,6 +240,16 @@ pub fn pointer_cursor_for(ed: Editor, m: Metrics, ms: MouseState) -> ui.PointerC
                 .Default
             }
         }
+        .SplitVideo { idx } => {
+            if video_layout_for_split(ed, m, idx) is .Some((_, layout)) {
+                match hit_test_video_pane(layout, ms.x, ms.y) {
+                    .BarBg => .Default
+                    _ => .Pointer
+                }
+            } else {
+                .Default
+            }
+        }
         .Overlay | .SplitImage { .. } | .SplitPreview { .. } => .Default
     }
 }
@@ -218,7 +258,7 @@ priv fn split_buffer_idx(ed: Editor, split_idx: u64) -> Option<u64> {
     if split_idx >= ed.splits.len() { return .None }
     match ed.splits[split_idx].content {
         .Text { buffer_id } => editor_find_buffer_idx(ed, buffer_id)
-        .Image { .. } | .MarkdownPreview { .. } => .None
+        .Image { .. } | .Video { .. } | .MarkdownPreview { .. } => .None
     }
 }
 
@@ -476,6 +516,44 @@ pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.But
             }
             return .Handled
         }
+        .SplitVideo { idx } => {
+            ms.drag = .None
+            if ed.mode == Mode.Command || ed.mode == Mode.Search { return .Handled }
+            if button == ui.Button.Left {
+                ed.active_split = idx
+                ed.focus = .Editor
+                ed.mode = .Normal
+                ed.visual_return_insert = false
+                ed.pending = .None
+                ed.count_buf = 0u64
+                if video_layout_for_split(ed, m, idx) is .Some((vi, layout)) {
+                    let vid = ed.videos[vi].id
+                    match hit_test_video_pane(layout, x, y) {
+                        .Canvas | .PlayPause => {
+                            video_enqueue_cmd(mut ed.videos[vi], .TogglePlay)
+                        }
+                        .ScrubBar { bar_x, bar_w } => {
+                            let pos_ms = video_scrub_pos_ms(bar_x, bar_w, x, ed.videos[vi].duration_ms)
+                            video_enqueue_cmd(mut ed.videos[vi], .SeekMs { pos_ms })
+                            ms.drag = .VideoScrub { split_idx: idx, video_id: vid, bar_x, bar_w }
+                        }
+                        .Mute => {
+                            video_enqueue_cmd(mut ed.videos[vi], .ToggleMute)
+                        }
+                        .VolumeBar { bar_x, bar_w } => {
+                            let vol = video_volume_from_x(bar_x, bar_w, x)
+                            video_enqueue_cmd(mut ed.videos[vi], .SetVolume { volume: vol })
+                            ms.drag = .VideoVolume { split_idx: idx, video_id: vid, bar_x, bar_w }
+                        }
+                        .Loop => {
+                            video_enqueue_cmd(mut ed.videos[vi], .ToggleLoop)
+                        }
+                        .BarBg => ()
+                    }
+                }
+            }
+            return .Handled
+        }
         .SplitText { idx, .. } => {
             if ed.mode == Mode.Command || ed.mode == Mode.Search {
                 return .Handled
@@ -678,6 +756,20 @@ pub fn mouse_move(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f32
             apply_text_drag(mut ed, m, mut ms, x, y)
             return (.Handled, true)
         }
+        .VideoScrub { video_id, bar_x, bar_w, .. } => {
+            if editor_find_video_idx(ed, video_id) is .Some(vi) {
+                let pos_ms = video_scrub_pos_ms(bar_x, bar_w, x, ed.videos[vi].duration_ms)
+                video_enqueue_cmd(mut ed.videos[vi], .SeekMs { pos_ms })
+            }
+            return (.Handled, true)
+        }
+        .VideoVolume { video_id, bar_x, bar_w, .. } => {
+            if editor_find_video_idx(ed, video_id) is .Some(vi) {
+                let vol = video_volume_from_x(bar_x, bar_w, x)
+                video_enqueue_cmd(mut ed.videos[vi], .SetVolume { volume: vol })
+            }
+            return (.Handled, true)
+        }
         .None => ()
     }
     let zone = hit_test_zone(ed, m, x, y)
@@ -708,7 +800,7 @@ pub fn mouse_up(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.Butto
             }
             .Handled
         }
-        .TextChar { .. } | .TextWord { .. } | .TextLine { .. } => .Handled
+        .TextChar { .. } | .TextWord { .. } | .TextLine { .. } | .VideoScrub { .. } | .VideoVolume { .. } => .Handled
         .None => {
             match hit_test_zone(ed, m, x, y) {
                 .Overlay | .StatusBar | .Sidebar => .ForwardToScene
@@ -872,6 +964,19 @@ pub fn mouse_wheel(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f3
                         ed.images[image_idx].zoom = clamped
                         return clamped != cur
                     }
+                }
+            }
+            false
+        }
+        .SplitVideo { idx } => {
+            if video_layout_for_split(ed, m, idx) is .Some((vi, layout)) {
+                match hit_test_video_pane(layout, x, y) {
+                    .Mute | .VolumeBar { .. } => {
+                        let delta: f32 = if dy < 0.0 { 0.05 } else { -0.05 }
+                        video_enqueue_cmd(mut ed.videos[vi], .DeltaVolume { delta })
+                        return true
+                    }
+                    _ => ()
                 }
             }
             false
