@@ -1660,7 +1660,7 @@ pub fn editor_ensure_md_previews_with(
         let sid = ed.splits[si].id
         let rev = ed.buffers[bi].revision
         let pane_w = if ed.splits[si].last_pane_w > 80.0 { ed.splits[si].last_pane_w } else { 640.0 }
-        let fsize = ed.config.font_size
+        let fsize = ed.config.code_font_size
         let frev = ed.font_rev
         let found_idx: Option<u64> = .None
         for ci in 0u64..ed.md_cache.len() {

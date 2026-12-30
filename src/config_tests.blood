@@ -6,7 +6,8 @@ test "config roundtrip preserves overrides and leader key" {
         accent: .Preset { name: "green" },
         code_font: .Custom { family: "Iosevka" },
         chrome_font: .Custom { family: "Inter" },
-        font_size: 16u64,
+        code_font_size: 16u64,
+        chrome_font_size: 13u64,
         leader_key: .Char { ch: '-' },
         respect_gitignore: false,
         relative_line_numbers: false,
@@ -22,9 +23,9 @@ test "config roundtrip preserves overrides and leader key" {
 test "config omits default font and accent overrides" {
     let cfg = default_config()
     let raw = serialize_config(cfg)
-    assert(!raw.contains("code_font"))
-    assert(!raw.contains("chrome_font"))
-    assert(!raw.contains("accent"))
+    assert(!raw.contains("code_font ="))
+    assert(!raw.contains("chrome_font ="))
+    assert(!raw.contains("accent ="))
     let back = parse_config(raw)
     assert(back == cfg)
     assert(effective_code_font(back) == "OpenMono Kinky")
@@ -106,14 +107,19 @@ test "switching themes updates theme default fonts and preserves custom override
 
 test "config rows show accent only on themes with presets" {
     let blood_rows = config_rows_for_theme(.Blood)
-    assert(blood_rows.len() == 6u64)
+    assert(blood_rows.len() == 7u64)
     assert(config_row_step(.Blood, .Theme, 1) == .CodeFont)
+    assert(config_row_step(.Blood, .ChromeFont, 1) == .CodeFontSize)
+    assert(config_row_step(.Blood, .CodeFontSize, 1) == .ChromeFontSize)
+    assert(config_row_step(.Blood, .ChromeFontSize, 1) == .LeaderKey)
     assert(config_row_step(.Blood, .LeaderKey, 1) == .RespectGitignore)
 
     let smui_rows = config_rows_for_theme(.SmuiDark)
-    assert(smui_rows.len() == 7u64)
+    assert(smui_rows.len() == 8u64)
     assert(config_row_step(.SmuiDark, .Theme, 1) == .Accent)
     assert(config_row_step(.SmuiDark, .Accent, 1) == .CodeFont)
+    assert(config_row_step(.SmuiDark, .ChromeFont, 1) == .CodeFontSize)
+    assert(config_row_step(.SmuiDark, .CodeFontSize, 1) == .ChromeFontSize)
     assert(config_row_step(.SmuiDark, .LeaderKey, 1) == .RespectGitignore)
 }
 
@@ -128,8 +134,70 @@ test "leader key input accepts arbitrary single keys and rejects control keys" {
     assert(leader_key_label(.Char { ch: '-' }) == "-")
     assert(key_matches_leader(.Char { ch: '-' }, .Char { ch: '-' }))
     assert(!key_matches_leader(.Space, .Char { ch: '-' }))
-    assert(chrome_font_size_for(Config { font_size: 15u64 }) == 14u64)
-    assert(chrome_font_size_for(Config { font_size: 11u64 }) == 11u64)
+    let clamped = parse_config("code_font_size = 4\nchrome_font_size = 99\n")
+    assert(clamped.code_font_size == FONT_SIZE_MIN)
+    assert(clamped.chrome_font_size == FONT_SIZE_MAX)
+}
+
+test "legacy font_size migrates cleanly and explicit keys take precedence" {
+    let legacy = parse_config("font_size = 18\n")
+    assert(legacy.code_font_size == 18u64)
+    assert(legacy.chrome_font_size == 17u64)
+
+    let legacy_small = parse_config("font_size = 11\n")
+    assert(legacy_small.code_font_size == 11u64)
+    assert(legacy_small.chrome_font_size == 11u64)
+
+    let legacy_clamped_lo = parse_config("font_size = 4\n")
+    assert(legacy_clamped_lo.code_font_size == FONT_SIZE_MIN)
+    assert(legacy_clamped_lo.chrome_font_size == FONT_SIZE_MIN)
+
+    let legacy_clamped_hi = parse_config("font_size = 99\n")
+    assert(legacy_clamped_hi.code_font_size == FONT_SIZE_MAX)
+    assert(legacy_clamped_hi.chrome_font_size == FONT_SIZE_MAX - 1u64)
+
+    let override_code = parse_config("font_size = 18\ncode_font_size = 20\n")
+    assert(override_code.code_font_size == 20u64)
+    assert(override_code.chrome_font_size == 17u64)
+
+    let override_chrome = parse_config("font_size = 18\nchrome_font_size = 13\n")
+    assert(override_chrome.code_font_size == 18u64)
+    assert(override_chrome.chrome_font_size == 13u64)
+
+    let override_both = parse_config("font_size = 18\ncode_font_size = 16\nchrome_font_size = 12\n")
+    assert(override_both.code_font_size == 16u64)
+    assert(override_both.chrome_font_size == 12u64)
+}
+
+test "config overlay click messages adjust code and chrome font sizes independently" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ed = editor_new("/work", default_config())
+        ed.focus = .Config
+        ed.fonts_dirty = false
+
+        editor_apply_ui_msg(mut ed, .ConfigSelect { row: .CodeFontSize })
+        assert(ed.config_row == ConfigRow.CodeFontSize)
+        editor_apply_ui_msg(mut ed, .ConfigAdjust { row: .CodeFontSize, delta: 1 })
+        assert(ed.config.code_font_size == 16u64)
+        assert(ed.config.chrome_font_size == 14u64)
+        assert(ed.fonts_dirty)
+
+        ed.fonts_dirty = false
+        editor_apply_ui_msg(mut ed, .ConfigAdjust { row: .ChromeFontSize, delta: -1 })
+        assert(ed.config_row == ConfigRow.ChromeFontSize)
+        assert(ed.config.code_font_size == 16u64)
+        assert(ed.config.chrome_font_size == 13u64)
+        assert(ed.fonts_dirty)
+
+        // Clamping via step_font_size
+        ed.config.code_font_size = FONT_SIZE_MAX
+        editor_apply_ui_msg(mut ed, .ConfigAdjust { row: .CodeFontSize, delta: 1 })
+        assert(ed.config.code_font_size == FONT_SIZE_MAX)
+
+        ed.config.chrome_font_size = FONT_SIZE_MIN
+        editor_apply_ui_msg(mut ed, .ConfigAdjust { row: .ChromeFontSize, delta: -1 })
+        assert(ed.config.chrome_font_size == FONT_SIZE_MIN)
+    }
 }
 
 test "local font parser filters bitmaps deduplicates and sorts" {

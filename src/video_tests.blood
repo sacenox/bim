@@ -246,7 +246,7 @@ test "video mouse interactions: canvas click, play/pause, scrub drag, mute, volu
         let m = Metrics { vp_w: 1000.0, vp_h: 700.0 }
         let ms = MouseState {}
         let body_h = workspace_body_h(ed, m)
-        let layout = compute_video_pane_layout(0.0, 1000.0, body_h, ed.videos[0u64], chrome_font_size_for(ed.config).to_f32())
+        let layout = compute_video_pane_layout(0.0, 1000.0, body_h, ed.videos[0u64], ed.config.chrome_font_size.to_f32())
         assert(layout.show_audio)
         assert(layout.show_vol_bar)
         assert(layout.show_meta)

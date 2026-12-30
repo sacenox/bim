@@ -1321,7 +1321,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
                 let count = take_count(mut ed)
                 if editor_active_preview_buffer_idx(ed).is_some() {
                     let sp = ed.active_split
-                    let step = (ed.config.font_size.to_f32() * 1.56) * count.to_f32()
+                    let step = (ed.config.code_font_size.to_f32() * 1.56) * count.to_f32()
                     if key is ui.KeyIn.Char { ch } {
                         if ch == 'g' {
                             ed.splits[sp].preview_scroll_y = 0.0
@@ -1641,7 +1641,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
     if editor_active_preview_buffer_idx(ed).is_some() {
         let count = take_count(mut ed)
         let sp = ed.active_split
-        let line_step = ed.config.font_size.to_f32() * 1.56 * 2.0
+        let line_step = ed.config.code_font_size.to_f32() * 1.56 * 2.0
         let vh = if ed.splits[sp].preview_view_h > 80.0 { ed.splits[sp].preview_view_h } else { 400.0 }
         match key {
             .Down => { let _ = scroll_preview_split(mut ed, sp, line_step * count.to_f32()) }

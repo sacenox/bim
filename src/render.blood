@@ -119,7 +119,7 @@ priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
     let _ = m
     let t = ed.theme
     let sw = ed.config.sidebar_width.to_f32()
-    let chrome_pt = chrome_font_size_for(ed.config).to_f32()
+    let chrome_pt = ed.config.chrome_font_size.to_f32()
     let side_st = v.style(ui.Style {
         bg: .Some(t.bg),
         clip_children: true,
@@ -325,7 +325,7 @@ priv fn draw_image_split(ed: Editor, split_idx: u64, asset: ImageAsset, pane_w: 
         bg: .Some(t.bg),
         clip_children: true,
     })
-    let chrome_pt = chrome_font_size_for(ed.config).to_f32()
+    let chrome_pt = ed.config.chrome_font_size.to_f32()
     let cap_st = v.style(ui.Style {
         color: .Some(if is_active { t.muted } else { t.faint }),
         font: ui.Font.sized(chrome_pt - 1.0, FACE_CHROME),
@@ -368,7 +368,7 @@ priv fn draw_image_split(ed: Editor, split_idx: u64, asset: ImageAsset, pane_w: 
 priv fn draw_video_split(ed: Editor, split_idx: u64, asset: VideoAsset, pane_w: f32, pane_h: f32, mut v: ui.View<Msg>) {
     let t = ed.theme
     let is_active = split_idx == ed.active_split && ed.focus == Focus.Editor
-    let chrome_pt = chrome_font_size_for(ed.config).to_f32()
+    let chrome_pt = ed.config.chrome_font_size.to_f32()
     let layout = compute_video_pane_layout(0.0, pane_w, pane_h, asset, chrome_pt)
 
     let pane_st = v.style(ui.Style {
@@ -985,7 +985,7 @@ priv fn paint_text_rows_with_matches(
     let sid = ed.splits[split_idx].id
     let hl_idx = editor_find_hl_cache_idx(ed, sid)
     let is_active = split_idx == ed.active_split && ed.focus == Focus.Editor
-    let code_pt = ed.config.font_size.to_f32()
+    let code_pt = ed.config.code_font_size.to_f32()
     let code_font = ui.Font.sized(code_pt, FACE_CODE)
     let code_bold = ui.Font.sized(code_pt, FACE_CODE_BOLD)
     let code_italic = ui.Font.sized(code_pt, FACE_CODE_ITALIC)
@@ -1285,7 +1285,7 @@ pub fn line_count_label(ed: Editor) -> str {
 
 priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
     let t = ed.theme
-    let pt = chrome_font_size_for(ed.config).to_f32() - 1.0
+    let pt = ed.config.chrome_font_size.to_f32() - 1.0
     let bar_st = v.style(ui.Style {
         bg: .Some(t.bg),
         pad: ui.Insets { left: 16.0, top: 0.0, right: 12.0, bottom: 0.0 },
@@ -1457,7 +1457,7 @@ priv fn draw_cmdline(ed: Editor, mut v: ui.View<Msg>) {
         pad: ui.Insets.xy(16.0, 0.0),
     })
     let prefix = if ed.mode == Mode.Command { ":" } else { "/" }
-    let cmd_pt = ed.config.font_size.to_f32() - 1.0
+    let cmd_pt = ed.config.chrome_font_size.to_f32()
     let txt_st = v.style(ui.Style {
         color: .Some(t.fg),
         font: ui.Font.sized(cmd_pt, FACE_CODE),
@@ -1474,7 +1474,7 @@ priv fn draw_cmdline(ed: Editor, mut v: ui.View<Msg>) {
 
 priv fn draw_picker_overlay(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
     let t = ed.theme
-    let pt = chrome_font_size_for(ed.config).to_f32()
+    let pt = ed.config.chrome_font_size.to_f32()
     let scrim_st = v.style(ui.Style {
         bg: .Some(t.scrim),
         overlay: true,
@@ -1702,6 +1702,44 @@ priv fn draw_config_font_row(
     }
 }
 
+priv fn draw_config_size_row(
+    ed: Editor,
+    row: ConfigRow,
+    id_tag: str,
+    label: str,
+    size_px: u64,
+    row_sel: ui.StyleId,
+    row_norm: ui.StyleId,
+    lbl_st: ui.StyleId,
+    val_st: ui.StyleId,
+    step_btn: ui.StyleId,
+    step_txt: ui.StyleId,
+    mut v: ui.View<Msg>,
+) {
+    v.row("cfg_fs_${id_tag}", ui.Box {
+        h: .Fixed { pt: 38.0 },
+        align: .Center,
+        justify: .SpaceBetween,
+        style: if ed.config_row == row { row_sel } else { row_norm },
+    }) { mut v =>
+        v.on_click(Msg.ConfigSelect { row })
+        v.text("cfg_fsl_${id_tag}", label, lbl_st)
+        v.row("cfg_fsr_${id_tag}", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.row("cfg_fsm_${id_tag}", ui.Box { w: .Hug, h: .Hug, style: step_btn }) { mut v =>
+                v.on_click(Msg.ConfigAdjust { row, delta: -1 })
+                v.text("cfg_fsml_${id_tag}", "-", step_txt)
+            }
+            v.row("cfg_fsv_${id_tag}", ui.Box { w: .Fixed { pt: 64.0 }, h: .Hug, align: .Center, justify: .Center }) { mut v =>
+                v.text("cfg_fsvt_${id_tag}", "${size_px} px", val_st)
+            }
+            v.row("cfg_fsp_${id_tag}", ui.Box { w: .Hug, h: .Hug, style: step_btn }) { mut v =>
+                v.on_click(Msg.ConfigAdjust { row, delta: 1 })
+                v.text("cfg_fspl_${id_tag}", "+", step_txt)
+            }
+        }
+    }
+}
+
 priv fn draw_config_font_picker(ed: Editor, target: FontTarget, pt: f32, mut v: ui.View<Msg>) {
     let t = ed.theme
     let r = t.radius
@@ -1813,7 +1851,7 @@ priv fn draw_config_font_picker(ed: Editor, target: FontTarget, pt: f32, mut v: 
 
 priv fn draw_config_overlay(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
     let t = ed.theme
-    let pt = chrome_font_size_for(ed.config).to_f32()
+    let pt = ed.config.chrome_font_size.to_f32()
     let r = t.radius
     let panel_r = if r > 0.0 { 6.0 } else { 0.0 }
     let scrim_st = v.style(ui.Style {
@@ -1966,29 +2004,8 @@ priv fn draw_config_overlay(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
 
                     draw_config_font_row(ed, .CodeFont, .Code, "Code font", pt, row_sel, row_norm, lbl_st, mut v)
                     draw_config_font_row(ed, .ChromeFont, .Chrome, "Chrome font", pt, row_sel, row_norm, lbl_st, mut v)
-
-                    v.row("cfg_fsize", ui.Box {
-                        h: .Fixed { pt: 38.0 },
-                        align: .Center,
-                        justify: .SpaceBetween,
-                        style: if ed.config_row == ConfigRow.FontSize { row_sel } else { row_norm },
-                    }) { mut v =>
-                        v.on_click(Msg.ConfigSelect { row: .FontSize })
-                        v.text("cfg_fs_l", "Font size", lbl_st)
-                        v.row("cfg_fs_r", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
-                            v.row("cfg_fs_m", ui.Box { w: .Hug, h: .Hug, style: step_btn }) { mut v =>
-                                v.on_click(Msg.ConfigAdjust { row: .FontSize, delta: -1 })
-                                v.text("cfg_fs_ml", "-", step_txt)
-                            }
-                            v.row("cfg_fs_v", ui.Box { w: .Fixed { pt: 64.0 }, h: .Hug, align: .Center, justify: .Center }) { mut v =>
-                                v.text("cfg_fs_vt", "${ed.config.font_size} px", val_st)
-                            }
-                            v.row("cfg_fs_p", ui.Box { w: .Hug, h: .Hug, style: step_btn }) { mut v =>
-                                v.on_click(Msg.ConfigAdjust { row: .FontSize, delta: 1 })
-                                v.text("cfg_fs_pl", "+", step_txt)
-                            }
-                        }
-                    }
+                    draw_config_size_row(ed, .CodeFontSize, "code", "Code font size", ed.config.code_font_size, row_sel, row_norm, lbl_st, val_st, step_btn, step_txt, mut v)
+                    draw_config_size_row(ed, .ChromeFontSize, "chrome", "Chrome font size", ed.config.chrome_font_size, row_sel, row_norm, lbl_st, val_st, step_btn, step_txt, mut v)
 
                     v.row("cfg_leader", ui.Box {
                         h: .Fixed { pt: 38.0 },

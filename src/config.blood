@@ -1,12 +1,16 @@
 namespace bim
 
+pub const FONT_SIZE_MIN: u64 = 10u64
+pub const FONT_SIZE_MAX: u64 = 32u64
+
 @derive(Eq)
 pub struct Config {
     pub theme: ThemeId = .Blood,
     pub accent: AccentPref = .ThemeDefault,
     pub code_font: FontPref = .ThemeDefault,
     pub chrome_font: FontPref = .ThemeDefault,
-    pub font_size: u64 = 15u64,
+    pub code_font_size: u64 = 15u64,
+    pub chrome_font_size: u64 = 14u64,
     pub leader_key: LeaderKey = .Space,
     pub respect_gitignore: bool = true,
     pub relative_line_numbers: bool = true,
@@ -31,10 +35,6 @@ pub fn effective_chrome_font(cfg: Config) -> str {
         .ThemeDefault => theme_default_fonts(cfg.theme).1
         .Custom { family } => family.clone()
     }
-}
-
-pub fn chrome_font_size_for(cfg: Config) -> u64 {
-    if cfg.font_size > 12u64 { cfg.font_size - 1u64 } else { cfg.font_size }
 }
 
 pub fn config_path() -> str needs { std.sys.Env } {
@@ -90,7 +90,15 @@ pub fn parse_config(raw: str) -> Config {
         cfg.chrome_font = parse_font_pref(v)
     }
     if val.get_int("font_size") is .Some(v) {
-        cfg.font_size = clamp_u64(v, 10u64, 32u64)
+        let legacy = clamp_u64(v, FONT_SIZE_MIN, FONT_SIZE_MAX)
+        cfg.code_font_size = legacy
+        cfg.chrome_font_size = if legacy > 12u64 { legacy - 1u64 } else { legacy }
+    }
+    if val.get_int("code_font_size") is .Some(v) {
+        cfg.code_font_size = clamp_u64(v, FONT_SIZE_MIN, FONT_SIZE_MAX)
+    }
+    if val.get_int("chrome_font_size") is .Some(v) {
+        cfg.chrome_font_size = clamp_u64(v, FONT_SIZE_MIN, FONT_SIZE_MAX)
     }
     if val.get_str("leader_key") is .Some(v) {
         cfg.leader_key = leader_key_from_name(v)
@@ -133,8 +141,10 @@ pub fn serialize_config(cfg: Config) -> str {
         out.push_str("\nchrome_font = ")
         out.push_str(toml.format_toml_string(family))
     }
-    out.push_str("\nfont_size = ")
-    out.push_u64(cfg.font_size)
+    out.push_str("\ncode_font_size = ")
+    out.push_u64(cfg.code_font_size)
+    out.push_str("\nchrome_font_size = ")
+    out.push_u64(cfg.chrome_font_size)
     out.push_str("\nleader_key = ")
     out.push_str(toml.format_toml_string(leader_key_name(cfg.leader_key)))
     out.push_str("\nrespect_gitignore = ")

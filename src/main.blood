@@ -62,7 +62,7 @@ priv fn apply_fonts(mut sh: ui.Window, cfg: Config, cwd: str) -> Metrics needs {
     let _ = sh.font(FACE_CODE, code_reg, 0u8)
     let _ = sh.font(FACE_CODE_BOLD, code_bold, 3u8)
     let _ = sh.font(FACE_CODE_ITALIC, code_italic, 0u8)
-    let code_pt = cfg.font_size.to_f32()
+    let code_pt = cfg.code_font_size.to_f32()
     let glyph = sh.host_text().line(ui.Font.sized(code_pt, FACE_CODE), std.bytes.of_str("M"), 0u32, 1u32)
     let measured = if glyph.w > 4.0 && glyph.w < 32.0 {
         glyph.w
@@ -71,7 +71,7 @@ priv fn apply_fonts(mut sh: ui.Window, cfg: Config, cwd: str) -> Metrics needs {
     }
     let cell_w = if measured > 4.0 && measured < 32.0 { measured } else { code_pt * 0.6 }
     let cell_h = (code_pt * 1.48).to_u64().to_f32()
-    let chrome_h = (chrome_font_size_for(cfg).to_f32() * 1.4).to_u64().to_f32()
+    let chrome_h = (cfg.chrome_font_size.to_f32() * 1.4).to_u64().to_f32()
     Metrics {
         vp_w: 1280.0,
         vp_h: 800.0,

@@ -1059,9 +1059,9 @@ pub fn editor_open_picker_item(mut ed: Editor, idx: u64, in_vsplit: bool) needs 
 
 pub fn config_rows_for_theme(id: ThemeId) -> Vec<ConfigRow> {
     if theme_has_accent_presets(id) {
-        [.Theme, .Accent, .CodeFont, .ChromeFont, .FontSize, .LeaderKey, .RespectGitignore]
+        [.Theme, .Accent, .CodeFont, .ChromeFont, .CodeFontSize, .ChromeFontSize, .LeaderKey, .RespectGitignore]
     } else {
-        [.Theme, .CodeFont, .ChromeFont, .FontSize, .LeaderKey, .RespectGitignore]
+        [.Theme, .CodeFont, .ChromeFont, .CodeFontSize, .ChromeFontSize, .LeaderKey, .RespectGitignore]
     }
 }
 
@@ -1202,6 +1202,17 @@ pub fn editor_apply_leader_key(mut ed: Editor, key: LeaderKey) needs { std.sys.E
     editor_set_status(mut ed, "Leader key set to ${leader_key_label(key)}", false)
 }
 
+priv fn step_font_size(cur: u64, delta: i64) -> u64 {
+    let next = cur.to_i64() + delta
+    if next < FONT_SIZE_MIN.to_i64() {
+        FONT_SIZE_MIN
+    } else if next > FONT_SIZE_MAX.to_i64() {
+        FONT_SIZE_MAX
+    } else {
+        next.to_u64()
+    }
+}
+
 pub fn editor_apply_config_adjust(mut ed: Editor, row: ConfigRow, delta: i64) needs { std.sys.Env, std.sys.Fs } {
     match row {
         .Theme => {
@@ -1212,9 +1223,13 @@ pub fn editor_apply_config_adjust(mut ed: Editor, row: ConfigRow, delta: i64) ne
             editor_step_accent(mut ed, delta)
             editor_persist_config(mut ed)
         }
-        .FontSize => {
-            let next = ed.config.font_size.to_i64() + delta
-            ed.config.font_size = if next < 10 { 10u64 } else if next > 32 { 32u64 } else { next.to_u64() }
+        .CodeFontSize => {
+            ed.config.code_font_size = step_font_size(ed.config.code_font_size, delta)
+            ed.fonts_dirty = true
+            editor_persist_config(mut ed)
+        }
+        .ChromeFontSize => {
+            ed.config.chrome_font_size = step_font_size(ed.config.chrome_font_size, delta)
             ed.fonts_dirty = true
             editor_persist_config(mut ed)
         }

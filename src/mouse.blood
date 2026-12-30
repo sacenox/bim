@@ -217,7 +217,7 @@ priv fn video_layout_for_split(ed: Editor, m: Metrics, split_idx: u64) -> Option
     if split_idx >= bounds.len() { return .None }
     let (sx, sw) = bounds[split_idx]
     let body_h = workspace_body_h(ed, m)
-    let chrome_pt = chrome_font_size_for(ed.config).to_f32()
+    let chrome_pt = ed.config.chrome_font_size.to_f32()
     .Some((vi, compute_video_pane_layout(sx, sw, body_h, ed.videos[vi], chrome_pt)))
 }
 
