@@ -106,13 +106,15 @@ test "switching themes updates theme default fonts and preserves custom override
 
 test "config rows show accent only on themes with presets" {
     let blood_rows = config_rows_for_theme(.Blood)
-    assert(blood_rows.len() == 5u64)
+    assert(blood_rows.len() == 6u64)
     assert(config_row_step(.Blood, .Theme, 1) == .CodeFont)
+    assert(config_row_step(.Blood, .LeaderKey, 1) == .RespectGitignore)
 
     let smui_rows = config_rows_for_theme(.SmuiDark)
-    assert(smui_rows.len() == 6u64)
+    assert(smui_rows.len() == 7u64)
     assert(config_row_step(.SmuiDark, .Theme, 1) == .Accent)
     assert(config_row_step(.SmuiDark, .Accent, 1) == .CodeFont)
+    assert(config_row_step(.SmuiDark, .LeaderKey, 1) == .RespectGitignore)
 }
 
 test "leader key input accepts arbitrary single keys and rejects control keys" {

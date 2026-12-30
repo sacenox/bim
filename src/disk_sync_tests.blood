@@ -301,3 +301,65 @@ test "git cache reuses head blobs, invalidates on commit, and runs async worker"
         }
     }
 }
+
+test "git status keeps prior map on transient failure, detects packed-refs and post-start git init" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bim_git_resilient") catch { std.sys.IoError { .. } => { assert(false); return } }
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let fpath = std.path.join(root, "file.txt")
+        write_file_str(fpath, "alpha\n")
+
+        let cache = GitCache {}
+        let _ = git_cache_sync_meta(mut cache, root)
+        assert(cache.repo is .None)
+
+        run_git(root, ["init"])
+        run_git(root, ["config", "user.email", "test@example.com"])
+        run_git(root, ["config", "user.name", "Test"])
+        run_git(root, ["add", "file.txt"])
+        run_git(root, ["commit", "-m", "init"])
+
+        assert(git_cache_sync_meta(mut cache, root))
+        assert(cache.repo is .Some(_))
+
+        run_git(root, ["pack-refs", "--all"])
+        assert(git_cache_sync_meta(mut cache, root))
+
+        let ed = editor_new(root, default_config())
+        editor_open_path(mut ed, fpath)
+        let norm_f = std.path.normalize(fpath)
+        ed.tree.git_status.insert(norm_f.clone(), FileGitStatus.Modified)
+        ed.buffers[0u64].dirty = true
+        ed.buffers[0u64].git_diff_dirty = false
+        ed.buffers[0u64].git_diff_revision = ed.buffers[0u64].revision
+        ed.buffers[0u64].git_counts = GitCounts {}
+
+        let git_resp_ch = std.sync.Channel.unbounded<GitResp>()
+        let idx_resp_ch = std.sync.Channel.unbounded<IndexResp>()
+        defer std.sync.Channel.release(move git_resp_ch)
+        defer std.sync.Channel.release(move idx_resp_ch)
+        let in_flight: Map<BufferId, u64> = Map.new()
+
+        let _ = git_resp_ch.try_send(GitResp.Workspace {
+            branch: .Some("main"),
+            status: .None,
+            head_changed: false,
+        })
+        let _ = drain_bg_responses(mut ed, mut in_flight, git_resp_ch, idx_resp_ch)
+        assert(ed.tree.git_status.lookup(norm_f) == .Some(FileGitStatus.Modified))
+        assert(ed.git_refresh == GitRefreshState.RetryWait)
+
+        let clean_map: Map<str, FileGitStatus> = Map.new()
+        let _ = git_resp_ch.try_send(GitResp.Workspace {
+            branch: .Some("main"),
+            status: .Some(clean_map),
+            head_changed: false,
+        })
+        let changed = drain_bg_responses(mut ed, mut in_flight, git_resp_ch, idx_resp_ch)
+        assert(changed)
+        assert(ed.tree.git_status.is_empty())
+        assert(ed.git_refresh == GitRefreshState.Idle)
+        assert(editor_file_git_status_norm(ed, norm_f) == FileGitStatus.None)
+    }
+}

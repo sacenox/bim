@@ -37,6 +37,7 @@ pub struct GitMetaStamp {
     pub head: Option<DiskStamp> = .None,
     pub index: Option<DiskStamp> = .None,
     pub ref_stamp: Option<DiskStamp> = .None,
+    pub packed_refs: Option<DiskStamp> = .None,
 }
 
 @derive(Copy)
@@ -83,38 +84,6 @@ pub fn disk_state_from_bytes(path: str, bytes: [u8]) -> DiskState needs { std.sy
     match read_disk_stamp(path) {
         .Some(stamp) => .Synced { stamp, hash: .Fnv1a { value: hash } }
         .None => .Untracked
-    }
-}
-
-pub fn read_git_meta_stamp(dir: str) -> GitMetaStamp needs { std.sys.Fs } {
-    let opt_repo: Option<git.Repo> = try git.discover(dir)
-    let .Some(repo) = opt_repo else { return GitMetaStamp {} }
-    let head_path = std.path.join(repo.git_dir, "HEAD")
-    let index_path = std.path.join(repo.git_dir, "index")
-    let head_opt: Option<str> = try std.sys.Fs.read_text(head_path)
-    let ref_stamp: Option<DiskStamp> = match head_opt {
-        .Some(raw) => {
-            let trimmed = raw.trim()
-            if trimmed.starts_with("ref:") {
-                let rest = ""
-                rest.push(trimmed[4u64..trimmed.len()])
-                let ref_rel = rest.trim()
-                if !ref_rel.is_empty() {
-                    let ref_path = std.path.join(repo.common_dir, ref_rel)
-                    read_disk_stamp(ref_path)
-                } else {
-                    .None
-                }
-            } else {
-                .None
-            }
-        }
-        .None => .None
-    }
-    GitMetaStamp {
-        head: read_disk_stamp(head_path),
-        index: read_disk_stamp(index_path),
-        ref_stamp,
     }
 }
 
@@ -353,6 +322,7 @@ pub fn editor_reload_active(mut ed: Editor, force: bool) -> bool needs { std.sys
             apply_buffer_reload_store(mut ed, bi, move st, stamp, has_h, h)
         }
         let name = buffer_display_name(ed.buffers[bi], ed.cwd)
+        editor_request_git_refresh(mut ed, false)
         editor_set_status(mut ed, "Reloaded ${name}", false)
         return true
     }
@@ -367,6 +337,7 @@ pub fn editor_reload_active(mut ed: Editor, force: bool) -> bool needs { std.sys
         ed.images[ii] = fresh
         let rel = std.path.relative(ed.cwd, path)
         let name = if !rel.is_empty() && !rel.starts_with("..") { rel } else { path }
+        editor_request_git_refresh(mut ed, false)
         editor_set_status(mut ed, "Reloaded ${name}", false)
         return true
     }
@@ -505,6 +476,7 @@ priv fn tree_entries_equal(a: [TreeEntry], b: [TreeEntry]) -> bool {
         if a[i].path != b[i].path
             || a[i].name != b[i].name
             || a[i].is_dir != b[i].is_dir
+            || a[i].is_ignored != b[i].is_ignored
             || a[i].depth != b[i].depth
             || a[i].expanded != b[i].expanded
         {

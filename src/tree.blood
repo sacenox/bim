@@ -6,6 +6,7 @@ pub struct TreeEntry {
     pub name: str,
     pub is_dir: bool,
     pub is_image: bool,
+    pub is_ignored: bool = false,
     pub depth: u64,
     pub expanded: bool,
 }
@@ -100,13 +101,107 @@ priv fn list_dir_sorted(dir: str, respect_gitignore: bool) -> Vec<(str, str, boo
     dirs
 }
 
-priv fn tree_walk_dir(t: TreeState, dir: str, depth: u64, mut out: Vec<TreeEntry>) needs { std.sys.Fs } {
+priv struct TreeIgnoreCtx {
+    pub active: bool = false,
+    pub ig: walk.Ignore = walk.Ignore.empty(),
+    pub index: Option<git.index.Index> = .None,
+    pub base_rel: str = "",
+    pub base_ignored: bool = false,
+}
+
+priv fn tree_load_gitignore_file(dir: str, rel_dir: str, mut ig: walk.Ignore) needs { std.sys.Fs } {
+    let p = std.path.join(dir, ".gitignore")
+    if walk.read_ignore_file_fs(p) is walk.IgnoreRead.Ok { data } {
+        if !data.is_empty() {
+            ig.add_bytes_tiered(rel_dir, walk.BaseKind.UnderRoot, data.view_of(), walk.Tier.Gitignore)
+        }
+    }
+}
+
+priv fn tree_build_ignore_ctx(root: str, respect_gitignore: bool) -> TreeIgnoreCtx needs { std.sys.Fs } {
+    if respect_gitignore { return TreeIgnoreCtx {} }
+    let ig = walk.Ignore.empty()
+    let index: Option<git.index.Index> = .None
+    let base_rel = ""
+    let base_ignored = false
+    let opt_repo: Option<git.Repo> = try git.discover(root)
+    if opt_repo is .Some(repo) {
+        let excl = std.path.join(std.path.join(repo.common_dir, "info"), "exclude")
+        if walk.read_ignore_file_fs(excl) is walk.IgnoreRead.Ok { data } {
+            if !data.is_empty() {
+                ig.add_bytes_tiered("", walk.BaseKind.UnderRoot, data.view_of(), walk.Tier.Exclude)
+            }
+        }
+        index = try git.index.read_with(repo.git_dir, git.index.Options.default())
+        let res_repo = std.sys.Fs.resolve(repo.root) catch { std.sys.IoError { .. } => repo.root.clone() }
+        let res_tree = std.sys.Fs.resolve(root) catch { std.sys.IoError { .. } => root.clone() }
+        let rel = std.path.relative(res_repo, res_tree)
+        if !rel.is_empty() && rel != "." && !rel.starts_with("..") {
+            tree_load_gitignore_file(res_repo, "", mut ig)
+            let b: [u8] = rel
+            for i in 0u64..b.len() {
+                if b[i] == '/' {
+                    let seg_rel = rel[0u64..i].clone()
+                    if !base_ignored && ig.ignored(seg_rel, walk.EntryKind.Dir) {
+                        base_ignored = true
+                    }
+                    if !base_ignored {
+                        tree_load_gitignore_file(std.path.join(res_repo, seg_rel), seg_rel, mut ig)
+                    }
+                }
+            }
+            if !base_ignored && ig.ignored(rel, walk.EntryKind.Dir) {
+                base_ignored = true
+            }
+            base_rel = rel
+        }
+    }
+    TreeIgnoreCtx {
+        active: true,
+        ig,
+        index,
+        base_rel,
+        base_ignored,
+    }
+}
+
+priv fn tree_entry_is_ignored(ig_ctx: TreeIgnoreCtx, child_rel: str, is_dir: bool, parent_ignored: bool) -> bool {
+    if !ig_ctx.active { return false }
+    let tracked = match ig_ctx.index {
+        .Some(ix) => if is_dir { ix.has_dir_prefix(child_rel) } else { ix.find(child_rel) is .Some(_) }
+        .None => false
+    }
+    if tracked { return false }
+    if parent_ignored { return true }
+    ig_ctx.ig.ignored(child_rel, if is_dir { walk.EntryKind.Dir } else { walk.EntryKind.File })
+}
+
+priv fn tree_walk_dir(
+    t: TreeState,
+    dir: str,
+    rel_dir: str,
+    depth: u64,
+    parent_ignored: bool,
+    mut ig_ctx: TreeIgnoreCtx,
+    mut out: Vec<TreeEntry>,
+) needs { std.sys.Fs } {
     if depth > 12u64 { return }
+    let mark = ig_ctx.ig.mark()
+    defer ig_ctx.ig.rewind(mark)
+    if ig_ctx.active && !parent_ignored {
+        tree_load_gitignore_file(dir, rel_dir, mut ig_ctx.ig)
+    }
     let items = list_dir_sorted(dir, t.respect_gitignore)
     for item in move items {
         let (path, name, is_dir) = item
         let norm_path = std.path.normalize(path)
         let is_image = !is_dir && is_image_path(path)
+        let child_rel = if ig_ctx.active {
+            if rel_dir.is_empty() { name.clone() } else { "${rel_dir}/${name}" }
+        } else {
+            ""
+        }
+        let is_ignored = tree_entry_is_ignored(ig_ctx, child_rel, is_dir, parent_ignored)
         let exp = is_dir && (t.expanded.contains(path) || t.expanded.contains(norm_path))
         let recurse_path = if exp { path.clone() } else { "" }
         out.push(TreeEntry {
@@ -115,11 +210,12 @@ priv fn tree_walk_dir(t: TreeState, dir: str, depth: u64, mut out: Vec<TreeEntry
             name,
             is_dir,
             is_image,
+            is_ignored,
             depth,
             expanded: exp,
         })
         if exp {
-            tree_walk_dir(t, recurse_path, depth + 1u64, mut out)
+            tree_walk_dir(t, recurse_path, child_rel, depth + 1u64, is_ignored, mut ig_ctx, mut out)
         }
     }
 }
@@ -149,8 +245,11 @@ pub fn tree_refresh(mut t: TreeState) needs { std.sys.Fs } {
         ""
     }
     prune_missing_expanded(mut t)
+    let ig_ctx = tree_build_ignore_ctx(t.root, t.respect_gitignore)
+    let base_rel = ig_ctx.base_rel.clone()
+    let base_ignored = ig_ctx.base_ignored
     let out: Vec<TreeEntry> = []
-    tree_walk_dir(t, t.root.clone(), 0u64, mut out)
+    tree_walk_dir(t, t.root.clone(), base_rel, 0u64, base_ignored, mut ig_ctx, mut out)
     t.entries = out
     if t.entries.is_empty() {
         t.selected = 0u64

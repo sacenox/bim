@@ -21,7 +21,7 @@ pub enum GitReq {
 pub enum GitResp {
     Workspace {
         pub branch: Option<str>,
-        pub status: Map<str, FileGitStatus>,
+        pub status: Option<Map<str, FileGitStatus>>,
         pub head_changed: bool,
     },
     BufferDiff {
@@ -429,13 +429,24 @@ pub fn dispatch_bg_jobs(
     git_req_ch: std.sync.Channel<GitReq>,
     idx_req_ch: std.sync.Channel<IndexReq>,
 ) needs { std.sys.Fs } {
-    if ed.git_status_dirty {
-        ed.git_status_dirty = false
-        let _ = git_req_ch.try_send(GitReq.RefreshWorkspace {
-            cwd: ed.cwd.clone(),
-            check_meta: true,
-            force_invalidate: false,
-        })
+    match ed.git_refresh {
+        .Dirty => {
+            ed.git_refresh = .Idle
+            let _ = git_req_ch.try_send(GitReq.RefreshWorkspace {
+                cwd: ed.cwd.clone(),
+                check_meta: true,
+                force_invalidate: false,
+            })
+        }
+        .Force => {
+            ed.git_refresh = .Idle
+            let _ = git_req_ch.try_send(GitReq.RefreshWorkspace {
+                cwd: ed.cwd.clone(),
+                check_meta: true,
+                force_invalidate: true,
+            })
+        }
+        .Idle | .RetryWait => ()
     }
 
     for bi in 0u64..ed.buffers.len() {
@@ -509,9 +520,21 @@ pub fn drain_bg_responses(
                             ed.git_branch = branch
                             changed = true
                         }
-                        if !git_status_map_equal(ed.tree.git_status, status) {
-                            ed.tree.git_status = status
-                            changed = true
+                        match status {
+                            .Some(next_status) => {
+                                if !git_status_map_equal(ed.tree.git_status, next_status) {
+                                    ed.tree.git_status = next_status
+                                    changed = true
+                                }
+                                if ed.git_refresh == GitRefreshState.RetryWait {
+                                    ed.git_refresh = .Idle
+                                }
+                            }
+                            .None => {
+                                if ed.git_refresh == GitRefreshState.Idle {
+                                    ed.git_refresh = .RetryWait
+                                }
+                            }
                         }
                         if head_changed {
                             for bi in 0u64..ed.buffers.len() {

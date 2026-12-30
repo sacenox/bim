@@ -114,6 +114,7 @@ pub enum ConfigRow {
     ChromeFont,
     FontSize,
     LeaderKey,
+    RespectGitignore,
 }
 
 @derive(Copy, Eq, Show)
@@ -183,6 +184,14 @@ pub enum FileGitStatus {
     Added,
     Modified,
     Deleted,
+}
+
+@derive(Copy, Eq, Show)
+pub enum GitRefreshState {
+    Idle,
+    Dirty,
+    Force,
+    RetryWait,
 }
 
 @derive(Copy, Eq, Show)

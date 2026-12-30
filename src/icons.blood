@@ -4,16 +4,23 @@ namespace bim
 pub struct IconAtlas {
     pub fg_hex: u32 = 0u32,
     pub muted_hex: u32 = 0u32,
+    pub faint_hex: u32 = 0u32,
     pub accent_hex: u32 = 0u32,
     pub uploaded: bool = false,
     pub gear: ui.ImageId = ui.ImageId.none(),
     pub gear_active: ui.ImageId = ui.ImageId.none(),
     pub chev_right: ui.ImageId = ui.ImageId.none(),
     pub chev_down: ui.ImageId = ui.ImageId.none(),
+    pub chev_right_dim: ui.ImageId = ui.ImageId.none(),
+    pub chev_down_dim: ui.ImageId = ui.ImageId.none(),
     pub folder: ui.ImageId = ui.ImageId.none(),
     pub folder_open: ui.ImageId = ui.ImageId.none(),
+    pub folder_dim: ui.ImageId = ui.ImageId.none(),
+    pub folder_open_dim: ui.ImageId = ui.ImageId.none(),
     pub file: ui.ImageId = ui.ImageId.none(),
     pub file_image: ui.ImageId = ui.ImageId.none(),
+    pub file_dim: ui.ImageId = ui.ImageId.none(),
+    pub file_image_dim: ui.ImageId = ui.ImageId.none(),
 }
 
 pub fn svg_gear(color: str) -> str {
@@ -82,24 +89,36 @@ priv fn upload_svg_icon(cur: ui.ImageId, markup: str, w: u64, h: u64, mut sh: ui
 }
 
 pub fn icon_atlas_matches(atlas: IconAtlas, theme: Theme) -> bool {
-    atlas.uploaded && atlas.fg_hex == theme.fg_hex && atlas.muted_hex == theme.muted_hex && atlas.accent_hex == theme.accent_hex
+    atlas.uploaded
+        && atlas.fg_hex == theme.fg_hex
+        && atlas.muted_hex == theme.muted_hex
+        && atlas.faint_hex == theme.faint_hex
+        && atlas.accent_hex == theme.accent_hex
 }
 
 pub fn sync_icon_atlas(mut atlas: IconAtlas, theme: Theme, mut sh: ui.Window) needs { ui.WindowHost } {
     if icon_atlas_matches(atlas, theme) { return }
     let fg = hex_color_str(theme.fg_hex)
     let muted = hex_color_str(theme.muted_hex)
+    let faint = hex_color_str(theme.faint_hex)
     let accent = hex_color_str(theme.accent_hex)
     atlas.gear = upload_svg_icon(atlas.gear, svg_gear(muted), 32u64, 32u64, mut sh)
     atlas.gear_active = upload_svg_icon(atlas.gear_active, svg_gear(fg), 32u64, 32u64, mut sh)
     atlas.chev_right = upload_svg_icon(atlas.chev_right, svg_chev_right(muted), 24u64, 24u64, mut sh)
     atlas.chev_down = upload_svg_icon(atlas.chev_down, svg_chev_down(muted), 24u64, 24u64, mut sh)
+    atlas.chev_right_dim = upload_svg_icon(atlas.chev_right_dim, svg_chev_right(faint), 24u64, 24u64, mut sh)
+    atlas.chev_down_dim = upload_svg_icon(atlas.chev_down_dim, svg_chev_down(faint), 24u64, 24u64, mut sh)
     atlas.folder = upload_svg_icon(atlas.folder, svg_folder(accent), 30u64, 30u64, mut sh)
     atlas.folder_open = upload_svg_icon(atlas.folder_open, svg_folder_open(accent), 30u64, 30u64, mut sh)
+    atlas.folder_dim = upload_svg_icon(atlas.folder_dim, svg_folder(faint), 30u64, 30u64, mut sh)
+    atlas.folder_open_dim = upload_svg_icon(atlas.folder_open_dim, svg_folder_open(faint), 30u64, 30u64, mut sh)
     atlas.file = upload_svg_icon(atlas.file, svg_file(muted), 30u64, 30u64, mut sh)
     atlas.file_image = upload_svg_icon(atlas.file_image, svg_file_image(muted), 30u64, 30u64, mut sh)
+    atlas.file_dim = upload_svg_icon(atlas.file_dim, svg_file(faint), 30u64, 30u64, mut sh)
+    atlas.file_image_dim = upload_svg_icon(atlas.file_image_dim, svg_file_image(faint), 30u64, 30u64, mut sh)
     atlas.fg_hex = theme.fg_hex
     atlas.muted_hex = theme.muted_hex
+    atlas.faint_hex = theme.faint_hex
     atlas.accent_hex = theme.accent_hex
     atlas.uploaded = true
 }

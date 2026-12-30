@@ -34,8 +34,10 @@ pub fn git_cache_invalidate_head(mut cache: GitCache) {
 }
 
 pub fn git_cache_ensure_repo(mut cache: GitCache, dir: str) needs { std.sys.Fs } {
-    if cache.repo_checked && cache.root_dir == dir {
-        return
+    if cache.repo_checked && cache.root_dir == dir && cache.repo is .Some(_) {
+        if read_disk_stamp(cache.head_path) is .Some(_) {
+            return
+        }
     }
     cache.root_dir = dir.clone()
     cache.repo_checked = true
@@ -66,7 +68,8 @@ pub fn git_cache_read_meta_stamp(mut cache: GitCache, dir: str) -> GitMetaStamp 
                 rest.push(trimmed[4u64..trimmed.len()])
                 let ref_rel = rest.trim()
                 if !ref_rel.is_empty() {
-                    let ref_path = std.path.join(repo.common_dir, ref_rel)
+                    let ref_base = if git.refs.is_worktree_ref(ref_rel) { repo.git_dir } else { repo.common_dir }
+                    let ref_path = std.path.join(ref_base, ref_rel)
                     read_disk_stamp(ref_path)
                 } else {
                     .None
@@ -77,10 +80,12 @@ pub fn git_cache_read_meta_stamp(mut cache: GitCache, dir: str) -> GitMetaStamp 
         }
         .None => .None
     }
+    let packed_path = std.path.join(repo.common_dir, "packed-refs")
     GitMetaStamp {
         head: read_disk_stamp(cache.head_path),
         index: read_disk_stamp(cache.index_path),
         ref_stamp,
+        packed_refs: read_disk_stamp(packed_path),
     }
 }
 
@@ -210,45 +215,50 @@ pub fn compute_git_marks_from_blobs(head_bytes: [u8], cur_bytes: [u8], line_coun
     }
 }
 
-pub fn git_cache_worktree_statuses(mut cache: GitCache, dir: str) -> Map<str, FileGitStatus> needs { std.sys.Fs } {
+pub fn git_cache_worktree_statuses(mut cache: GitCache, dir: str) -> Option<Map<str, FileGitStatus>> needs { std.sys.Fs } {
     let out: Map<str, FileGitStatus> = Map.new()
     git_cache_ensure_repo(mut cache, dir)
-    let .Some(repo) = cache.repo.clone() else { return out }
+    let .Some(repo) = cache.repo.clone() else { return .Some(out) }
     let resolved_root = cache.resolved_root.clone()
     let opts = git.status.Options.default()
     let entries_opt: Option<Vec<git.status.Entry>> = try git.status.status(repo, opts)
-    let .Some(entries) = entries_opt else { return out }
+    let .Some(entries) = entries_opt else { return .None }
     for i in 0u64..entries.len() {
         let e = entries[i].clone()
-        let st = if e.worktree == git.status.WorktreeState.Untracked
-            || e.worktree == git.status.WorktreeState.Added
-            || e.index == git.status.IndexState.Added
-        {
-            FileGitStatus.Added
-        } else if e.worktree == git.status.WorktreeState.Deleted
-            || e.index == git.status.IndexState.Deleted
-        {
-            FileGitStatus.Deleted
-        } else if e.worktree == git.status.WorktreeState.Modified
-            || e.worktree == git.status.WorktreeState.TypeChanged
-            || e.index == git.status.IndexState.Modified
-            || e.index == git.status.IndexState.TypeChanged
-        {
-            FileGitStatus.Modified
-        } else {
-            FileGitStatus.None
+        let st = match e.conflict {
+            .BothDeleted => FileGitStatus.Deleted
+            .BothAdded => FileGitStatus.Added
+            .AddedByUs | .DeletedByThem | .AddedByThem | .DeletedByUs | .BothModified => FileGitStatus.Modified
+            .None => if e.worktree == git.status.WorktreeState.Untracked
+                || e.worktree == git.status.WorktreeState.Added
+                || e.index == git.status.IndexState.Added
+            {
+                FileGitStatus.Added
+            } else if e.worktree == git.status.WorktreeState.Deleted
+                || e.index == git.status.IndexState.Deleted
+            {
+                FileGitStatus.Deleted
+            } else if e.worktree == git.status.WorktreeState.Modified
+                || e.worktree == git.status.WorktreeState.TypeChanged
+                || e.index == git.status.IndexState.Modified
+                || e.index == git.status.IndexState.TypeChanged
+            {
+                FileGitStatus.Modified
+            } else {
+                FileGitStatus.None
+            }
         }
         if st != FileGitStatus.None {
             let full = std.path.normalize(std.path.join(resolved_root, e.path))
             out.insert(full, st)
         }
     }
-    out
+    .Some(out)
 }
 
 pub fn git_worktree_statuses(dir: str) -> Map<str, FileGitStatus> needs { std.sys.Fs } {
     let cache = GitCache {}
-    git_cache_worktree_statuses(mut cache, dir)
+    git_cache_worktree_statuses(mut cache, dir).unwrap_or(Map.new())
 }
 
 priv fn git_diff_external_bytes(file_path: str, cur_bytes: [u8], line_count: u64) -> GitDiffResult needs { std.sys.Fs } {

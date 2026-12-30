@@ -189,6 +189,14 @@ priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
             color: .Some(t.fg),
             font: ui.Font.sized(chrome_pt - 0.5, FACE_CHROME_MED),
         })
+        let ignored_txt = v.style(ui.Style {
+            color: .Some(t.faint),
+            font: ui.Font.sized(chrome_pt - 0.5, FACE_CHROME),
+        })
+        let ignored_open_txt = v.style(ui.Style {
+            color: .Some(t.muted),
+            font: ui.Font.sized(chrome_pt - 0.5, FACE_CHROME_MED),
+        })
         let dot_add = v.style(ui.Style { bg: .Some(t.git_add), radius: 3.0 })
         let dot_mod = v.style(ui.Style { bg: .Some(t.git_mod), radius: 3.0 })
         let dot_del = v.style(ui.Style { bg: .Some(t.git_del), radius: 3.0 })
@@ -198,6 +206,7 @@ priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
                 let is_dir = ed.tree.entries[idx].is_dir
                 let is_exp = ed.tree.entries[idx].expanded
                 let is_img = ed.tree.entries[idx].is_image
+                let is_ignored = ed.tree.entries[idx].is_ignored
                 let is_sel = idx == ed.tree.selected
                 let is_open = !is_dir && !norm_active.is_empty() && ed.tree.entries[idx].norm_path == norm_active
                 let indent = ed.tree.entries[idx].depth.to_f32() * 14.0
@@ -208,7 +217,7 @@ priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
                 } else {
                     row_plain
                 }
-                let git_st = if is_dir {
+                let git_st = if is_dir || is_ignored {
                     FileGitStatus.None
                 } else {
                     editor_file_git_status_norm(ed, ed.tree.entries[idx].norm_path)
@@ -227,23 +236,33 @@ priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
                         }
                         v.row("chv_box", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                             if is_dir {
-                                let chv_img = if is_exp { ed.icons.chev_down } else { ed.icons.chev_right }
+                                let chv_img = if is_ignored {
+                                    if is_exp { ed.icons.chev_down_dim } else { ed.icons.chev_right_dim }
+                                } else {
+                                    if is_exp { ed.icons.chev_down } else { ed.icons.chev_right }
+                                }
                                 if !chv_img.is_none() {
                                     v.image("chv", ui.Size { w: 11.0, h: 11.0 }, chv_img)
                                 }
                             }
                         }
                         let icon_img = if is_dir {
-                            if is_exp { ed.icons.folder_open } else { ed.icons.folder }
+                            if is_ignored {
+                                if is_exp { ed.icons.folder_open_dim } else { ed.icons.folder_dim }
+                            } else {
+                                if is_exp { ed.icons.folder_open } else { ed.icons.folder }
+                            }
                         } else if is_img {
-                            ed.icons.file_image
+                            if is_ignored { ed.icons.file_image_dim } else { ed.icons.file_image }
                         } else {
-                            ed.icons.file
+                            if is_ignored { ed.icons.file_dim } else { ed.icons.file }
                         }
                         if !icon_img.is_none() {
                             v.image("ico", ui.Size { w: 15.0, h: 15.0 }, icon_img)
                         }
-                        let name_st = if is_dir {
+                        let name_st = if is_ignored {
+                            if is_open { ignored_open_txt } else { ignored_txt }
+                        } else if is_dir {
                             dir_txt
                         } else if is_open {
                             open_txt
@@ -1600,6 +1619,16 @@ priv fn draw_config_overlay(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
         radius: r,
         pad: ui.Insets.xy(12.0, 5.0),
     })
+    let gi_on = ed.config.respect_gitignore
+    let gi_box = v.style(ui.Style {
+        bg: .Some(if gi_on { t.raised } else { t.bg }),
+        hover_bg: .Some(t.selection),
+        border: .Some(if gi_on || ed.config_row == ConfigRow.RespectGitignore { t.accent } else { t.line }),
+        border_w: 1.0,
+        radius: r,
+        pad: ui.Insets.xy(12.0, 5.0),
+    })
+    let val_muted_st = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(pt - 1.0, FACE_CODE) })
     let hint_st = v.style(ui.Style { color: .Some(t.faint), font: ui.Font.sized(pt - 2.0, FACE_CHROME) })
 
     v.col("cfg_scrim", ui.Box { h: .Fill, align: .Center, justify: .Center, style: scrim_st }) { mut v =>
@@ -1744,6 +1773,26 @@ priv fn draw_config_overlay(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
                                 leader_key_label(ed.config.leader_key)
                             }
                             v.text("cfg_ld_t", ltxt, val_st)
+                        }
+                    }
+
+                    v.row("cfg_gi", ui.Box {
+                        h: .Fixed { pt: 38.0 },
+                        align: .Center,
+                        justify: .SpaceBetween,
+                        style: if ed.config_row == ConfigRow.RespectGitignore { row_sel } else { row_norm },
+                    }) { mut v =>
+                        v.on_click(Msg.ConfigSelect { row: .RespectGitignore })
+                        v.text("cfg_gi_l", "Respect .gitignore", lbl_st)
+                        v.row("cfg_gi_b", ui.Box {
+                            w: .Hug,
+                            h: .Hug,
+                            align: .Center,
+                            justify: .Center,
+                            style: gi_box,
+                        }) { mut v =>
+                            v.on_click(Msg.ConfigAdjust { row: .RespectGitignore, delta: 1 })
+                            v.text("cfg_gi_t", if gi_on { "On" } else { "Off" }, if gi_on { val_st } else { val_muted_st })
                         }
                     }
                 }

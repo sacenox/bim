@@ -78,7 +78,7 @@ pub struct Editor {
     pub status_is_error: bool = false,
     pub git_branch: Option<str> = .None,
     pub git_cache: GitCache = GitCache {},
-    pub git_status_dirty: bool = false,
+    pub git_refresh: GitRefreshState = .Idle,
     pub git_edit_seq: u64 = 0u64,
     pub tree: TreeState,
     pub picker: PickerState = PickerState {},
@@ -253,10 +253,28 @@ pub fn editor_resolve_path(cwd: str, raw: str) -> str {
     }
 }
 
+pub fn editor_request_git_refresh(mut ed: Editor, force: bool) {
+    if force {
+        ed.git_refresh = .Force
+    } else if ed.git_refresh != GitRefreshState.Force {
+        ed.git_refresh = .Dirty
+    }
+}
+
+pub fn editor_set_respect_gitignore(mut ed: Editor, respect: bool) needs { std.sys.Fs } {
+    ed.config.respect_gitignore = respect
+    ed.tree.respect_gitignore = respect
+    ed.picker.files_cache = .Empty
+    tree_refresh(mut ed.tree)
+    editor_request_git_refresh(mut ed, false)
+}
+
 pub fn editor_refresh_git(mut ed: Editor) needs { std.sys.Fs } {
     let _ = git_cache_sync_meta(mut ed.git_cache, ed.cwd)
     ed.git_branch = git_cache_branch(mut ed.git_cache, ed.cwd)
-    ed.tree.git_status = git_cache_worktree_statuses(mut ed.git_cache, ed.cwd)
+    if git_cache_worktree_statuses(mut ed.git_cache, ed.cwd) is .Some(st) {
+        ed.tree.git_status = st
+    }
     for i in 0u64..ed.buffers.len() {
         let diff_res = git_diff_buffer_cached(mut ed.git_cache, ed.cwd, ed.buffers[i])
         ed.buffers[i].git_marks = diff_res.marks
@@ -265,7 +283,7 @@ pub fn editor_refresh_git(mut ed: Editor) needs { std.sys.Fs } {
         ed.buffers[i].git_diff_immediate = false
         ed.buffers[i].git_diff_revision = ed.buffers[i].revision
     }
-    ed.git_status_dirty = false
+    ed.git_refresh = .Idle
 }
 
 pub fn editor_file_git_status_norm(ed: Editor, norm: str) -> FileGitStatus {
@@ -280,7 +298,11 @@ pub fn editor_file_git_status_norm(ed: Editor, norm: str) -> FileGitStatus {
                 }
                 return .Modified
             }
-            if ed.buffers[i].dirty {
+            if ed.buffers[i].dirty
+                && (ed.buffers[i].git_diff_dirty
+                    || ed.buffers[i].git_diff_revision != ed.buffers[i].revision
+                    || buffer_byte_len(ed.buffers[i]) > GIT_DIFF_MAX_BYTES)
+            {
                 return if disk == FileGitStatus.Added { .Added } else { .Modified }
             }
         }
@@ -455,7 +477,7 @@ pub fn editor_save_active(mut ed: Editor, opt_path: Option<str>) needs { std.sys
             if r is .Ok(_) {
                 ed.buffers[bi].git_diff_dirty = true
                 ed.buffers[bi].git_diff_immediate = true
-                ed.git_status_dirty = true
+                editor_request_git_refresh(mut ed, false)
                 tree_refresh(mut ed.tree)
                 editor_set_status(mut ed, "Wrote ${trimmed}", false)
             } else {
@@ -468,7 +490,7 @@ pub fn editor_save_active(mut ed: Editor, opt_path: Option<str>) needs { std.sys
     if r is .Some(_) {
         ed.buffers[bi].git_diff_dirty = true
         ed.buffers[bi].git_diff_immediate = true
-        ed.git_status_dirty = true
+        editor_request_git_refresh(mut ed, false)
         let name = buffer_display_name(ed.buffers[bi], ed.cwd)
         editor_set_status(mut ed, "Wrote ${name}", false)
     } else {
@@ -492,7 +514,7 @@ pub fn editor_save_all(mut ed: Editor) needs { std.sys.Fs } {
         }
     }
     if saved > 0u64 {
-        ed.git_status_dirty = true
+        editor_request_git_refresh(mut ed, false)
     }
     if unnamed > 0u64 {
         editor_set_status(mut ed, "Saved ${saved}; ${unnamed} unnamed buffer skipped", true)
@@ -963,9 +985,9 @@ pub fn editor_open_picker_item(mut ed: Editor, idx: u64, in_vsplit: bool) needs 
 
 pub fn config_rows_for_theme(id: ThemeId) -> Vec<ConfigRow> {
     if theme_has_accent_presets(id) {
-        [.Theme, .Accent, .CodeFont, .ChromeFont, .FontSize, .LeaderKey]
+        [.Theme, .Accent, .CodeFont, .ChromeFont, .FontSize, .LeaderKey, .RespectGitignore]
     } else {
-        [.Theme, .CodeFont, .ChromeFont, .FontSize, .LeaderKey]
+        [.Theme, .CodeFont, .ChromeFont, .FontSize, .LeaderKey, .RespectGitignore]
     }
 }
 
@@ -1122,6 +1144,12 @@ pub fn editor_apply_config_adjust(mut ed: Editor, row: ConfigRow, delta: i64) ne
             ed.fonts_dirty = true
             editor_persist_config(mut ed)
         }
+        .RespectGitignore => {
+            if delta != 0 {
+                editor_set_respect_gitignore(mut ed, !ed.config.respect_gitignore)
+                editor_persist_config(mut ed)
+            }
+        }
         _ => ()
     }
 }
@@ -1215,7 +1243,10 @@ pub fn editor_apply_ui_msg(mut ed: Editor, msg: Msg) needs { std.sys.Env, std.sy
         }
         .ToggleSidebar => {
             ed.tree.visible = !ed.tree.visible
-            if !ed.tree.visible && ed.focus == Focus.Tree {
+            if ed.tree.visible {
+                tree_refresh(mut ed.tree)
+                editor_request_git_refresh(mut ed, false)
+            } else if ed.focus == Focus.Tree {
                 ed.focus = .Editor
             }
         }

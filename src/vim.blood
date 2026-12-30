@@ -372,6 +372,7 @@ priv fn handle_tree_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { st
                     .Create => {
                         match tree_create(mut ed.tree, input) {
                             .Ok(p) => {
+                                editor_request_git_refresh(mut ed, false)
                                 editor_set_status(mut ed, "Created ${p}", false)
                             }
                             .Err(e) => editor_set_status(mut ed, e, true)
@@ -379,7 +380,10 @@ priv fn handle_tree_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { st
                     }
                     .Rename => {
                         match tree_rename_selected(mut ed.tree, input) {
-                            .Ok(p) => editor_set_status(mut ed, "Renamed to ${p}", false)
+                            .Ok(p) => {
+                                editor_request_git_refresh(mut ed, false)
+                                editor_set_status(mut ed, "Renamed to ${p}", false)
+                            }
                             .Err(e) => editor_set_status(mut ed, e, true)
                         }
                     }
@@ -387,7 +391,10 @@ priv fn handle_tree_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { st
                         let ans = lower_ascii(input.trim())
                         if ans == "y" || ans == "yes" {
                             match tree_delete_selected(mut ed.tree) {
-                                .Ok(p) => editor_set_status(mut ed, "Deleted ${p}", false)
+                                .Ok(p) => {
+                                    editor_request_git_refresh(mut ed, false)
+                                    editor_set_status(mut ed, "Deleted ${p}", false)
+                                }
                                 .Err(e) => editor_set_status(mut ed, e, true)
                             }
                         } else {
@@ -515,16 +522,18 @@ priv fn handle_tree_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { st
                 }
             } else if ch == 'p' {
                 match tree_paste(mut ed.tree) {
-                    .Ok(p) => editor_set_status(mut ed, "Pasted ${p}", false)
+                    .Ok(p) => {
+                        editor_request_git_refresh(mut ed, false)
+                        editor_set_status(mut ed, "Pasted ${p}", false)
+                    }
                     .Err(e) => editor_set_status(mut ed, e, true)
                 }
             } else if ch == 'I' {
-                ed.tree.respect_gitignore = !ed.tree.respect_gitignore
-                ed.config.respect_gitignore = ed.tree.respect_gitignore
-                tree_refresh(mut ed.tree)
+                editor_set_respect_gitignore(mut ed, !ed.tree.respect_gitignore)
                 editor_set_status(mut ed, if ed.tree.respect_gitignore { "Respecting .gitignore" } else { "Showing gitignored files" }, false)
             } else if ch == 'R' {
                 tree_refresh(mut ed.tree)
+                editor_request_git_refresh(mut ed, true)
                 editor_set_status(mut ed, "Refreshed tree", false)
             } else if ch == 'q' {
                 ed.tree.visible = false
@@ -540,6 +549,7 @@ priv fn handle_leader_key(mut ed: Editor, ch: u32) needs { std.sys.Fs } {
         if !ed.tree.visible {
             ed.tree.visible = true
             tree_refresh(mut ed.tree)
+            editor_request_git_refresh(mut ed, false)
             ed.focus = .Tree
         } else if ed.focus == Focus.Tree {
             ed.tree.visible = false
