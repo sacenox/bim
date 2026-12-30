@@ -71,34 +71,36 @@ pub fn picker_files_equal(a: [PickerFile], b: [PickerFile]) -> bool {
 }
 
 pub fn picker_collect_files(root: str, respect_gitignore: bool) -> Vec<PickerFile> needs { std.sys.Fs } {
-    let opts = walk.Options.new([root.clone()])
+    let opts = walk.Options.from_strs([root.clone()])
     opts.hidden = true
     opts.no_ignore = !respect_gitignore
     opts.gitignore = if respect_gitignore { walk.GitIgnorePolicy.Always } else { walk.GitIgnorePolicy.Never }
-    opts.max_depth = 64u64
+    opts.max_depth = .Some(64u64)
     opts.enter_git = false
     opts.excludes = [walk.Glob.parse(".git"), walk.Glob.parse("node_modules")]
-    let w = walk.Walk.new(opts)
+    let w = walk.Walk.new(move opts)
     let files: Vec<PickerFile> = []
     loop {
         let .Some(e) = w.next() else { break }
         if e.kind == std.sys.FileKind.File {
-            if !e.rel.starts_with(".git/") && !e.rel.contains("/.git/") && !e.rel.contains("node_modules/") {
-                let rel = if !e.rel.is_empty() && !e.rel.starts_with("..") {
-                    if e.rel.starts_with("./") {
+            let e_rel = e.rel.to_str_lossy()
+            if !e_rel.starts_with(".git/") && !e_rel.contains("/.git/") && !e_rel.contains("node_modules/") {
+                let e_path = e.path.to_str_lossy()
+                let rel = if !e_rel.is_empty() && !e_rel.starts_with("..") {
+                    if e_rel.starts_with("./") {
                         let trimmed = ""
-                        trimmed.push(e.rel[2u64..e.rel.len()])
+                        trimmed.push(e_rel[2u64..e_rel.len()])
                         trimmed
                     } else {
-                        e.rel
+                        e_rel
                     }
                 } else {
-                    let r = std.path.relative(root, e.path)
-                    if !r.is_empty() && !r.starts_with("..") { r } else { e.path.clone() }
+                    let r = std.path.relative(root, e_path)
+                    if !r.is_empty() && !r.starts_with("..") { r } else { e_path.clone() }
                 }
-                let is_img = is_image_path(e.path)
+                let is_img = is_image_path(e_path)
                 files.push(PickerFile {
-                    path: e.path,
+                    path: e_path,
                     rel,
                     is_image: is_img,
                 })

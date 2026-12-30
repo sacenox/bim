@@ -29,6 +29,8 @@ priv fn image_format_label(f: image.Format) -> str {
         .Bmp => "BMP"
         .Qoi => "QOI"
         .Ppm => "PPM"
+        .Tga => "TGA"
+        .Tiff => "TIFF"
     }
 }
 

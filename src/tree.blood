@@ -72,25 +72,27 @@ priv fn cmp_entry_name(a: (str, str, bool), b: (str, str, bool)) -> Ordering {
 }
 
 priv fn list_dir_sorted(dir: str, respect_gitignore: bool) -> Vec<(str, str, bool)> needs { std.sys.Fs } {
-    let opts = walk.Options.new([dir.clone()])
+    let opts = walk.Options.from_strs([dir.clone()])
     opts.hidden = true
     opts.no_ignore = !respect_gitignore
     opts.gitignore = if respect_gitignore { walk.GitIgnorePolicy.Always } else { walk.GitIgnorePolicy.Never }
-    opts.max_depth = 1u64
+    opts.max_depth = .Some(1u64)
     opts.enter_git = false
     opts.excludes = [walk.Glob.parse(".git"), walk.Glob.parse("node_modules")]
-    let w = walk.Walk.new(opts)
+    let w = walk.Walk.new(move opts)
     let dirs: Vec<(str, str, bool)> = []
     let files: Vec<(str, str, bool)> = []
     loop {
         let .Some(e) = w.next() else { break }
         if e.depth == 0u64 { continue }
-        if should_skip_always(e.name) { continue }
+        let name = e.name.to_str_lossy()
+        if should_skip_always(name) { continue }
+        let path = e.path.to_str_lossy()
         let is_dir = e.kind == std.sys.FileKind.Dir
         if is_dir {
-            dirs.push((e.path, e.name, true))
+            dirs.push((path, name, true))
         } else {
-            files.push((e.path, e.name, false))
+            files.push((path, name, false))
         }
     }
     dirs.sort_by(cmp_entry_name)
