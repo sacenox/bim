@@ -50,11 +50,15 @@ priv fn apply_fonts(mut sh: ui.Window, cfg: Config, cwd: str) -> Metrics needs {
     let code_family = effective_code_font(cfg)
     let chrome_reg = resolve_font_spec(chrome_family, .Regular, cwd)
     let chrome_med = resolve_font_spec(chrome_family, .Medium, cwd)
+    let chrome_bold = resolve_font_spec(chrome_family, .Bold, cwd)
+    let chrome_italic = resolve_font_spec(chrome_family, .Italic, cwd)
     let code_reg = resolve_font_spec(code_family, .Regular, cwd)
     let code_bold = resolve_font_spec(code_family, .Bold, cwd)
     let code_italic = resolve_font_spec(code_family, .Italic, cwd)
     let _ = sh.font(FACE_CHROME, chrome_reg, 0u8)
     let _ = sh.font(FACE_CHROME_MED, chrome_med, 2u8)
+    let _ = sh.font(FACE_CHROME_BOLD, chrome_bold, 3u8)
+    let _ = sh.font(FACE_CHROME_ITALIC, chrome_italic, 0u8)
     let _ = sh.font(FACE_CODE, code_reg, 0u8)
     let _ = sh.font(FACE_CODE_BOLD, code_bold, 3u8)
     let _ = sh.font(FACE_CODE_ITALIC, code_italic, 0u8)
@@ -136,17 +140,27 @@ priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, Option<u64>) needs 
     (dir_override, files, open_config, start_line)
 }
 
-priv fn update_window_title(sh: ui.Window, ed: Editor) needs { ui.WindowHost } {
-    let fname = match editor_active_buffer_idx(ed) {
+priv fn window_title_base(ed: Editor) -> str {
+    match editor_active_buffer_idx(ed) {
         .Some(bi) => {
             let n = buffer_display_name(ed.buffers[bi], ed.cwd)
             if ed.buffers[bi].dirty { "${n} [+]" } else { n }
         }
-        .None => match editor_active_image_idx(ed) {
-            .Some(ii) => std.path.file_name(ed.images[ii].path) catch { std.NotFound { .. } => ed.images[ii].path.clone() }
-            .None => "bim"
+        .None => match editor_active_preview_buffer_idx(ed) {
+            .Some(bi) => {
+                let n = buffer_display_name(ed.buffers[bi], ed.cwd)
+                if ed.buffers[bi].dirty { "${n} [+] [Preview]" } else { "${n} [Preview]" }
+            }
+            .None => match editor_active_image_idx(ed) {
+                .Some(ii) => std.path.file_name(ed.images[ii].path) catch { std.NotFound { .. } => ed.images[ii].path.clone() }
+                .None => "bim"
+            }
         }
     }
+}
+
+priv fn update_window_title(sh: ui.Window, ed: Editor) needs { ui.WindowHost } {
+    let fname = window_title_base(ed)
     let _ = sh.set_title("${fname} — bim")
 }
 
@@ -295,6 +309,7 @@ pub fn main() -> u8 {
         editor_ensure_wraps(mut ed)
         editor_ensure_highlights(mut ed)
         editor_ensure_search_matches(mut ed)
+        editor_ensure_md_previews_host(mut ed, metrics, sh)
         for ii in 0u64..ed.images.len() {
             sync_image_gpu(mut ed.images[ii], mut sh)
         }
@@ -577,6 +592,7 @@ pub fn main() -> u8 {
                     app.m.cell_h = updated.cell_h
                     app.m.chrome_h = updated.chrome_h
                     app.ed.fonts_dirty = false
+                    app.ed.font_rev += 1u64
                     dirty = true
                 }
 
@@ -702,17 +718,12 @@ pub fn main() -> u8 {
                     editor_ensure_wraps(mut app.ed)
                     editor_ensure_highlights(mut app.ed)
                     editor_ensure_search_matches(mut app.ed)
-                    scene.invalidate()
-                    let title_now = match editor_active_buffer_idx(app.ed) {
-                        .Some(bi) => {
-                            let n = buffer_display_name(app.ed.buffers[bi], app.ed.cwd)
-                            if app.ed.buffers[bi].dirty { "${n} [+]" } else { n }
-                        }
-                        .None => match editor_active_image_idx(app.ed) {
-                            .Some(ii) => std.path.file_name(app.ed.images[ii].path) catch { std.NotFound { .. } => app.ed.images[ii].path.clone() }
-                            .None => "bim"
-                        }
+                    editor_ensure_md_previews_host(mut app.ed, app.m, sh)
+                    for ii in 0u64..app.ed.images.len() {
+                        sync_image_gpu(mut app.ed.images[ii], mut sh)
                     }
+                    scene.invalidate()
+                    let title_now = window_title_base(app.ed)
                     if title_now != last_title {
                         last_title = title_now
                         update_window_title(sh, app.ed)

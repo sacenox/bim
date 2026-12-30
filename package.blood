@@ -15,5 +15,6 @@ Package {
         Dep { name: "image", source: .Blood }
         Dep { name: "svg", source: .Blood }
         Dep { name: "toml", source: .Blood }
+        Dep { name: "md", source: .Blood }
     ]
 }

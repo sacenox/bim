@@ -103,6 +103,11 @@ pub fn update_split_geometry(mut ed: Editor, m: Metrics) {
         let text_w = if sw > gutter_px + m.cell_w * 8.0 { sw - gutter_px } else { m.cell_w * 8.0 }
         ed.splits[i].last_cols = (text_w / m.cell_w).to_u64()
         ed.splits[i].last_rows = rows_clamped
+        ed.splits[i].last_pane_w = sw
+        ed.splits[i].preview_view_h = full_body_h
+        if ed.splits[i].content is SplitContent.MarkdownPreview { .. } {
+            clamp_preview_scroll(mut ed.splits[i])
+        }
     }
     let prompt_h: f32 = if ed.tree.prompt_kind != TreePromptKind.None { 32.0 } else { 0.0 }
     let list_h = if full_body_h > 48.0 + prompt_h { full_body_h - 48.0 - prompt_h } else { 40.0 }
@@ -133,9 +138,12 @@ priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
     let root_name = std.path.file_name(ed.tree.root) catch { std.NotFound { .. } => ed.tree.root.clone() }
     let norm_active = match editor_active_buffer_idx(ed) {
         .Some(bi) => ed.buffers[bi].norm_path.clone()
-        .None => match editor_active_image_idx(ed) {
-            .Some(ii) => std.path.normalize(ed.images[ii].path)
-            .None => ""
+        .None => match editor_active_preview_buffer_idx(ed) {
+            .Some(bi) => ed.buffers[bi].norm_path.clone()
+            .None => match editor_active_image_idx(ed) {
+                .Some(ii) => std.path.normalize(ed.images[ii].path)
+                .None => ""
+            }
         }
     }
 
@@ -1008,6 +1016,15 @@ priv fn scroll_pct_label(ed: Editor) -> str {
         let pct = ((cur_line + 1u64) * 100u64) / total
         return "${pct}%"
     }
+    if editor_active_preview_buffer_idx(ed).is_some() {
+        let sp = ed.splits[ed.active_split]
+        let max_y = preview_max_scroll_y(sp)
+        if max_y <= 0.5 { return "All" }
+        if sp.preview_scroll_y <= 0.5 { return "Top" }
+        if sp.preview_scroll_y + 0.5 >= max_y { return "Bot" }
+        let pct = ((sp.preview_scroll_y * 100.0) / max_y).to_u64()
+        return "${pct}%"
+    }
     if editor_active_image_idx(ed) is .Some(ii) {
         let pct = (ed.images[ii].zoom * 100.0).to_u64()
         return "${pct}%"
@@ -1067,30 +1084,48 @@ priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
     let sep_st = v.style(ui.Style { bg: .Some(t.line) })
     v.rect("status_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
 
+    let preview_bi = editor_active_preview_buffer_idx(ed)
     let fname = match editor_active_buffer_idx(ed) {
         .Some(bi) => buffer_display_name(ed.buffers[bi], ed.cwd)
-        .None => match editor_active_image_idx(ed) {
-            .Some(ii) => {
-                let rel = std.path.relative(ed.cwd, ed.images[ii].path)
-                if !rel.is_empty() && !rel.starts_with("..") { rel } else { ed.images[ii].path.clone() }
+        .None => match preview_bi {
+            .Some(bi) => buffer_display_name(ed.buffers[bi], ed.cwd)
+            .None => match editor_active_image_idx(ed) {
+                .Some(ii) => {
+                    let rel = std.path.relative(ed.cwd, ed.images[ii].path)
+                    if !rel.is_empty() && !rel.starts_with("..") { rel } else { ed.images[ii].path.clone() }
+                }
+                .None => "[No Name]"
             }
-            .None => "[No Name]"
         }
     }
     let is_dirty = match editor_active_buffer_idx(ed) {
         .Some(bi) => ed.buffers[bi].dirty
-        .None => false
+        .None => match preview_bi {
+            .Some(bi) => ed.buffers[bi].dirty
+            .None => false
+        }
     }
     let git_counts = match editor_active_buffer_idx(ed) {
         .Some(bi) => ed.buffers[bi].git_counts
-        .None => GitCounts {}
+        .None => match preview_bi {
+            .Some(bi) => ed.buffers[bi].git_counts
+            .None => GitCounts {}
+        }
     }
     let ft = match editor_active_buffer_idx(ed) {
         .Some(bi) => ed.buffers[bi].filetype.clone()
-        .None => match editor_active_image_idx(ed) {
-            .Some(ii) => lower_ascii(ed.images[ii].format_label.clone())
-            .None => "plain"
+        .None => match preview_bi {
+            .Some(_) => "markdown · preview"
+            .None => match editor_active_image_idx(ed) {
+                .Some(ii) => lower_ascii(ed.images[ii].format_label.clone())
+                .None => "plain"
+            }
         }
+    }
+    let st_mode_text = if ed.mode == Mode.Normal && preview_bi.is_some() {
+        "PREVIEW"
+    } else {
+        mode_label(ed.mode)
     }
     let lines_lbl = line_count_label(ed)
     let pct_lbl = scroll_pct_label(ed)
@@ -1098,7 +1133,7 @@ priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
 
     v.row("statusline", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
         v.row("st_left", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 14.0 }) { mut v =>
-            v.text("st_mode", mode_label(ed.mode), mode_st)
+            v.text("st_mode", st_mode_text, mode_st)
             v.row("st_file", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
                 v.text("st_fname", fname, file_st)
                 if is_dirty {
@@ -1761,6 +1796,9 @@ pub fn draw_bim(app: AppView, mut v: ui.View<Msg>) {
                                 if image_idx < ed.images.len() {
                                     draw_image_split(ed, si, ed.images[image_idx], sw, body_h, mut v)
                                 }
+                            }
+                            .MarkdownPreview { source_buffer_id } => {
+                                draw_markdown_preview_split(ed, m, si, source_buffer_id, sw, body_h, mut v)
                             }
                         }
                     }

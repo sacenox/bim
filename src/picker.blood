@@ -41,6 +41,7 @@ pub struct PickerItem {
     pub path: str,
     pub line: u64 = 0u64,
     pub buffer_id: Option<BufferId> = .None,
+    pub is_preview: bool = false,
     pub score: i64 = 0,
     pub positions: Vec<u64> = [],
 }
@@ -417,4 +418,47 @@ pub fn picker_update_buffers(mut p: PickerState, buffers: [Buffer], cwd: str) {
     p.items = out
     p.selected = 0u64
     p.scroll = 0u64
+}
+
+pub fn picker_append_previews(mut p: PickerState, buffers: [Buffer], splits: [Split], cwd: str) {
+    let seen: Set<BufferId> = Set.new()
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let added = false
+    for si in 0u64..splits.len() {
+        let SplitContent.MarkdownPreview { source_buffer_id } = splits[si].content else { continue }
+        if !seen.insert(source_buffer_id) { continue }
+        for bi in 0u64..buffers.len() {
+            if buffers[bi].id == source_buffer_id {
+                let base = buffer_display_name(buffers[bi], cwd)
+                let label = "${base} [Preview]"
+                let path = buffers[bi].path.clone().unwrap_or("")
+                if p.query.is_empty() {
+                    p.items.push(PickerItem {
+                        label,
+                        detail: "markdown preview",
+                        path,
+                        buffer_id: .Some(source_buffer_id),
+                        is_preview: true,
+                        score: 0,
+                    })
+                    added = true
+                } else if matcher.match_indices(p.query, label) is .Some(m) {
+                    p.items.push(PickerItem {
+                        label,
+                        detail: "markdown preview",
+                        path,
+                        buffer_id: .Some(source_buffer_id),
+                        is_preview: true,
+                        score: m.score,
+                        positions: m.positions,
+                    })
+                    added = true
+                }
+                break
+            }
+        }
+    }
+    if added && !p.query.is_empty() {
+        p.items.sort_by(cmp_picker_item_desc)
+    }
 }

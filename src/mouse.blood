@@ -29,6 +29,7 @@ pub enum PointerZone {
     Divider { pub id: DividerId },
     SplitText { pub idx: u64, pub in_gutter: bool },
     SplitImage { pub idx: u64 },
+    SplitPreview { pub idx: u64 },
 }
 
 @derive(Copy, Eq, Show)
@@ -174,6 +175,9 @@ pub fn hit_test_zone(ed: Editor, m: Metrics, x: f32, y: f32) -> PointerZone {
                 .Image { .. } => {
                     return .SplitImage { idx: i }
                 }
+                .MarkdownPreview { .. } => {
+                    return .SplitPreview { idx: i }
+                }
             }
         }
     }
@@ -181,6 +185,7 @@ pub fn hit_test_zone(ed: Editor, m: Metrics, x: f32, y: f32) -> PointerZone {
         match ed.splits[0u64].content {
             .Text { .. } => .SplitText { idx: 0u64, in_gutter: true }
             .Image { .. } => .SplitImage { idx: 0u64 }
+            .MarkdownPreview { .. } => .SplitPreview { idx: 0u64 }
         }
     } else {
         .StatusBar
@@ -205,7 +210,7 @@ pub fn pointer_cursor_for(ed: Editor, m: Metrics, ms: MouseState) -> ui.PointerC
                 .Default
             }
         }
-        .Overlay | .SplitImage { .. } => .Default
+        .Overlay | .SplitImage { .. } | .SplitPreview { .. } => .Default
     }
 }
 
@@ -213,7 +218,7 @@ priv fn split_buffer_idx(ed: Editor, split_idx: u64) -> Option<u64> {
     if split_idx >= ed.splits.len() { return .None }
     match ed.splits[split_idx].content {
         .Text { buffer_id } => editor_find_buffer_idx(ed, buffer_id)
-        .Image { .. } => .None
+        .Image { .. } | .MarkdownPreview { .. } => .None
     }
 }
 
@@ -458,7 +463,7 @@ pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.But
             }
             return .Handled
         }
-        .SplitImage { idx } => {
+        .SplitImage { idx } | .SplitPreview { idx } => {
             ms.drag = .None
             if ed.mode == Mode.Command || ed.mode == Mode.Search { return .Handled }
             if button == ui.Button.Left {
@@ -806,6 +811,17 @@ pub fn mouse_wheel(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f3
     ms.x = x
     ms.y = y
     if dy == 0.0 { return false }
+    if ed.focus != Focus.Picker && ed.focus != Focus.Config {
+        if hit_test_zone(ed, m, x, y) is PointerZone.SplitPreview { idx } {
+            let delta = if precise {
+                dy
+            } else {
+                let lh = if m.cell_h > 4.0 { m.cell_h } else { 20.0 }
+                if dy > 0.0 { lh * 3.0 } else { 0.0 - lh * 3.0 }
+            }
+            return scroll_preview_split(mut ed, idx, delta)
+        }
+    }
     let step: i64 = if precise {
         let unit = if m.cell_h > 4.0 { m.cell_h * 0.5 } else { 10.0 }
         ms.scroll_accum_y += dy / unit

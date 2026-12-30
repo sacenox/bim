@@ -314,3 +314,5 @@ pub const FACE_CHROME_MED: u8 = 17u8
 pub const FACE_CODE: u8 = 18u8
 pub const FACE_CODE_BOLD: u8 = 19u8
 pub const FACE_CODE_ITALIC: u8 = 20u8
+pub const FACE_CHROME_BOLD: u8 = 21u8
+pub const FACE_CHROME_ITALIC: u8 = 22u8

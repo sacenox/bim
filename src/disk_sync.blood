@@ -309,7 +309,11 @@ pub fn sync_image_from_disk(mut ed: Editor, ii: u64, force_read: bool) -> DiskSy
 }
 
 pub fn editor_reload_active(mut ed: Editor, force: bool) -> bool needs { std.sys.Fs } {
-    if editor_active_buffer_idx(ed) is .Some(bi) {
+    let target_bi: Option<u64> = match editor_active_buffer_idx(ed) {
+        .Some(bi) => .Some(bi)
+        .None => editor_active_preview_buffer_idx(ed)
+    }
+    if target_bi is .Some(bi) {
         let .Some(path) = ed.buffers[bi].path.clone() else {
             editor_set_status(mut ed, "No file name", true)
             return false
@@ -490,6 +494,7 @@ pub fn editor_sync_open_files(mut ed: Editor, hinted_paths: [str], force_all: bo
     }
     if report.any_changed && ed.focus == Focus.Picker && ed.picker.kind == PickerKind.OpenBuffers {
         picker_update_buffers(mut ed.picker, ed.buffers.view_of(), ed.cwd)
+        picker_append_previews(mut ed.picker, ed.buffers.view_of(), ed.splits.view_of(), ed.cwd)
     }
     report
 }

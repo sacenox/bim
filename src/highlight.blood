@@ -973,6 +973,51 @@ priv fn highlight_syntax_viewport(
     entry.revision = b.revision
 }
 
+pub fn highlight_code_block_lines(lang: str, lines: [str]) -> Vec<Vec<HighlightSpan>> {
+    let norm = lower_ascii(lang.trim())
+    let out: Vec<Vec<HighlightSpan>> = Vec.with_capacity<Vec<HighlightSpan>>(lines.len())
+    if norm == "go" {
+        for i in 0u64..lines.len() {
+            out.push(lex_go_or_zig_line(lines[i], false))
+        }
+        return out
+    }
+    if norm == "zig" {
+        for i in 0u64..lines.len() {
+            out.push(lex_go_or_zig_line(lines[i], true))
+        }
+        return out
+    }
+    if norm == "html" || norm == "xml" {
+        for i in 0u64..lines.len() {
+            out.push(lex_html_line(lines[i]))
+        }
+        return out
+    }
+    if norm == "css" {
+        for i in 0u64..lines.len() {
+            out.push(lex_css_line(lines[i]))
+        }
+        return out
+    }
+    if !norm.is_empty() && !(syntax.lang_from_name(norm) is syntax.Lang.Plain) {
+        let lexer = syntax.start(norm)
+        let raw: Vec<syntax.Span> = []
+        for i in 0u64..lines.len() {
+            out.push(step_syntax_line(mut lexer, lines[i], true, mut raw))
+        }
+        return out
+    }
+    for i in 0u64..lines.len() {
+        let sp: Vec<HighlightSpan> = []
+        if !lines[i].is_empty() {
+            sp.push(HighlightSpan { start: 0u64, end: lines[i].len(), role: .Plain })
+        }
+        out.push(sp)
+    }
+    out
+}
+
 pub fn highlight_viewport_into(
     mut b: Buffer,
     mut entry: HighlightCacheEntry,

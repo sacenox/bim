@@ -271,7 +271,10 @@ priv fn refresh_picker_query(mut ed: Editor) {
                 ed.picker.grep_job = .Queued
             }
         }
-        .OpenBuffers => picker_update_buffers(mut ed.picker, ed.buffers.view_of(), ed.cwd)
+        .OpenBuffers => {
+            picker_update_buffers(mut ed.picker, ed.buffers.view_of(), ed.cwd)
+            picker_append_previews(mut ed.picker, ed.buffers.view_of(), ed.splits.view_of(), ed.cwd)
+        }
     }
 }
 
@@ -570,6 +573,8 @@ priv fn handle_leader_key(mut ed: Editor, ch: u32) needs { std.sys.Fs } {
     } else if ch == 'h' {
         ed.search_highlight = false
         editor_set_status(mut ed, "", false)
+    } else if ch == 'P' {
+        editor_open_markdown_preview(mut ed)
     } else if ch == ',' {
         ed.focus = .Config
     }
@@ -1304,6 +1309,20 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
             }
             .Go => {
                 let count = take_count(mut ed)
+                if editor_active_preview_buffer_idx(ed).is_some() {
+                    let sp = ed.active_split
+                    let step = (ed.config.font_size.to_f32() * 1.56) * count.to_f32()
+                    if key is ui.KeyIn.Char { ch } {
+                        if ch == 'g' {
+                            ed.splits[sp].preview_scroll_y = 0.0
+                        } else if ch == 'j' {
+                            let _ = scroll_preview_split(mut ed, sp, step)
+                        } else if ch == 'k' {
+                            let _ = scroll_preview_split(mut ed, sp, 0.0 - step)
+                        }
+                    }
+                    return
+                }
                 if editor_active_buffer_idx(ed) is .Some(bi) {
                     if key is ui.KeyIn.Char { ch } {
                         if ch == 'g' {
@@ -1429,6 +1448,20 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
                 ed.pending = .Window
                 return
             }
+            if editor_active_preview_buffer_idx(ed).is_some() {
+                let sp = ed.active_split
+                let vh = if ed.splits[sp].preview_view_h > 80.0 { ed.splits[sp].preview_view_h } else { 400.0 }
+                if ch == 'd' {
+                    let _ = scroll_preview_split(mut ed, sp, vh * 0.5)
+                } else if ch == 'u' {
+                    let _ = scroll_preview_split(mut ed, sp, 0.0 - vh * 0.5)
+                } else if ch == 'f' {
+                    let _ = scroll_preview_split(mut ed, sp, vh * 0.9)
+                } else if ch == 'b' {
+                    let _ = scroll_preview_split(mut ed, sp, 0.0 - vh * 0.9)
+                }
+                return
+            }
             if editor_active_buffer_idx(ed) is .Some(bi) {
                 let sp = ed.active_split
                 let half = if ed.splits[sp].last_rows > 2u64 { ed.splits[sp].last_rows / 2u64 } else { 10u64 }
@@ -1453,6 +1486,13 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
         return
     }
     if key == ui.KeyIn.Space {
+        if editor_active_preview_buffer_idx(ed).is_some() {
+            let _ = take_count(mut ed)
+            let sp = ed.active_split
+            let vh = if ed.splits[sp].preview_view_h > 80.0 { ed.splits[sp].preview_view_h } else { 400.0 }
+            let _ = scroll_preview_split(mut ed, sp, vh * 0.5)
+            return
+        }
         if editor_active_buffer_idx(ed) is .Some(bi) {
             let count = take_count(mut ed)
             let sp = ed.active_split
@@ -1495,6 +1535,36 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
             if ed.count_buf > 9999u64 { ed.count_buf = 9999u64 }
             return
         }
+    }
+    if editor_active_preview_buffer_idx(ed).is_some() {
+        let count = take_count(mut ed)
+        let sp = ed.active_split
+        let line_step = ed.config.font_size.to_f32() * 1.56 * 2.0
+        let vh = if ed.splits[sp].preview_view_h > 80.0 { ed.splits[sp].preview_view_h } else { 400.0 }
+        match key {
+            .Down => { let _ = scroll_preview_split(mut ed, sp, line_step * count.to_f32()) }
+            .Up => { let _ = scroll_preview_split(mut ed, sp, 0.0 - line_step * count.to_f32()) }
+            .PageDown => { let _ = scroll_preview_split(mut ed, sp, vh * 0.85) }
+            .PageUp => { let _ = scroll_preview_split(mut ed, sp, 0.0 - vh * 0.85) }
+            .Home => { ed.splits[sp].preview_scroll_y = 0.0 }
+            .End => { ed.splits[sp].preview_scroll_y = preview_max_scroll_y(ed.splits[sp]) }
+            .Char { ch } => {
+                if ch == 'j' {
+                    let _ = scroll_preview_split(mut ed, sp, line_step * count.to_f32())
+                } else if ch == 'k' {
+                    let _ = scroll_preview_split(mut ed, sp, 0.0 - line_step * count.to_f32())
+                } else if ch == 'g' {
+                    ed.pending = .Go
+                    ed.count_buf = if count > 1u64 { count } else { 0u64 }
+                } else if ch == 'G' {
+                    ed.splits[sp].preview_scroll_y = preview_max_scroll_y(ed.splits[sp])
+                } else if ch == 'q' {
+                    editor_close_split_or_buffer(mut ed, false)
+                }
+            }
+            _ => ()
+        }
+        return
     }
     let .Some(bi) = editor_active_buffer_idx(ed) else { return }
     let count = take_count(mut ed)
