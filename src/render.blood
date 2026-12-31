@@ -48,6 +48,8 @@ priv fn pending_label(ed: Editor) -> str {
         .ReplaceChar => "r"
         .Indent => ">"
         .Dedent => "<"
+        .BracketNext => "]"
+        .BracketPrev => "["
     }
     if ed.count_buf > 0u64 {
         "${ed.count_buf}${base}"
@@ -969,6 +971,290 @@ pub fn row_search_match_cols_into(
     }
 }
 
+priv fn find_anchor_row_for_line(vrows: [VisualRow], target_line: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for vi in 0u64..vrows.len() {
+        if vrows[vi].line == target_line {
+            found = .Some(vi)
+        } else if vrows[vi].line > target_line {
+            break
+        }
+    }
+    found
+}
+
+priv fn compute_inline_hunk_overlay_y(
+    vrows: [VisualRow],
+    hunk: AiDiffHunk,
+    lh: f32,
+    pane_h: f32,
+    overlay_h: f32,
+) -> f32 {
+    let end_line = if hunk.new_line_count > 0u64 {
+        hunk.new_start_line + hunk.new_line_count - 1u64
+    } else {
+        hunk.new_start_line
+    }
+    let anchor_vi = match find_anchor_row_for_line(vrows, end_line) {
+        .Some(vi) => vi + 1u64
+        .None => match find_anchor_row_for_line(vrows, hunk.new_start_line) {
+            .Some(vi) => vi + 1u64
+            .None => 1u64
+        }
+    }
+    let raw_y = TEXT_PAD_TOP + anchor_vi.to_f32() * lh + 3.0
+    let max_y = if pane_h > overlay_h + 8.0 { pane_h - overlay_h - 8.0 } else { TEXT_PAD_TOP }
+    if raw_y > max_y { max_y } else { raw_y }
+}
+
+priv fn inline_hunk_overlay_height(hunk: AiDiffHunk, lh: f32) -> f32 {
+    let del_show = if hunk.old_lines.len() > 6u64 { 6u64 } else { hunk.old_lines.len() }
+    let del_h = if del_show > 0u64 { del_show.to_f32() * lh + 6.0 } else { 0.0 }
+    del_h + 32.0
+}
+
+pub fn point_in_inline_hunk_bar(ed: Editor, m: Metrics, split_idx: u64, bi: u64, x: f32, y: f32) -> bool {
+    let .Some(ri) = editor_find_ai_review_idx(ed, ed.buffers[bi].id) else { return false }
+    if ed.ai_reviews[ri].hunks.is_empty() { return false }
+    let bounds = split_x_bounds(ed, m)
+    if split_idx >= bounds.len() { return false }
+    let (sx, sw) = bounds[split_idx]
+    let local_x = x - sx
+    if local_x < 40.0 || local_x > sw - 12.0 { return false }
+    let cur_line = ed.splits[split_idx].cursor.line
+    let .Some(hi) = ai_find_active_hunk_idx(ed.ai_reviews[ri].hunks.view_of(), cur_line) else { return false }
+    let hunk = ed.ai_reviews[ri].hunks[hi].clone()
+    let sid = ed.splits[split_idx].id
+    let sp_cols = ed.splits[split_idx].last_cols
+    let avail_cols = if sp_cols < 8u64 { 80u64 } else { sp_cols }
+    let vis_rows = if ed.splits[split_idx].last_rows < 1u64 { 30u64 } else { ed.splits[split_idx].last_rows + 2u64 }
+    let body_h = workspace_body_h(ed, m)
+    let ov_h = inline_hunk_overlay_height(hunk, m.cell_h)
+    let top_y = match editor_find_wrap_cache_idx(
+        ed, sid, ed.buffers[bi].id, ed.buffers[bi].revision,
+        ed.splits[split_idx].scroll, avail_cols, vis_rows, ed.config.soft_wrap,
+    ) {
+        .Some(wc) => compute_inline_hunk_overlay_y(ed.wrap_cache[wc].rows.view_of(), hunk, m.cell_h, body_h, ov_h)
+        .None => TEXT_PAD_TOP + m.cell_h * 2.0
+    }
+    y >= top_y && y <= top_y + ov_h
+}
+
+priv fn draw_inline_prompt_card(
+    ed: Editor,
+    m: Metrics,
+    vrows: [VisualRow],
+    pane_w: f32,
+    pane_h: f32,
+    mut v: ui.View<Msg>,
+) {
+    let t = ed.theme
+    let ip = ed.inline_prompt.clone()
+    let pt = ed.config.chrome_font_size.to_f32()
+    let card_w = if pane_w > 560.0 { 500.0 } else if pane_w > 120.0 { pane_w - 64.0 } else { pane_w - 12.0 }
+    let anchor_vi = match find_anchor_row_for_line(vrows, ip.end_line) {
+        .Some(vi) => vi + 1u64
+        .None => 2u64
+    }
+    let est_h: f32 = 112.0
+    let raw_y = TEXT_PAD_TOP + anchor_vi.to_f32() * m.cell_h + 4.0
+    let max_y = if pane_h > est_h + 10.0 { pane_h - est_h - 10.0 } else { TEXT_PAD_TOP }
+    let top_y = if raw_y > max_y { max_y } else { raw_y }
+
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        border: .Some(t.accent),
+        border_w: 1.0,
+        radius: t.radius,
+        clip_children: true,
+    })
+    let head_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
+    let sep_st = v.style(ui.Style { bg: .Some(t.line) })
+    let body_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        pad: ui.Insets.xy(10.0, 8.0),
+    })
+    let foot_st = v.style(ui.Style {
+        bg: .Some(t.bg),
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
+    let scope_st = v.style(ui.Style { color: .Some(t.fg), font: ui.Font.sized(pt - 2.0, FACE_CODE) })
+    let muted_st = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(pt - 2.5, FACE_CODE) })
+    let faint_st = v.style(ui.Style { color: .Some(t.faint), font: ui.Font.sized(pt - 2.5, FACE_CODE) })
+    let input_st = v.style(ui.Style { color: .Some(t.fg), font: ui.Font.sized(pt - 1.5, FACE_CODE) })
+    let err_st = v.style(ui.Style { color: .Some(t.danger), font: ui.Font.sized(pt - 2.5, FACE_CODE) })
+    let act_st = v.style(ui.Style { color: .Some(t.accent), font: ui.Font.sized(pt - 2.5, FACE_CODE) })
+
+    v.col("inline_prompt_wrap", ui.Box {
+        w: .Fixed { pt: pane_w },
+        h: .Fill,
+        pad: ui.Insets { left: 46.0, top: top_y, right: 16.0, bottom: 0.0 },
+    }) { mut v =>
+        v.col("inline_prompt_card", ui.Box { w: .Fixed { pt: card_w }, h: .Hug, style: card_st }) { mut v =>
+            v.on_click(Msg.Noop)
+            v.row("ip_head", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, justify: .SpaceBetween, style: head_st }) { mut v =>
+                v.text("ip_scope", "Inline edit · L${ip.start_line + 1u64}-L${ip.end_line + 1u64}", scope_st)
+                v.text("ip_ctx", if ip.running { "streaming..." } else { "read-only context" }, if ip.running { act_st } else { muted_st })
+            }
+            v.rect("ip_s1", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
+            v.col("ip_body", ui.Box { h: .Hug, gap: 4.0, style: body_st }) { mut v =>
+                if ip.running {
+                    let chars = ip.streamed_text.len()
+                    let status = if chars > 0u64 {
+                        "Generating replacement (${chars} bytes)..."
+                    } else {
+                        "Waiting for ${ip.agent_label}..."
+                    }
+                    v.text("ip_run", status, muted_st)
+                } else if ip.input.is_empty() {
+                    v.text("ip_ph", "Describe edit for selected lines..._", faint_st)
+                } else {
+                    let lines = split_inline_lines("${ip.input}_")
+                    let max_l = if lines.len() > 4u64 { 4u64 } else { lines.len() }
+                    for li in 0u64..max_l {
+                        v.text("ip_l_${li}", lines[li], input_st)
+                    }
+                }
+                if !ip.error_msg.is_empty() {
+                    v.text("ip_err", ip.error_msg, err_st)
+                }
+            }
+            v.rect("ip_s2", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
+            v.row("ip_foot", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, justify: .SpaceBetween, style: foot_st }) { mut v =>
+                v.text("ip_hint", if ip.running { "Esc cancel" } else { "Shift+Enter run · Enter newline · Esc cancel" }, faint_st)
+                v.text("ip_ag", ip.agent_label, muted_st)
+            }
+        }
+    }
+}
+
+priv fn draw_inline_hunk_review_overlay(
+    ed: Editor,
+    m: Metrics,
+    split_idx: u64,
+    bi: u64,
+    ri: u64,
+    vrows: [VisualRow],
+    pane_w: f32,
+    pane_h: f32,
+    mut v: ui.View<Msg>,
+) {
+    let t = ed.theme
+    let rev = ed.ai_reviews[ri].clone()
+    if rev.hunks.is_empty() { return }
+    let cur_line = ed.splits[split_idx].cursor.line
+    let .Some(hi) = ai_find_active_hunk_idx(rev.hunks.view_of(), cur_line) else { return }
+    let hunk = rev.hunks[hi].clone()
+    let pt = ed.config.chrome_font_size.to_f32()
+    let code_pt = ed.config.code_font_size.to_f32()
+    let ov_h = inline_hunk_overlay_height(hunk, m.cell_h)
+    let top_y = compute_inline_hunk_overlay_y(vrows, hunk, m.cell_h, pane_h, ov_h)
+    let bar_w = if pane_w > 70.0 { pane_w - 60.0 } else { pane_w - 8.0 }
+
+    let wrap_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        border: .Some(t.line),
+        border_w: 1.0,
+        radius: t.radius,
+        clip_children: true,
+    })
+    let del_row_st = v.style(ui.Style {
+        bg: .Some(t.diff_del_bg),
+        pad: ui.Insets.xy(8.0, 0.0),
+    })
+    let del_bar_st = v.style(ui.Style { bg: .Some(t.git_del), radius: 1.0 })
+    let del_txt_st = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(code_pt - 1.0, FACE_CODE) })
+    let del_sgn_st = v.style(ui.Style { color: .Some(t.git_del), font: ui.Font.sized(code_pt - 1.0, FACE_CODE) })
+    let sep_st = v.style(ui.Style { bg: .Some(t.line) })
+    let dot_st = v.style(ui.Style { bg: .Some(t.git_add), radius: 3.0 })
+    let meta_st = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(pt - 2.0, FACE_CODE) })
+    let add_st = v.style(ui.Style { color: .Some(t.git_add), font: ui.Font.sized(pt - 2.0, FACE_CODE) })
+    let del_cnt_st = v.style(ui.Style { color: .Some(t.git_del), font: ui.Font.sized(pt - 2.0, FACE_CODE) })
+    let chip_prim = v.style(ui.Style {
+        bg: .Some(t.bg),
+        hover_bg: .Some(t.selection),
+        border: .Some(t.accent),
+        border_w: 1.0,
+        radius: 3.0,
+        pad: ui.Insets.xy(7.0, 2.0),
+    })
+    let chip_norm = v.style(ui.Style {
+        bg: .Some(t.bg),
+        hover_bg: .Some(t.selection),
+        border: .Some(t.line),
+        border_w: 1.0,
+        radius: 3.0,
+        pad: ui.Insets.xy(7.0, 2.0),
+    })
+    let k_acc = v.style(ui.Style { color: .Some(t.accent), font: ui.Font.sized(pt - 2.5, FACE_CODE) })
+    let k_mut = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(pt - 2.5, FACE_CODE) })
+    let l_fg = v.style(ui.Style { color: .Some(t.fg), font: ui.Font.sized(pt - 2.5, FACE_CODE) })
+    let l_dng = v.style(ui.Style { color: .Some(t.danger), font: ui.Font.sized(pt - 2.5, FACE_CODE) })
+
+    let bid = ed.buffers[bi].id
+    v.col("ai_hunk_wrap", ui.Box {
+        w: .Fixed { pt: pane_w },
+        h: .Fill,
+        pad: ui.Insets { left: 46.0, top: top_y, right: 14.0, bottom: 0.0 },
+    }) { mut v =>
+        v.col("ai_hunk_card", ui.Box { w: .Fixed { pt: bar_w }, h: .Hug, style: wrap_st }) { mut v =>
+            v.on_click(Msg.Noop)
+            if !hunk.old_lines.is_empty() {
+                let show_n = if hunk.old_lines.len() > 6u64 { 6u64 } else { hunk.old_lines.len() }
+                v.col("ai_del_lines", ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+                    for di in 0u64..show_n {
+                        v.row_ix(di, ui.Box { h: .Fixed { pt: m.cell_h }, align: .Center, gap: 8.0, style: del_row_st }) { mut v =>
+                            v.rect("db", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: m.cell_h - 4.0 }, style: del_bar_st })
+                            v.text("ds", "-", del_sgn_st)
+                            v.text("dt", hunk.old_lines[di], del_txt_st)
+                        }
+                    }
+                }
+                v.rect("ai_h_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
+            }
+            v.row("ai_h_bar", ui.Box {
+                h: .Fixed { pt: 30.0 },
+                align: .Center,
+                justify: .SpaceBetween,
+                pad: ui.Insets.xy(10.0, 0.0),
+                gap: 8.0,
+            }) { mut v =>
+                v.row("ai_h_l", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    v.rect("ai_hd", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+                    v.text("ai_hn", "AI hunk ${hi + 1u64}/${rev.hunks.len()}", meta_st)
+                    v.text("ai_ha", "+${hunk.added_count}", add_st)
+                    v.text("ai_hr", "-${hunk.deleted_count}", del_cnt_st)
+                    if !rev.agent_label.is_empty() {
+                        v.text("ai_hag", "· ${rev.agent_label}", meta_st)
+                    }
+                }
+                v.row("ai_h_acts", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.row("ai_act_y", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0, style: chip_prim }) { mut v =>
+                        v.on_click(Msg.AiAcceptHunk { buffer_id: bid, hunk_idx: hi })
+                        v.text("ayk", "y", k_acc)
+                        v.text("ayl", "Accept", l_fg)
+                    }
+                    v.row("ai_act_n", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0, style: chip_norm }) { mut v =>
+                        v.on_click(Msg.AiRejectHunk { buffer_id: bid, hunk_idx: hi })
+                        v.text("ank", "n", k_mut)
+                        v.text("anl", "Reject", l_dng)
+                    }
+                    if rev.is_visual_edit || !rev.source_prompt.is_empty() {
+                        v.row("ai_act_r", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0, style: chip_norm }) { mut v =>
+                            v.on_click(Msg.AiRetryInline { buffer_id: bid })
+                            v.text("ark", "r", k_mut)
+                            v.text("arl", "Retry", l_fg)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn paint_text_rows_with_matches(
     ed: Editor,
     m: Metrics,
@@ -1008,17 +1294,33 @@ priv fn paint_text_rows_with_matches(
     let row_matches: Vec<(u64, u64)> = []
     let match_cursor = 0u64
     let scratch = std.bytes.Bytes.new()
+    let ai_rev_idx = editor_find_ai_review_idx(ed, ed.buffers[bi].id)
     v.stack_ix(split_idx, ui.Box { w: .Fixed { pt: pane_w }, h: .Fill, style: pane_st }) { mut v =>
         for vi in 0u64..end_vr {
             let r = vrows[vi]
             let y = pad_top + vi.to_f32() * lh
-            if is_active && r.line == cursor.line {
+            let is_ai_added = match ai_rev_idx {
+                .Some(ri) => ai_line_is_in_added_hunk(ed.ai_reviews[ri].hunks.view_of(), r.line)
+                .None => false
+            }
+            if is_ai_added {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(0.0, y, pane_w, lh),
+                    fill: t.diff_add_bg,
+                })
+            } else if is_active && r.line == cursor.line {
                 let _ = v.paint_rect(ui.PaintRect {
                     at: ui.Rect.new(0.0, y, pane_w, lh),
                     fill: t.current_line,
                 })
             }
-            if r.is_first && r.line < ed.buffers[bi].git_marks.len() {
+            if r.is_first && is_ai_added {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(git_x, y + 2.0, git_w, lh - 4.0),
+                    fill: t.git_add,
+                    radius: 1.0,
+                })
+            } else if r.is_first && r.line < ed.buffers[bi].git_marks.len() {
                 match ed.buffers[bi].git_marks[r.line] {
                     .Added => {
                         let _ = v.paint_rect(ui.PaintRect {
@@ -1053,7 +1355,13 @@ priv fn paint_text_rows_with_matches(
                     cursor.line - r.line
                 }
                 let num_str = right_align_num(num_val, num_cols)
-                let num_color = if is_cur_line && is_active { t.accent } else { t.faint }
+                let num_color = if is_ai_added {
+                    t.git_add
+                } else if is_cur_line && is_active {
+                    t.accent
+                } else {
+                    t.faint
+                }
                 let _ = v.paint_text(num_str, ui.PaintText {
                     at: ui.Rect.new(num_x, y, num_cols.to_f32() * cw + 4.0, lh),
                     color: num_color,
@@ -1177,6 +1485,11 @@ priv fn paint_text_rows_with_matches(
                     }
                 }
             }
+        }
+        if ed.inline_prompt.active && ed.inline_prompt.split_idx == split_idx && ed.inline_prompt.buffer_id == ed.buffers[bi].id {
+            draw_inline_prompt_card(ed, m, vrows, pane_w, pane_h, mut v)
+        } else if ai_rev_idx is .Some(ri) {
+            draw_inline_hunk_review_overlay(ed, m, split_idx, bi, ri, vrows, pane_w, pane_h, mut v)
         }
     }
 }

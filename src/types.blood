@@ -298,6 +298,7 @@ pub enum Focus {
     Tree,
     Picker,
     Config,
+    InlinePrompt,
 }
 
 @derive(Copy, Eq, Show)
@@ -365,6 +366,8 @@ pub enum PendingOp {
     ReplaceChar,
     Indent,
     Dedent,
+    BracketNext,
+    BracketPrev,
 }
 
 @derive(Copy, Eq, Show)
@@ -413,6 +416,11 @@ pub enum Msg {
     ConfigAcpCycleInline { pub delta: i64 },
     ConfigAcpSetPermission { pub mode: AcpPermissionMode },
     ConfigAcpTestConnection,
+    AiAcceptHunk { pub buffer_id: BufferId, pub hunk_idx: u64 },
+    AiRejectHunk { pub buffer_id: BufferId, pub hunk_idx: u64 },
+    AiRetryInline { pub buffer_id: BufferId },
+    AiInlineSubmit,
+    AiInlineCancel,
     ToggleSidebar,
 }
 

@@ -318,3 +318,126 @@ test "acp worker auto-read allows read permissions and cancel aborts pending per
         assert(stop_reason_got == "cancelled")
     }
 }
+
+test "inline diff hunks accept, reject, jump, and undo cleanly" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ed = editor_new("/work", default_config())
+        let bi = 0u64
+        let bid = ed.buffers[bi].id
+        let orig = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\n"
+        ed.buffers[bi] = buffer_from_text(bid, .Some("/work/demo.blood"), orig)
+
+        let modified = "line 1\nLINE TWO\nline 3\nline 4\nLINE FIVE A\nLINE FIVE B\nline 6\n"
+        buffer_replace_all_text(mut ed.buffers[bi], modified, Pos {})
+        editor_set_ai_review(mut ed, bid, AiReviewMeta {
+            baseline_text: orig.clone(),
+            agent_label: "agy acp",
+            source_prompt: "uppercase two and five",
+            source_range: .Some((1u64, 4u64)),
+            is_visual_edit: true,
+        })
+
+        let ri = editor_find_ai_review_idx(ed, bid) ?? 99u64
+        assert(ri == 0u64)
+        assert(ed.ai_reviews[ri].hunks.len() == 2u64)
+        assert(ed.ai_reviews[ri].hunks[0u64].new_start_line == 1u64)
+        assert(ed.ai_reviews[ri].hunks[1u64].new_start_line == 4u64)
+
+        // ]c jumps to hunk 0 (line 1) then hunk 1 (line 4)
+        handle_key(mut ed, .Char { ch: ']' }, ui.Mods {}, .None)
+        handle_key(mut ed, .Char { ch: 'c' }, ui.Mods {}, .None)
+        assert(ed.splits[0u64].cursor.line == 1u64)
+
+        handle_key(mut ed, .Char { ch: ']' }, ui.Mods {}, .None)
+        handle_key(mut ed, .Char { ch: 'c' }, ui.Mods {}, .None)
+        assert(ed.splits[0u64].cursor.line == 4u64)
+
+        // Reject hunk 1 with 'n' restores "line 5" while keeping hunk 0 pending!
+        handle_key(mut ed, .Char { ch: 'n' }, ui.Mods {}, .None)
+        assert(buffer_to_text(ed.buffers[bi]) == "line 1\nLINE TWO\nline 3\nline 4\nline 5\nline 6\n")
+        assert(ed.ai_reviews.len() == 1u64)
+        assert(ed.ai_reviews[0u64].hunks.len() == 1u64)
+
+        // Accept remaining hunk 0 with 'y' clears review while keeping buffer edit
+        ed.splits[0u64].cursor = Pos { line: 1u64, col: 0u64 }
+        handle_key(mut ed, .Char { ch: 'y' }, ui.Mods {}, .None)
+        assert(ed.ai_reviews.is_empty())
+        assert(buffer_to_text(ed.buffers[bi]) == "line 1\nLINE TWO\nline 3\nline 4\nline 5\nline 6\n")
+
+        // Standard Vim 'u' undo still works after accept!
+        handle_key(mut ed, .Char { ch: 'u' }, ui.Mods {}, .None)
+        assert(buffer_to_text(ed.buffers[bi]) == modified)
+        handle_key(mut ed, .Char { ch: 'u' }, ui.Mods {}, .None)
+        assert(buffer_to_text(ed.buffers[bi]) == orig)
+    }
+}
+
+test "visual leader-a inline prompt submits, streams into diff hunks, and supports retry" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ed = editor_new("/work", default_config())
+        let bi = 0u64
+        let bid = ed.buffers[bi].id
+        ed.buffers[bi] = buffer_from_text(bid, .Some("/work/test.blood"), "fn a() {}\nlet x = 1\nlet y = 2\n")
+        ed.buffers[bi].dirty = true
+
+        // VisualLine select lines 1..2 and press <leader>a
+        ed.splits[0u64].cursor = Pos { line: 1u64, col: 0u64 }
+        handle_key(mut ed, .Char { ch: 'V' }, ui.Mods {}, .None)
+        handle_key(mut ed, .Char { ch: 'j' }, ui.Mods {}, .None)
+        handle_key(mut ed, .Space, ui.Mods {}, .None)
+        handle_key(mut ed, .Char { ch: 'a' }, ui.Mods {}, .None)
+        assert(ed.focus == Focus.InlinePrompt)
+        assert(ed.inline_prompt.active)
+        assert(ed.inline_prompt.start_line == 1u64)
+        assert(ed.inline_prompt.end_line == 2u64)
+
+        // Type instruction + Enter (newline) + Shift+Enter (submit)
+        ed.inline_prompt.input = "double values"
+        handle_key(mut ed, .Enter, ui.Mods {}, .None)
+        assert(ed.inline_prompt.input == "double values\n")
+        handle_key(mut ed, .Enter, ui.Mods { shift: true }, .None)
+        assert(ed.inline_prompt.running)
+        assert(ed.acp_outbox.len() == 1u64)
+
+        let sid = ed.inline_prompt.session_id ?? AcpSessionId { raw: 0u64 }
+        assert(sid.raw > 0u64)
+
+        // Agent requests fs/read_text_file -> editor serves LIVE UNSAVED buffer!
+        ed.acp_outbox.clear()
+        let _ = editor_handle_acp_event(mut ed, AcpWorkerEvent.FsReadReq {
+            session_id: sid,
+            rpc_id: .Int { v: 10 },
+            path: "/work/test.blood",
+            line: .Some(2u64),
+            limit: .Some(1u64),
+        })
+        assert(ed.acp_outbox.len() == 1u64)
+        let served_ok = match ed.acp_outbox[0u64] {
+            .FsReadResp { ok, content, .. } => ok && content == "let x = 1\n"
+            _ => false
+        }
+        assert(served_ok)
+
+        // Agent streams fenced code and finishes turn
+        let _ = editor_handle_acp_event(mut ed, AcpWorkerEvent.Update {
+            session_id: sid,
+            update: .AgentMessageChunk { text: "```blood\nlet x = 2\nlet y = 4\n```" },
+        })
+        let _ = editor_handle_acp_event(mut ed, AcpWorkerEvent.TurnDone {
+            session_id: sid,
+            stop_reason: "end_turn",
+        })
+        assert(ed.focus == Focus.Editor)
+        assert(!ed.inline_prompt.active)
+        assert(buffer_to_text(ed.buffers[bi]) == "fn a() {}\nlet x = 2\nlet y = 4\n")
+        assert(ed.ai_reviews.len() == 1u64)
+        assert(ed.ai_reviews[0u64].hunks.len() == 1u64)
+
+        // Press 'r' to retry: restores original buffer and reopens inline prompt with previous instruction!
+        handle_key(mut ed, .Char { ch: 'r' }, ui.Mods {}, .None)
+        assert(ed.focus == Focus.InlinePrompt)
+        assert(ed.inline_prompt.active)
+        assert(ed.inline_prompt.input.trim() == "double values")
+        assert(buffer_to_text(ed.buffers[bi]) == "fn a() {}\nlet x = 1\nlet y = 2\n")
+    }
+}

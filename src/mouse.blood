@@ -153,7 +153,7 @@ priv fn abs_f32(v: f32) -> f32 {
 }
 
 pub fn hit_test_zone(ed: Editor, m: Metrics, x: f32, y: f32) -> PointerZone {
-    if ed.focus == Focus.Picker || ed.focus == Focus.Config {
+    if ed.focus == Focus.Picker || ed.focus == Focus.Config || ed.focus == Focus.InlinePrompt {
         return .Overlay
     }
     let body_h = workspace_body_h(ed, m)
@@ -559,6 +559,11 @@ pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.But
                 return .Handled
             }
             let .Some(bi) = split_buffer_idx(ed, idx) else { return .Handled }
+            if button == ui.Button.Left && editor_find_ai_review_idx(ed, ed.buffers[bi].id).is_some() {
+                if point_in_inline_hunk_bar(ed, m, idx, bi, x, y) {
+                    return .ForwardToScene
+                }
+            }
             ed.pending = .None
             ed.count_buf = 0u64
             let was_insert = ed.mode == Mode.Insert

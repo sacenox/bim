@@ -1,0 +1,308 @@
+namespace bim
+
+@derive(Eq, Show)
+pub struct AiDiffHunk {
+    pub new_start_line: u64 = 0u64,
+    pub new_line_count: u64 = 0u64,
+    pub old_start_line: u64 = 0u64,
+    pub old_lines: Vec<str> = [],
+    pub added_count: u64 = 0u64,
+    pub deleted_count: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub struct BufferAiReview {
+    pub buffer_id: BufferId,
+    pub baseline_text: str = "",
+    pub agent_label: str = "",
+    pub source_prompt: str = "",
+    pub source_range: Option<(u64, u64)> = .None,
+    pub is_visual_edit: bool = false,
+    pub hunks: Vec<AiDiffHunk> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub enum InlineAiKind {
+    Complete,
+    VisualEdit,
+}
+
+@derive(Eq, Show)
+pub struct InlinePromptState {
+    pub active: bool = false,
+    pub kind: InlineAiKind = .VisualEdit,
+    pub buffer_id: BufferId = BufferId { raw: 0u64 },
+    pub split_idx: u64 = 0u64,
+    pub start_line: u64 = 0u64,
+    pub end_line: u64 = 0u64,
+    pub cursor_pos: Pos = Pos {},
+    pub input: str = "",
+    pub running: bool = false,
+    pub session_id: Option<AcpSessionId> = .None,
+    pub streamed_text: str = "",
+    pub agent_label: str = "",
+    pub error_msg: str = "",
+}
+
+priv fn split_text_lines_vec(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() { return out }
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        if bytes[i] == '\n' {
+            let line_end = if i > start && bytes[i - 1u64] == '\r' { i - 1u64 } else { i }
+            let s = ""
+            s.push(text[start..line_end])
+            out.push(s)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        let s = ""
+        s.push(text[start..n])
+        out.push(s)
+    }
+    out
+}
+
+priv fn join_lines_like(lines: [str], had_trailing_nl: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..lines.len() {
+        if i > 0u64 { b.push_byte('\n') }
+        b.push_str(lines[i])
+    }
+    if had_trailing_nl && !lines.is_empty() {
+        b.push_byte('\n')
+    }
+    match try b.to_str() {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+pub fn compute_ai_diff_hunks(baseline_text: str, current_text: str) -> Vec<AiDiffHunk> {
+    let out: Vec<AiDiffHunk> = []
+    if baseline_text == current_text { return out }
+    let a_bytes: [u8] = baseline_text
+    let b_bytes: [u8] = current_text
+    let edits = diff.diff_lines(a_bytes, b_bytes)
+    let a_lines = split_text_lines_vec(baseline_text)
+
+    let i = 0u64
+    while i < edits.len() {
+        let e = edits[i]
+        if e.op == diff.EditOp.Equal {
+            i += 1u64
+            continue
+        }
+        let old_start = e.a_start
+        let new_start = e.b_start
+        let del_lines: Vec<str> = []
+        let add_len = 0u64
+        let del_len = 0u64
+
+        if e.op == diff.EditOp.Delete {
+            del_len = e.a_len
+            for k in 0u64..e.a_len {
+                let li = e.a_start + k
+                if li < a_lines.len() {
+                    del_lines.push(a_lines[li].clone())
+                }
+            }
+            if i + 1u64 < edits.len() && edits[i + 1u64].op == diff.EditOp.Insert {
+                let ins = edits[i + 1u64]
+                new_start = ins.b_start
+                add_len = ins.b_len
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            // Insert only
+            add_len = e.b_len
+            i += 1u64
+        }
+
+        out.push(AiDiffHunk {
+            new_start_line: new_start,
+            new_line_count: add_len,
+            old_start_line: old_start,
+            old_lines: del_lines,
+            added_count: add_len,
+            deleted_count: del_len,
+        })
+    }
+    out
+}
+
+pub fn ai_hunk_totals(hunks: [AiDiffHunk]) -> (u64, u64) {
+    let added = 0u64
+    let deleted = 0u64
+    for i in 0u64..hunks.len() {
+        added += hunks[i].added_count
+        deleted += hunks[i].deleted_count
+    }
+    (added, deleted)
+}
+
+pub fn ai_find_hunk_for_line(hunks: [AiDiffHunk], line: u64) -> Option<u64> {
+    for i in 0u64..hunks.len() {
+        let h = hunks[i].clone()
+        let end = if h.new_line_count > 0u64 { h.new_start_line + h.new_line_count - 1u64 } else { h.new_start_line }
+        if line >= h.new_start_line && line <= end {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn ai_find_active_hunk_idx(hunks: [AiDiffHunk], cursor_line: u64) -> Option<u64> {
+    if hunks.is_empty() { return .None }
+    if ai_find_hunk_for_line(hunks, cursor_line) is .Some(hi) {
+        return .Some(hi)
+    }
+    let best = 0u64
+    let best_dist = 1_000_000_000u64
+    for i in 0u64..hunks.len() {
+        let st = hunks[i].new_start_line
+        let d = if cursor_line >= st { cursor_line - st } else { st - cursor_line }
+        if d < best_dist {
+            best_dist = d
+            best = i
+        }
+    }
+    .Some(best)
+}
+
+pub fn ai_line_is_in_added_hunk(hunks: [AiDiffHunk], line: u64) -> bool {
+    for i in 0u64..hunks.len() {
+        if hunks[i].new_line_count > 0u64
+            && line >= hunks[i].new_start_line
+            && line < hunks[i].new_start_line + hunks[i].new_line_count
+        {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ai_strip_code_fences(raw: str) -> str {
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("```") {
+        return raw.clone()
+    }
+    let first_nl = trimmed.find("\n") catch { std.NotFound { .. } => return raw.clone() }
+    let body = ""
+    body.push(trimmed[(first_nl + 1u64)..trimmed.len()])
+    if body.ends_with("```") {
+        let cut = body.len() - 3u64
+        let inner = ""
+        inner.push(body[0u64..cut])
+        if inner.ends_with("\n") {
+            let trimmed_nl = ""
+            trimmed_nl.push(inner[0u64..(inner.len() - 1u64)])
+            return trimmed_nl
+        }
+        return inner
+    }
+    body
+}
+
+pub fn ai_apply_hunk_accept_to_baseline(baseline_text: str, current_text: str, hunk: AiDiffHunk) -> str {
+    let base_nl = baseline_text.ends_with("\n") || current_text.ends_with("\n")
+    let a_lines = split_text_lines_vec(baseline_text)
+    let b_lines = split_text_lines_vec(current_text)
+    let out: Vec<str> = []
+
+    let old_start = if hunk.old_start_line <= a_lines.len() { hunk.old_start_line } else { a_lines.len() }
+    let old_end = if old_start + hunk.old_lines.len() <= a_lines.len() {
+        old_start + hunk.old_lines.len()
+    } else {
+        a_lines.len()
+    }
+    for i in 0u64..old_start {
+        out.push(a_lines[i].clone())
+    }
+    let new_end = if hunk.new_start_line + hunk.new_line_count <= b_lines.len() {
+        hunk.new_start_line + hunk.new_line_count
+    } else {
+        b_lines.len()
+    }
+    if hunk.new_start_line <= new_end {
+        for i in hunk.new_start_line..new_end {
+            out.push(b_lines[i].clone())
+        }
+    }
+    for i in old_end..a_lines.len() {
+        out.push(a_lines[i].clone())
+    }
+    join_lines_like(out.view_of(), base_nl)
+}
+
+pub fn ai_apply_hunk_reject_to_current(current_text: str, hunk: AiDiffHunk) -> str {
+    let cur_nl = current_text.ends_with("\n")
+    let b_lines = split_text_lines_vec(current_text)
+    let out: Vec<str> = []
+
+    let new_start = if hunk.new_start_line <= b_lines.len() { hunk.new_start_line } else { b_lines.len() }
+    let new_end = if new_start + hunk.new_line_count <= b_lines.len() {
+        new_start + hunk.new_line_count
+    } else {
+        b_lines.len()
+    }
+    for i in 0u64..new_start {
+        out.push(b_lines[i].clone())
+    }
+    for i in 0u64..hunk.old_lines.len() {
+        out.push(hunk.old_lines[i].clone())
+    }
+    for i in new_end..b_lines.len() {
+        out.push(b_lines[i].clone())
+    }
+    join_lines_like(out.view_of(), cur_nl)
+}
+
+pub fn ai_build_inline_complete_prompt(
+    rel_path: str,
+    filetype: str,
+    cursor: Pos,
+    buffer_text: str,
+) -> str {
+    let lines = split_text_lines_vec(buffer_text)
+    let lo = if cursor.line > 40u64 { cursor.line - 40u64 } else { 0u64 }
+    let hi = if cursor.line + 40u64 < lines.len() { cursor.line + 40u64 } else { lines.len() }
+    let ctx = std.bytes.Bytes.new()
+    for i in lo..hi {
+        ctx.push_u64(i + 1u64)
+        ctx.push_str(": ")
+        ctx.push_str(lines[i])
+        ctx.push_byte('\n')
+    }
+    let ctx_str = match try ctx.to_str() {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    "You are performing a fast inline cursor completion inside the bim editor.\nFile: ${rel_path} (${filetype})\nCursor: line ${cursor.line + 1u64}, column ${cursor.col + 1u64}\nReturn ONLY the exact text to insert at the cursor. Do NOT wrap your response in markdown code fences, and do NOT include any explanation or surrounding lines.\n\nContext:\n${ctx_str}"
+}
+
+pub fn ai_build_inline_edit_prompt(
+    rel_path: str,
+    filetype: str,
+    start_line: u64,
+    end_line: u64,
+    selected_text: str,
+    instruction: str,
+) -> str {
+    "You are performing a fast inline visual edit inside the bim editor.\nFile: ${rel_path} (${filetype})\nSelected lines: L${start_line + 1u64}-L${end_line + 1u64}\nInstruction: ${instruction}\n\nReturn ONLY the exact replacement lines for L${start_line + 1u64}-L${end_line + 1u64}. Do NOT include markdown code fences, line numbers, or any commentary.\n\nCurrent selected lines:\n${selected_text}"
+}
+
+pub fn buffer_replace_all_text(mut b: Buffer, next_text: str, cursor: Pos) needs { std.sys.Fs } {
+    store_finish_indexing(mut b.store)
+    push_undo(mut b, cursor)
+    let raw = std.bytes.of_str(next_text)
+    buffer_splice_bytes(mut b, 0u64, b.store.total_bytes, raw.view_of(), 0u64)
+}

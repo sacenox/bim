@@ -495,7 +495,7 @@ priv fn handle_picker_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
     }
 }
 
-priv fn handle_tree_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs } {
+priv fn handle_tree_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Env, std.sys.Fs } {
     if ed.tree.prompt_kind != TreePromptKind.None {
         if is_paste_shortcut(key, mods) {
             if paste_single_line(ed) is .Some(txt) {
@@ -699,7 +699,7 @@ priv fn handle_tree_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { st
     }
 }
 
-priv fn handle_leader_key(mut ed: Editor, ch: u32) needs { std.sys.Fs } {
+priv fn handle_leader_key(mut ed: Editor, ch: u32) needs { std.sys.Env, std.sys.Fs } {
     if ch == 'e' {
         if !ed.tree.visible {
             ed.tree.visible = true
@@ -740,6 +740,8 @@ priv fn handle_leader_key(mut ed: Editor, ch: u32) needs { std.sys.Fs } {
         editor_set_status(mut ed, "", false)
     } else if ch == 'P' {
         editor_open_markdown_preview(mut ed)
+    } else if ch == 'a' {
+        editor_inline_start_complete(mut ed)
     } else if ch == ',' {
         ed.focus = .Config
     }
@@ -1293,13 +1295,74 @@ priv fn exit_visual_mode(mut ed: Editor) {
     }
 }
 
+priv fn handle_inline_prompt_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Env, std.sys.Fs } {
+    if is_paste_shortcut(key, mods) {
+        if editor_paste_payload(ed, true) is .Some(payload) {
+            ed.inline_prompt.input.push(payload.text)
+            ed.inline_prompt.error_msg = ""
+        }
+        return
+    }
+    if key == ui.KeyIn.Escape || ((mods.ctrl || mods.cmd) && key_is_char(key, 'c')) {
+        editor_inline_cancel(mut ed)
+        return
+    }
+    if ed.inline_prompt.running {
+        return
+    }
+    if key == ui.KeyIn.Enter {
+        if mods.shift || mods.ctrl || mods.cmd {
+            editor_inline_submit(mut ed)
+        } else {
+            ed.inline_prompt.input.push("\n")
+            ed.inline_prompt.error_msg = ""
+        }
+        return
+    }
+    if mods.ctrl || mods.cmd { return }
+    match key {
+        .Backspace => {
+            ed.inline_prompt.input = pop_last_char(ed.inline_prompt.input)
+            ed.inline_prompt.error_msg = ""
+        }
+        .Space => {
+            ed.inline_prompt.input.push(" ")
+            ed.inline_prompt.error_msg = ""
+        }
+        .Tab => {
+            ed.inline_prompt.input.push("  ")
+            ed.inline_prompt.error_msg = ""
+        }
+        .Char { ch } => {
+            if ch >= 32u32 {
+                ed.inline_prompt.input.push(encode_char(ch))
+                ed.inline_prompt.error_msg = ""
+            }
+        }
+        _ => ()
+    }
+}
+
 priv fn handle_visual_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs } {
     let sp = ed.active_split
+    if ed.pending == PendingOp.Leader {
+        ed.pending = .None
+        if key is ui.KeyIn.Char { ch } {
+            if ch == 'a' {
+                editor_inline_open_prompt(mut ed)
+            }
+        }
+        return
+    }
     if ed.pending == PendingOp.Register {
         ed.pending = .None
         if key is ui.KeyIn.Char { ch } {
             if ch == '+' || ch == '*' || ch == '"' { return }
         }
+        return
+    }
+    if !mods.ctrl && !mods.cmd && !mods.opt && key_matches_leader(key, ed.config.leader_key) {
+        ed.pending = .Leader
         return
     }
     if is_copy_shortcut(key, mods) {
@@ -1455,7 +1518,7 @@ priv fn handle_visual_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods)
     let _ = apply_motion_normal(mut ed, bi, key, 1u64)
 }
 
-priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs } {
+priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Env, std.sys.Fs } {
     if ed.pending != PendingOp.None {
         let pend = ed.pending
         ed.pending = .None
@@ -1573,6 +1636,24 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
                     if ch == '+' || ch == '*' || ch == '"' { return }
                 }
                 ed.count_buf = 0u64
+                return
+            }
+            .BracketNext => {
+                ed.count_buf = 0u64
+                if key is ui.KeyIn.Char { ch } {
+                    if ch == 'c' {
+                        editor_ai_jump_hunk(mut ed, true)
+                    }
+                }
+                return
+            }
+            .BracketPrev => {
+                ed.count_buf = 0u64
+                if key is ui.KeyIn.Char { ch } {
+                    if ch == 'c' {
+                        editor_ai_jump_hunk(mut ed, false)
+                    }
+                }
                 return
             }
             .None => ()
@@ -1830,7 +1911,45 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
     }
     let sp = ed.active_split
     let cur = ed.splits[sp].cursor
+    let active_bid = ed.buffers[bi].id
+    let has_ai_review = editor_find_ai_review_idx(ed, active_bid)
     if key is ui.KeyIn.Char { ch } {
+        if ch == ']' {
+            ed.pending = .BracketNext
+            return
+        }
+        if ch == '[' {
+            ed.pending = .BracketPrev
+            return
+        }
+        if has_ai_review is .Some(ri) {
+            if !ed.ai_reviews[ri].hunks.is_empty() {
+                if ch == 'Y' {
+                    editor_ai_accept_all_hunks(mut ed, active_bid)
+                    return
+                }
+                if ch == 'N' {
+                    editor_ai_reject_all_hunks(mut ed, active_bid, false)
+                    return
+                }
+                if ch == 'y' {
+                    if ai_find_active_hunk_idx(ed.ai_reviews[ri].hunks.view_of(), cur.line) is .Some(hi) {
+                        editor_ai_accept_hunk(mut ed, active_bid, hi)
+                        return
+                    }
+                }
+                if ch == 'n' {
+                    if ai_find_active_hunk_idx(ed.ai_reviews[ri].hunks.view_of(), cur.line) is .Some(hi) {
+                        editor_ai_reject_hunk(mut ed, active_bid, hi)
+                        return
+                    }
+                }
+                if ch == 'r' {
+                    editor_ai_retry_inline(mut ed, active_bid)
+                    return
+                }
+            }
+        }
         if ch == 'i' {
             push_undo(mut ed.buffers[bi], cur)
             ed.mode = .Insert
@@ -1948,6 +2067,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
                 sync_desired_vcol(mut ed, bi)
                 editor_ensure_cursor_visible(mut ed)
                 editor_mark_active_git_dirty(mut ed)
+                editor_refresh_ai_review(mut ed, active_bid)
             }
         } else if ch == 'J' {
             push_undo(mut ed.buffers[bi], cur)
@@ -1991,6 +2111,10 @@ pub fn handle_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods, commit_text: Opt
         }
         .Tree => {
             handle_tree_key(mut ed, key, mods)
+            return
+        }
+        .InlinePrompt => {
+            handle_inline_prompt_key(mut ed, key, mods)
             return
         }
         .Editor => ()

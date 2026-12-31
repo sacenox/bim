@@ -95,6 +95,10 @@ pub struct Editor {
     pub acp_probe_gen: u64 = 0u64,
     pub acp_probe_pending: Option<AcpProbeReq> = .None,
     pub acp_probe_status: Map<str, AcpProbeState> = Map.new(),
+    pub next_acp_session_id: u64 = 1u64,
+    pub acp_outbox: Vec<AcpWorkerCmd> = [],
+    pub ai_reviews: Vec<BufferAiReview> = [],
+    pub inline_prompt: InlinePromptState = InlinePromptState {},
     pub font_picker: FontPickerState = FontPickerState {},
     pub system_fonts: Vec<FontFamily> = [],
     pub system_fonts_loaded: bool = false,
@@ -1479,6 +1483,580 @@ pub fn editor_acp_request_probe(mut ed: Editor) needs { std.sys.Env } {
     })
 }
 
+pub fn editor_find_ai_review_idx(ed: Editor, bid: BufferId) -> Option<u64> {
+    for i in 0u64..ed.ai_reviews.len() {
+        if ed.ai_reviews[i].buffer_id == bid { return .Some(i) }
+    }
+    .None
+}
+
+pub fn editor_total_pending_ai_hunks(ed: Editor) -> u64 {
+    let total = 0u64
+    for i in 0u64..ed.ai_reviews.len() {
+        total += ed.ai_reviews[i].hunks.len()
+    }
+    total
+}
+
+pub fn editor_has_active_acp_work(ed: Editor) -> bool {
+    ed.inline_prompt.running || !ed.acp_outbox.is_empty()
+}
+
+priv fn editor_remove_ai_review(mut ed: Editor, bid: BufferId) {
+    let next: Vec<BufferAiReview> = []
+    for i in 0u64..ed.ai_reviews.len() {
+        if ed.ai_reviews[i].buffer_id != bid {
+            next.push(ed.ai_reviews[i].clone())
+        }
+    }
+    ed.ai_reviews = next
+}
+
+pub fn editor_refresh_ai_review(mut ed: Editor, bid: BufferId) {
+    let .Some(ri) = editor_find_ai_review_idx(ed, bid) else { return }
+    let .Some(bi) = editor_find_buffer_idx(ed, bid) else {
+        editor_remove_ai_review(mut ed, bid)
+        return
+    }
+    let cur_text = buffer_to_text(ed.buffers[bi])
+    let hunks = compute_ai_diff_hunks(ed.ai_reviews[ri].baseline_text, cur_text)
+    if hunks.is_empty() {
+        editor_remove_ai_review(mut ed, bid)
+    } else {
+        ed.ai_reviews[ri].hunks = hunks
+    }
+}
+
+pub struct AiReviewMeta {
+    pub baseline_text: str,
+    pub agent_label: str,
+    pub source_prompt: str,
+    pub source_range: Option<(u64, u64)> = .None,
+    pub is_visual_edit: bool = false,
+}
+
+pub fn editor_set_ai_review(mut ed: Editor, bid: BufferId, move meta: AiReviewMeta) {
+    let .Some(bi) = editor_find_buffer_idx(ed, bid) else { return }
+    let cur_text = buffer_to_text(ed.buffers[bi])
+    let hunks = compute_ai_diff_hunks(meta.baseline_text, cur_text)
+    if hunks.is_empty() {
+        editor_remove_ai_review(mut ed, bid)
+        return
+    }
+    match editor_find_ai_review_idx(ed, bid) {
+        .Some(ri) => {
+            ed.ai_reviews[ri].baseline_text = meta.baseline_text
+            ed.ai_reviews[ri].agent_label = meta.agent_label
+            ed.ai_reviews[ri].source_prompt = meta.source_prompt
+            ed.ai_reviews[ri].source_range = meta.source_range
+            ed.ai_reviews[ri].is_visual_edit = meta.is_visual_edit
+            ed.ai_reviews[ri].hunks = hunks
+        }
+        .None => {
+            ed.ai_reviews.push(BufferAiReview {
+                buffer_id: bid,
+                baseline_text: meta.baseline_text,
+                agent_label: meta.agent_label,
+                source_prompt: meta.source_prompt,
+                source_range: meta.source_range,
+                is_visual_edit: meta.is_visual_edit,
+                hunks,
+            })
+        }
+    }
+}
+
+pub fn editor_ai_accept_hunk(mut ed: Editor, bid: BufferId, hunk_idx: u64) {
+    let .Some(ri) = editor_find_ai_review_idx(ed, bid) else { return }
+    let .Some(bi) = editor_find_buffer_idx(ed, bid) else { return }
+    if hunk_idx >= ed.ai_reviews[ri].hunks.len() { return }
+    let hunk = ed.ai_reviews[ri].hunks[hunk_idx].clone()
+    let cur_text = buffer_to_text(ed.buffers[bi])
+    let next_base = ai_apply_hunk_accept_to_baseline(ed.ai_reviews[ri].baseline_text, cur_text, hunk)
+    ed.ai_reviews[ri].baseline_text = next_base
+    editor_refresh_ai_review(mut ed, bid)
+    let rem = match editor_find_ai_review_idx(ed, bid) {
+        .Some(r2) => ed.ai_reviews[r2].hunks.len()
+        .None => 0u64
+    }
+    if rem == 0u64 {
+        editor_set_status(mut ed, "Accepted AI hunk (u to undo)", false)
+    } else {
+        editor_set_status(mut ed, "Accepted hunk · ${rem} remaining", false)
+    }
+}
+
+pub fn editor_ai_reject_hunk(mut ed: Editor, bid: BufferId, hunk_idx: u64) needs { std.sys.Fs } {
+    let .Some(ri) = editor_find_ai_review_idx(ed, bid) else { return }
+    let .Some(bi) = editor_find_buffer_idx(ed, bid) else { return }
+    if hunk_idx >= ed.ai_reviews[ri].hunks.len() { return }
+    let hunk = ed.ai_reviews[ri].hunks[hunk_idx].clone()
+    let cur_text = buffer_to_text(ed.buffers[bi])
+    let next_cur = ai_apply_hunk_reject_to_current(cur_text, hunk)
+    let cur_pos = ed.splits[ed.active_split].cursor
+    buffer_replace_all_text(mut ed.buffers[bi], next_cur, cur_pos)
+    ed.splits[ed.active_split].cursor = clamp_pos_io(mut ed.buffers[bi], Pos { line: hunk.new_start_line, col: 0u64 }, false)
+    ed.buffers[bi].git_diff_dirty = true
+    ed.git_edit_seq += 1u64
+    editor_refresh_ai_review(mut ed, bid)
+    editor_ensure_cursor_visible(mut ed)
+    editor_set_status(mut ed, "Rejected AI hunk", false)
+}
+
+pub fn editor_ai_accept_all_hunks(mut ed: Editor, bid: BufferId) {
+    if editor_find_ai_review_idx(ed, bid).is_none() { return }
+    editor_remove_ai_review(mut ed, bid)
+    editor_set_status(mut ed, "Accepted all AI hunks in file", false)
+}
+
+pub fn editor_ai_reject_all_hunks(mut ed: Editor, bid: BufferId, write_disk: bool) needs { std.sys.Fs } {
+    let .Some(ri) = editor_find_ai_review_idx(ed, bid) else { return }
+    let base = ed.ai_reviews[ri].baseline_text.clone()
+    editor_remove_ai_review(mut ed, bid)
+    let .Some(bi) = editor_find_buffer_idx(ed, bid) else { return }
+    let cur_pos = ed.splits[ed.active_split].cursor
+    buffer_replace_all_text(mut ed.buffers[bi], base, cur_pos)
+    if write_disk && ed.buffers[bi].path.is_some() {
+        let saved: Option<()> = try buffer_save(mut ed.buffers[bi])
+        let _ = saved
+    }
+    ed.splits[ed.active_split].cursor = clamp_pos_io(mut ed.buffers[bi], cur_pos, false)
+    ed.buffers[bi].git_diff_dirty = true
+    ed.git_edit_seq += 1u64
+    editor_ensure_cursor_visible(mut ed)
+    editor_set_status(mut ed, "Reverted all AI hunks in file", false)
+}
+
+pub fn editor_ai_jump_hunk(mut ed: Editor, forward: bool) needs { std.sys.Fs } {
+    let .Some(bi) = editor_active_buffer_idx(ed) else { return }
+    let bid = ed.buffers[bi].id
+    let .Some(ri) = editor_find_ai_review_idx(ed, bid) else {
+        editor_set_status(mut ed, "No pending AI hunks", false)
+        return
+    }
+    let hunks = ed.ai_reviews[ri].hunks.view_of()
+    if hunks.is_empty() { return }
+    let cur_line = ed.splits[ed.active_split].cursor.line
+    let target_idx: Option<u64> = .None
+    if forward {
+        for i in 0u64..hunks.len() {
+            if hunks[i].new_start_line > cur_line {
+                target_idx = .Some(i)
+                break
+            }
+        }
+        if target_idx.is_none() { target_idx = .Some(0u64) }
+    } else {
+        let i = hunks.len()
+        while i > 0u64 {
+            i -= 1u64
+            if hunks[i].new_start_line < cur_line {
+                target_idx = .Some(i)
+                break
+            }
+        }
+        if target_idx.is_none() { target_idx = .Some(hunks.len() - 1u64) }
+    }
+    if target_idx is .Some(hi) {
+        let ln = hunks[hi].new_start_line
+        ed.splits[ed.active_split].cursor = clamp_pos_io(mut ed.buffers[bi], Pos { line: ln, col: 0u64 }, false)
+        editor_ensure_cursor_visible(mut ed)
+        editor_set_status(mut ed, "AI hunk ${hi + 1u64}/${hunks.len()}", false)
+    }
+}
+
+pub fn editor_ai_retry_inline(mut ed: Editor, bid: BufferId) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(ri) = editor_find_ai_review_idx(ed, bid) else { return }
+    let prompt = ed.ai_reviews[ri].source_prompt.clone()
+    let range_opt = ed.ai_reviews[ri].source_range
+    let is_vis = ed.ai_reviews[ri].is_visual_edit
+    editor_ai_reject_all_hunks(mut ed, bid, false)
+    if is_vis {
+        if range_opt is .Some((s0, s1)) {
+            let ag_lbl = match resolve_acp_inline_agent(ed.config) {
+                .Some(ag) => acp_agent_command_preview(ag)
+                .None => "no agent"
+            }
+            ed.inline_prompt = InlinePromptState {
+                active: true,
+                kind: .VisualEdit,
+                buffer_id: bid,
+                split_idx: ed.active_split,
+                start_line: s0,
+                end_line: s1,
+                cursor_pos: Pos { line: s0, col: 0u64 },
+                input: prompt,
+                agent_label: ag_lbl,
+            }
+            ed.focus = .InlinePrompt
+            ed.mode = .VisualLine { anchor_line: s0 }
+            ed.splits[ed.active_split].cursor = Pos { line: s1, col: 0u64 }
+        }
+    } else {
+        editor_inline_start_complete(mut ed)
+    }
+}
+
+pub fn editor_inline_start_complete(mut ed: Editor) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(bi) = editor_active_buffer_idx(ed) else {
+        editor_set_status(mut ed, "Inline completion requires a text buffer", true)
+        return
+    }
+    let .Some(ag) = resolve_acp_inline_agent(ed.config) else {
+        editor_set_status(mut ed, "No ACP agent configured (:config -> ACP Agents)", true)
+        return
+    }
+    if ed.inline_prompt.running {
+        if ed.inline_prompt.session_id is .Some(old_sid) {
+            ed.acp_outbox.push(AcpWorkerCmd.CloseSession { session_id: old_sid })
+        }
+    }
+    let bid = ed.buffers[bi].id
+    let cur = ed.splits[ed.active_split].cursor
+    store_finish_indexing(mut ed.buffers[bi].store)
+    let buf_text = buffer_to_text(ed.buffers[bi])
+    let rel_path = buffer_display_name(ed.buffers[bi], ed.cwd)
+    let prompt = ai_build_inline_complete_prompt(rel_path, ed.buffers[bi].filetype, cur, buf_text)
+
+    let sid = AcpSessionId { raw: ed.next_acp_session_id }
+    ed.next_acp_session_id += 1u64
+    let merged_env = acp_merge_env_overrides(ag.env.view_of())
+    let ag_lbl = acp_agent_command_preview(ag)
+    ed.inline_prompt = InlinePromptState {
+        active: false,
+        kind: .Complete,
+        buffer_id: bid,
+        split_idx: ed.active_split,
+        start_line: cur.line,
+        end_line: cur.line,
+        cursor_pos: cur,
+        input: "",
+        running: true,
+        session_id: .Some(sid),
+        streamed_text: "",
+        agent_label: ag_lbl.clone(),
+        error_msg: "",
+    }
+    ed.acp_outbox.push(AcpWorkerCmd.StartSession {
+        session_id: sid,
+        command: ag.command,
+        args: ag.args,
+        merged_env,
+        cwd: ed.cwd.clone(),
+        permission_mode: .AutoRead,
+        initial_prompt: .Some(prompt),
+    })
+    editor_set_status(mut ed, "ACP inline completing (${ag_lbl})...", false)
+}
+
+pub fn editor_inline_open_prompt(mut ed: Editor) {
+    let .Some(bi) = editor_active_buffer_idx(ed) else { return }
+    let sp = ed.active_split
+    let cur = ed.splits[sp].cursor
+    let (l0, l1) = match ed.mode {
+        .Visual { anchor } => {
+            if anchor.line <= cur.line { (anchor.line, cur.line) } else { (cur.line, anchor.line) }
+        }
+        .VisualLine { anchor_line } => {
+            if anchor_line <= cur.line { (anchor_line, cur.line) } else { (cur.line, anchor_line) }
+        }
+        _ => (cur.line, cur.line)
+    }
+    let ag_lbl = match resolve_acp_inline_agent(ed.config) {
+        .Some(ag) => acp_agent_command_preview(ag)
+        .None => "no agent"
+    }
+    ed.inline_prompt = InlinePromptState {
+        active: true,
+        kind: .VisualEdit,
+        buffer_id: ed.buffers[bi].id,
+        split_idx: sp,
+        start_line: l0,
+        end_line: l1,
+        cursor_pos: cur,
+        input: "",
+        running: false,
+        session_id: .None,
+        streamed_text: "",
+        agent_label: ag_lbl,
+        error_msg: "",
+    }
+    ed.focus = .InlinePrompt
+    ed.pending = .None
+}
+
+pub fn editor_inline_cancel(mut ed: Editor) {
+    if ed.inline_prompt.session_id is .Some(sid) {
+        ed.acp_outbox.push(AcpWorkerCmd.CancelTurn { session_id: sid })
+        ed.acp_outbox.push(AcpWorkerCmd.CloseSession { session_id: sid })
+    }
+    ed.inline_prompt = InlinePromptState {}
+    if ed.focus == Focus.InlinePrompt {
+        ed.focus = .Editor
+    }
+    if ed.mode is Mode.Visual { .. } || ed.mode is Mode.VisualLine { .. } {
+        ed.mode = .Normal
+    }
+    editor_set_status(mut ed, "Inline edit cancelled", false)
+}
+
+pub fn editor_inline_submit(mut ed: Editor) needs { std.sys.Env, std.sys.Fs } {
+    if !ed.inline_prompt.active || ed.inline_prompt.running { return }
+    let instr = ed.inline_prompt.input.trim()
+    if instr.is_empty() {
+        ed.inline_prompt.error_msg = "Enter an instruction first"
+        return
+    }
+    let .Some(ag) = resolve_acp_inline_agent(ed.config) else {
+        ed.inline_prompt.error_msg = "No ACP agent configured (:config -> ACP Agents)"
+        return
+    }
+    let .Some(bi) = editor_find_buffer_idx(ed, ed.inline_prompt.buffer_id) else {
+        editor_inline_cancel(mut ed)
+        return
+    }
+    store_finish_indexing(mut ed.buffers[bi].store)
+    let sel_text = extract_lines(mut ed.buffers[bi], ed.inline_prompt.start_line, ed.inline_prompt.end_line)
+    let rel_path = buffer_display_name(ed.buffers[bi], ed.cwd)
+    let prompt = ai_build_inline_edit_prompt(
+        rel_path,
+        ed.buffers[bi].filetype,
+        ed.inline_prompt.start_line,
+        ed.inline_prompt.end_line,
+        sel_text,
+        instr,
+    )
+    let sid = AcpSessionId { raw: ed.next_acp_session_id }
+    ed.next_acp_session_id += 1u64
+    let merged_env = acp_merge_env_overrides(ag.env.view_of())
+    ed.inline_prompt.running = true
+    ed.inline_prompt.session_id = .Some(sid)
+    ed.inline_prompt.streamed_text = ""
+    ed.inline_prompt.error_msg = ""
+    ed.inline_prompt.agent_label = acp_agent_command_preview(ag)
+    ed.acp_outbox.push(AcpWorkerCmd.StartSession {
+        session_id: sid,
+        command: ag.command,
+        args: ag.args,
+        merged_env,
+        cwd: ed.cwd.clone(),
+        permission_mode: .AutoRead,
+        initial_prompt: .Some(prompt),
+    })
+}
+
+priv fn editor_finish_inline_turn(mut ed: Editor, ok: bool, err_msg: str) needs { std.sys.Fs } {
+    let sid_opt = ed.inline_prompt.session_id
+    if sid_opt is .Some(sid) {
+        ed.acp_outbox.push(AcpWorkerCmd.CloseSession { session_id: sid })
+    }
+    let kind = ed.inline_prompt.kind
+    let bid = ed.inline_prompt.buffer_id
+    let sp = ed.inline_prompt.split_idx
+    let s0 = ed.inline_prompt.start_line
+    let s1 = ed.inline_prompt.end_line
+    let cpos = ed.inline_prompt.cursor_pos
+    let prompt_txt = ed.inline_prompt.input.clone()
+    let ag_lbl = ed.inline_prompt.agent_label.clone()
+    let raw_out = ed.inline_prompt.streamed_text.clone()
+
+    ed.inline_prompt.running = false
+    ed.inline_prompt.session_id = .None
+
+    if !ok {
+        if ed.inline_prompt.active {
+            ed.inline_prompt.error_msg = err_msg.clone()
+        }
+        editor_set_status(mut ed, "ACP inline failed: ${err_msg}", true)
+        return
+    }
+
+    let cleaned = ai_strip_code_fences(raw_out)
+    ed.inline_prompt = InlinePromptState {}
+    if ed.focus == Focus.InlinePrompt {
+        ed.focus = .Editor
+    }
+    ed.mode = .Normal
+
+    let .Some(bi) = editor_find_buffer_idx(ed, bid) else { return }
+    if cleaned.trim().is_empty() {
+        editor_set_status(mut ed, "ACP returned empty completion", false)
+        return
+    }
+    store_finish_indexing(mut ed.buffers[bi].store)
+    let baseline = buffer_to_text(ed.buffers[bi])
+    match kind {
+        .Complete => {
+            push_undo(mut ed.buffers[bi], cpos)
+            let end_p = insert_str(mut ed.buffers[bi], cpos, cleaned)
+            if sp < ed.splits.len() {
+                ed.splits[sp].cursor = clamp_pos_io(mut ed.buffers[bi], end_p, false)
+            }
+            editor_set_ai_review(mut ed, bid, AiReviewMeta {
+                baseline_text: baseline,
+                agent_label: ag_lbl,
+                source_prompt: "",
+                source_range: .None,
+                is_visual_edit: false,
+            })
+        }
+        .VisualEdit => {
+            push_undo(mut ed.buffers[bi], Pos { line: s0, col: 0u64 })
+            let next_p = replace_lines(mut ed.buffers[bi], s0, s1, cleaned)
+            if sp < ed.splits.len() {
+                ed.splits[sp].cursor = clamp_pos_io(mut ed.buffers[bi], next_p, false)
+            }
+            editor_set_ai_review(mut ed, bid, AiReviewMeta {
+                baseline_text: baseline,
+                agent_label: ag_lbl,
+                source_prompt: prompt_txt,
+                source_range: .Some((s0, s1)),
+                is_visual_edit: true,
+            })
+        }
+    }
+    ed.buffers[bi].git_diff_dirty = true
+    ed.git_edit_seq += 1u64
+    editor_ensure_cursor_visible(mut ed)
+    let hcount = match editor_find_ai_review_idx(ed, bid) {
+        .Some(ri) => ed.ai_reviews[ri].hunks.len()
+        .None => 0u64
+    }
+    if hcount > 0u64 {
+        editor_set_status(mut ed, "AI diff ready (${hcount} hunk) · y accept · n reject · r retry", false)
+    } else {
+        editor_set_status(mut ed, "No diff changes produced", false)
+    }
+}
+
+pub fn editor_handle_acp_fs_read(
+    mut ed: Editor,
+    sid: AcpSessionId,
+    rpc_id: AcpRpcId,
+    path: str,
+    line: Option<u64>,
+    limit: Option<u64>,
+) needs { std.sys.Fs } {
+    let full = editor_resolve_path(ed.cwd, path)
+    // Prefer LIVE unsaved open Buffer contents first!
+    for i in 0u64..ed.buffers.len() {
+        if !ed.buffers[i].norm_path.is_empty() && ed.buffers[i].norm_path == full {
+            store_finish_indexing(mut ed.buffers[i].store)
+            let raw = buffer_to_text(ed.buffers[i])
+            let sliced = acp_slice_text_lines(raw, line, limit)
+            ed.acp_outbox.push(AcpWorkerCmd.FsReadResp {
+                session_id: sid,
+                rpc_id: rpc_id.clone(),
+                ok: true,
+                content: sliced,
+                error: "",
+            })
+            return
+        }
+    }
+    // Fall back to reading from disk.
+    let disk_opt: Option<str> = try std.sys.Fs.read_text(full)
+    match disk_opt {
+        .Some(raw) => {
+            let sliced = acp_slice_text_lines(raw, line, limit)
+            ed.acp_outbox.push(AcpWorkerCmd.FsReadResp {
+                session_id: sid,
+                rpc_id: rpc_id.clone(),
+                ok: true,
+                content: sliced,
+                error: "",
+            })
+        }
+        .None => {
+            ed.acp_outbox.push(AcpWorkerCmd.FsReadResp {
+                session_id: sid,
+                rpc_id: rpc_id.clone(),
+                ok: false,
+                content: "",
+                error: "Failed to read file: ${path}",
+            })
+        }
+    }
+}
+
+pub fn editor_handle_acp_event(mut ed: Editor, move ev: AcpWorkerEvent) -> bool needs { std.sys.Fs } {
+    let is_inline = match ev {
+        .Ready { session_id, .. }
+        | .Update { session_id, .. }
+        | .TurnDone { session_id, .. }
+        | .TurnError { session_id, .. }
+        | .ConfigOptionsUpdated { session_id, .. }
+        | .PermissionReq { session_id, .. }
+        | .FsReadReq { session_id, .. }
+        | .FsWriteReq { session_id, .. }
+        | .TerminalOutputChunk { session_id, .. }
+        | .SessionError { session_id, .. }
+        | .SessionClosed { session_id, .. } => ed.inline_prompt.session_id == .Some(session_id)
+    }
+
+    match move ev {
+        .FsReadReq { session_id, rpc_id, path, line, limit } => {
+            editor_handle_acp_fs_read(mut ed, session_id, rpc_id, path, line, limit)
+            return false
+        }
+        .FsWriteReq { session_id, rpc_id, .. } => {
+            if is_inline {
+                // Inline lane is strictly read-only on disk; editor applies the diff itself.
+                ed.acp_outbox.push(AcpWorkerCmd.FsWriteResp {
+                    session_id,
+                    rpc_id,
+                    ok: false,
+                    error: "Inline completion turn is read-only; return replacement text directly",
+                })
+                return false
+            }
+            return false
+        }
+        .PermissionReq { session_id, req } => {
+            if is_inline {
+                ed.acp_outbox.push(AcpWorkerCmd.PermissionResp {
+                    session_id,
+                    rpc_id: req.rpc_id,
+                    option_id: .None,
+                })
+                return false
+            }
+            return false
+        }
+        .Update { update, .. } => {
+            if is_inline {
+                if update is AcpUpdate.AgentMessageChunk { text } {
+                    ed.inline_prompt.streamed_text.push(text)
+                    return true
+                }
+            }
+            return false
+        }
+        .TurnDone { .. } => {
+            if is_inline {
+                editor_finish_inline_turn(mut ed, true, "")
+                return true
+            }
+            return false
+        }
+        .TurnError { message, .. } | .SessionError { message, .. } => {
+            if is_inline {
+                editor_finish_inline_turn(mut ed, false, message)
+                return true
+            }
+            return false
+        }
+        .SessionClosed { reason, .. } => {
+            if is_inline && ed.inline_prompt.running {
+                editor_finish_inline_turn(mut ed, false, reason)
+                return true
+            }
+            return false
+        }
+        _ => false
+    }
+}
+
 pub fn editor_apply_ui_msg(mut ed: Editor, msg: Msg) needs { std.sys.Env, std.sys.Fs } {
     match msg {
         .Noop => ()
@@ -1618,6 +2196,21 @@ pub fn editor_apply_ui_msg(mut ed: Editor, msg: Msg) needs { std.sys.Env, std.sy
             }
             ed.acp_cfg_row = .Actions
             editor_acp_request_probe(mut ed)
+        }
+        .AiAcceptHunk { buffer_id, hunk_idx } => {
+            editor_ai_accept_hunk(mut ed, buffer_id, hunk_idx)
+        }
+        .AiRejectHunk { buffer_id, hunk_idx } => {
+            editor_ai_reject_hunk(mut ed, buffer_id, hunk_idx)
+        }
+        .AiRetryInline { buffer_id } => {
+            editor_ai_retry_inline(mut ed, buffer_id)
+        }
+        .AiInlineSubmit => {
+            editor_inline_submit(mut ed)
+        }
+        .AiInlineCancel => {
+            editor_inline_cancel(mut ed)
         }
         .ToggleSidebar => {
             ed.tree.visible = !ed.tree.visible

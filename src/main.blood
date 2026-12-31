@@ -352,6 +352,8 @@ pub fn main() -> u8 {
         let picker_grep_gen = std.sync.Atomic.new(0u64)
         let acp_probe_req_ch = std.sync.Channel.unbounded<AcpProbeReq>()
         let acp_probe_resp_ch = std.sync.Channel.unbounded<AcpProbeResp>()
+        let acp_cmd_ch = std.sync.Channel.unbounded<AcpWorkerCmd>()
+        let acp_ev_ch = std.sync.Channel.unbounded<AcpWorkerEvent>()
         defer std.sync.Channel.release(move git_req_ch)
         defer std.sync.Channel.release(move git_resp_ch)
         defer std.sync.Channel.release(move idx_req_ch)
@@ -360,6 +362,8 @@ pub fn main() -> u8 {
         defer std.sync.Channel.release(move picker_resp_ch)
         defer std.sync.Channel.release(move acp_probe_req_ch)
         defer std.sync.Channel.release(move acp_probe_resp_ch)
+        defer std.sync.Channel.release(move acp_cmd_ch)
+        defer std.sync.Channel.release(move acp_ev_ch)
 
         let watcher_gitignore = app.ed.tree.respect_gitignore
         let watcher_opt: Option<watch.Watch> = .None
@@ -381,6 +385,7 @@ pub fn main() -> u8 {
             let idx_task = fork { run_index_worker(idx_req_ch, idx_resp_ch) }
             let picker_task = fork { run_picker_worker(picker_req_ch, picker_resp_ch, picker_grep_gen) }
             let acp_probe_task = fork { run_acp_probe_worker(acp_probe_req_ch, acp_probe_resp_ch) }
+            let acp_task = fork { run_acp_worker(acp_cmd_ch, acp_ev_ch) }
 
             dispatch_bg_jobs(
                 mut app.ed,
@@ -409,7 +414,7 @@ pub fn main() -> u8 {
                 pending_events.clear()
                 let poll_ms = if dirty {
                     0u64
-                } else if editor_has_playing_video(app.ed) {
+                } else if editor_has_playing_video(app.ed) || editor_has_active_acp_work(app.ed) {
                     4u64
                 } else {
                     16u64
@@ -763,6 +768,22 @@ pub fn main() -> u8 {
                         let _ = acp_probe_req_ch.try_send(req)
                     }
                 }
+                loop {
+                    match acp_ev_ch.try_recv() {
+                        .Ok(ev) => {
+                            if editor_handle_acp_event(mut app.ed, move ev) {
+                                dirty = true
+                            }
+                        }
+                        .Err(_) => break
+                    }
+                }
+                if !app.ed.acp_outbox.is_empty() {
+                    let outbox = std.mem.replace(mut app.ed.acp_outbox, [])
+                    for cmd in move outbox {
+                        let _ = acp_cmd_ch.try_send(move cmd)
+                    }
+                }
                 dispatch_bg_jobs(
                     mut app.ed,
                     now_ns,
@@ -815,10 +836,13 @@ pub fn main() -> u8 {
             std.sync.Channel.close(picker_resp_ch)
             std.sync.Channel.close(acp_probe_req_ch)
             std.sync.Channel.close(acp_probe_resp_ch)
+            std.sync.Channel.close(acp_cmd_ch)
+            std.sync.Channel.close(acp_ev_ch)
             let _ = std.tasks.Task.join_ok(move git_task)
             let _ = std.tasks.Task.join_ok(move idx_task)
             let _ = std.tasks.Task.join_ok(move picker_task)
             let _ = std.tasks.Task.join_ok(move acp_probe_task)
+            let _ = std.tasks.Task.join_ok(move acp_task)
         }
 
         close_all_videos_host(mut app.ed, mut sh)
