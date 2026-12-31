@@ -165,6 +165,7 @@ pub struct MdMeasureKey {
     pub hash: u64,
     pub len: u64,
     pub font_bits: u64,
+    pub font_extra: u64,
 }
 
 pub struct MdPreviewCacheEntry {
@@ -175,6 +176,8 @@ pub struct MdPreviewCacheEntry {
     pub content_w_px: u64 = 0u64,
     pub font_size: u64 = 0u64,
     pub font_rev: u64 = 0u64,
+    pub cell_w_bits: u32 = 0u32,
+    pub scale_bits: u32 = 0u32,
     pub image_sig: u64 = 0u64,
     pub doc: MdDoc = MdDoc {},
     pub laid: MdLaidDoc = MdLaidDoc {},
@@ -755,6 +758,7 @@ priv fn md_measure_cached(
         hash: std.hash.fnv1a(b),
         len: b.len(),
         font_bits: (font.face.to_u64() << 32u64) | font.effective_pt().to_bits().to_u64(),
+        font_extra: (font.feature_bits().to_u64() << 32u64) | font.measure_key().to_u64(),
     }
     if cache.lookup(key) is .Some(w) {
         return w
@@ -1755,13 +1759,18 @@ pub fn editor_ensure_md_previews_with(
         let (eff_content_w, _) = md_preview_dims(pane_w)
         let content_w_px = eff_content_w.to_u64()
         let isig = md_images_sig(ed.md_cache[ci].doc, ed.images.view_of())
-        if ed.md_cache[ci].font_size != fsize || ed.md_cache[ci].font_rev != frev {
+        let cell_w_bits = m.cell_w.to_bits()
+        let scale_bits = m.scale.to_bits()
+        let font_metrics_changed = ed.md_cache[ci].font_size != fsize
+            || ed.md_cache[ci].font_rev != frev
+            || ed.md_cache[ci].cell_w_bits != cell_w_bits
+            || ed.md_cache[ci].scale_bits != scale_bits
+        if font_metrics_changed {
             ed.md_cache[ci].width_cache = Map.new()
         }
         let need_layout = need_parse
             || ed.md_cache[ci].content_w_px != content_w_px
-            || ed.md_cache[ci].font_size != fsize
-            || ed.md_cache[ci].font_rev != frev
+            || font_metrics_changed
             || ed.md_cache[ci].image_sig != isig
         if need_layout {
             let wcache = std.mem.replace(mut ed.md_cache[ci].width_cache, Map.new())
@@ -1779,6 +1788,8 @@ pub fn editor_ensure_md_previews_with(
             ed.md_cache[ci].content_w_px = content_w_px
             ed.md_cache[ci].font_size = fsize
             ed.md_cache[ci].font_rev = frev
+            ed.md_cache[ci].cell_w_bits = cell_w_bits
+            ed.md_cache[ci].scale_bits = scale_bits
             ed.md_cache[ci].image_sig = isig
             ed.md_cache[ci].laid = laid
         } else {
@@ -1793,7 +1804,15 @@ pub fn editor_ensure_md_previews_host(mut ed: Editor, m: Metrics, sh: ui.Window)
     let ht = sh.host_text()
     let code_pt = ed.config.code_font_size.to_f32()
     let cw = m.cell_w
-    editor_ensure_md_previews_with(mut ed, m) { s, font =>
+    let m_host = Metrics {
+        vp_w: m.vp_w,
+        vp_h: m.vp_h,
+        cell_w: m.cell_w,
+        cell_h: m.cell_h,
+        chrome_h: m.chrome_h,
+        scale: sh.ui_scale(),
+    }
+    editor_ensure_md_previews_with(mut ed, m_host) { s, font =>
         if s.is_empty() {
             0.0
         } else if (font.face == FACE_CODE || font.face == FACE_CODE_BOLD || font.face == FACE_CODE_ITALIC) && cw > 4.0 && code_pt > 4.0 {

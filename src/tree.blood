@@ -270,7 +270,8 @@ pub fn tree_dirs_changed_on_disk(t: TreeState) -> bool needs { std.sys.Fs } {
     let root_now = read_dir_mtime_ns(t.root)
     if t.dir_mtimes.lookup(t.root) != root_now { return true }
     let items = t.expanded.items_view()
-    if t.dir_mtimes.len() != items.len() + 1u64 { return true }
+    let expected_len = if t.expanded.contains(t.root) { items.len() } else { items.len() + 1u64 }
+    if t.dir_mtimes.len() != expected_len { return true }
     for i in 0u64..items.len() {
         let p = items[i].clone()
         if t.dir_mtimes.lookup(p) != read_dir_mtime_ns(p) {
@@ -388,7 +389,9 @@ pub fn tree_create(mut t: TreeState, rel_name: str) -> Result<str, str> needs { 
     if is_dir {
         let r = try std.sys.Fs.make_dir_all(target)
         let .Ok(_) = r else { return .Err("Failed to create directory") }
-        let _ = t.expanded.insert(base)
+        if base != t.root {
+            let _ = t.expanded.insert(base)
+        }
         tree_refresh(mut t)
         return .Ok(target)
     }
@@ -399,7 +402,9 @@ pub fn tree_create(mut t: TreeState, rel_name: str) -> Result<str, str> needs { 
     }
     let w = try std.sys.Fs.write_atomic(target, std.bytes.of_str("").view_of())
     let .Ok(_) = w else { return .Err("Failed to create file") }
-    let _ = t.expanded.insert(base)
+    if base != t.root {
+        let _ = t.expanded.insert(base)
+    }
     tree_refresh(mut t)
     .Ok(target)
 }
@@ -458,7 +463,9 @@ pub fn tree_paste(mut t: TreeState) -> Result<str, str> needs { std.sys.Fs } {
         }
         .None => Result.Err("Tree clipboard empty")
     }
-    let _ = t.expanded.insert(base)
+    if base != t.root {
+        let _ = t.expanded.insert(base)
+    }
     tree_refresh(mut t)
     res
 }

@@ -150,6 +150,9 @@ pub fn run_git_worker(
         }
 
         if want_ws {
+            if ws_force_inv || ws_check_meta {
+                git_cache_recheck_repo(mut cache)
+            }
             let head_changed = if ws_force_inv {
                 git_cache_invalidate_head(mut cache)
                 cache.meta_stamp = git_cache_read_meta_stamp(mut cache, ws_cwd)

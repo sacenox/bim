@@ -7,6 +7,7 @@ pub struct Metrics {
     pub cell_w: f32 = 9.0,
     pub cell_h: f32 = 22.0,
     pub chrome_h: f32 = 20.0,
+    pub scale: f32 = 1.0,
 }
 
 pub struct AppView {

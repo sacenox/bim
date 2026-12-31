@@ -377,6 +377,10 @@ priv fn saturating_add_i32(x: i32, y: i32) -> i32 {
     }
 }
 
+priv fn same_scroll_dir(a: i32, b: i32) -> bool {
+    a == 0 || b == 0 || (a > 0) == (b > 0)
+}
+
 pub fn push_coalesced_host_event(mut pending: Vec<ui.engine.HostEvent>, ev: ui.engine.HostEvent) {
     if !pending.is_empty() {
         let last = pending.len() - 1u64
@@ -388,7 +392,12 @@ pub fn push_coalesced_host_event(mut pending: Vec<ui.engine.HostEvent>, ev: ui.e
             pending[last] = ev
             return
         }
-        if ev.kind == ui.engine.EV_SCROLL && pending[last].kind == ui.engine.EV_SCROLL && pending[last].mods == ev.mods {
+        if ev.kind == ui.engine.EV_SCROLL
+            && pending[last].kind == ui.engine.EV_SCROLL
+            && pending[last].mods == ev.mods
+            && same_scroll_dir(pending[last].a, ev.a)
+            && same_scroll_dir(pending[last].b, ev.b)
+        {
             let prev = pending[last]
             pending[last] = ui.engine.HostEvent {
                 kind: ev.kind,
@@ -648,7 +657,7 @@ pub fn main() -> u8 {
                         }
                         git_cache_recheck_repo(mut app.ed.git_cache)
                         let head_changed = git_cache_sync_meta(mut app.ed.git_cache, app.ed.cwd)
-                        if app.ed.git_cache.repo is .Some(_) {
+                        if app.ed.git_cache.repo is .Some(_) || head_changed {
                             let _ = git_req_ch.try_send(GitReq.RefreshWorkspace {
                                 cwd: app.ed.cwd.clone(),
                                 check_meta: true,
@@ -809,6 +818,7 @@ pub fn main() -> u8 {
                 if pending_resize is .Some((rw, rh)) {
                     app.m.vp_w = rw
                     app.m.vp_h = rh
+                    update_split_geometry(mut app.ed, app.m)
                     scene.input_with(mut app, ui.Input.Resize { width: rw, height: rh }, draw_bim, on_bim)
                     dirty = true
                 }
@@ -935,7 +945,7 @@ pub fn main() -> u8 {
                             dirty = true
                         }
                         let head_changed = git_cache_sync_meta(mut app.ed.git_cache, app.ed.cwd)
-                        if app.ed.git_cache.repo is .Some(_) {
+                        if app.ed.git_cache.repo is .Some(_) || head_changed {
                             let _ = git_req_ch.try_send(GitReq.RefreshWorkspace {
                                 cwd: app.ed.cwd.clone(),
                                 check_meta: true,
@@ -987,7 +997,7 @@ pub fn main() -> u8 {
                     if fallback_git {
                         last_fallback_git_ns = now_ns
                     }
-                    if has_git_repo && git_changed {
+                    if git_changed {
                         if retry_git {
                             app.ed.git_refresh = .Idle
                         }

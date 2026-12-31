@@ -824,7 +824,7 @@ priv fn highlight_markdown_viewport(
             record_cps = false
             cur_line = if lo > HL_LOOKBACK_LINES { lo - HL_LOOKBACK_LINES } else { 0u64 }
             if find_local_md_cp(entry.local_md_cps.view_of(), lo) is .Some((cp_ln, cp_st)) {
-                if cp_ln > cur_line {
+                if cp_ln >= cur_line {
                     cur_line = cp_ln
                     st = cp_st
                 }
@@ -1007,7 +1007,7 @@ priv fn highlight_syntax_viewport(
             record_cps = false
             cur_line = if lo > HL_LOOKBACK_LINES { lo - HL_LOOKBACK_LINES } else { 0u64 }
             if find_local_syntax_cp(entry.local_cps.view_of(), lo) is .Some((cp_ln, cp_lex)) {
-                if cp_ln > cur_line {
+                if cp_ln >= cur_line {
                     cur_line = cp_ln
                     lexer = cp_lex
                 }
@@ -1211,6 +1211,8 @@ pub fn highlight_viewport_into(
             let keep = (edit_start / HL_CHECKPOINT_STRIDE) + 1u64
             entry.checkpoints.truncate(keep)
             entry.md_checkpoints.truncate(keep)
+            prune_local_syntax_cps(mut entry.local_cps, edit_start)
+            prune_local_md_cps(mut entry.local_md_cps, edit_start)
         }
         entry.window_start = lo
         entry.window_end = hi
