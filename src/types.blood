@@ -389,6 +389,20 @@ pub struct PastePayload {
     pub kind: RegisterKind,
 }
 
+@derive(Eq, Show)
+pub struct CmdCompletionItem {
+    pub label: str,
+    pub cmdline: str,
+    pub is_dir: bool,
+}
+
+pub struct CmdCompletionState {
+    pub active: bool = false,
+    pub orig_cmdline: str = "",
+    pub items: Vec<CmdCompletionItem> = [],
+    pub selected: u64 = 0u64,
+}
+
 @derive(Copy, Eq, Show)
 pub enum Msg {
     Noop,
@@ -437,6 +451,8 @@ pub enum Msg {
     AgentPickSlash { pub session_id: AcpSessionId, pub idx: u64 },
     AgentRemoveContextRef { pub session_id: AcpSessionId, pub idx: u64 },
     ToggleSidebar,
+    TreeGoUp,
+    ClickCmdComp { pub idx: u64 },
 }
 
 pub const FACE_CHROME: u8 = 16u8

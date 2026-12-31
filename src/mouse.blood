@@ -11,6 +11,7 @@ pub const TEXT_GUTTER_GAP: f32 = 14.0
 pub const DIVIDER_GRAB_HALF: f32 = 4.0
 pub const STATUSLINE_H: f32 = 31.0
 pub const CMDLINE_H: f32 = 29.0
+pub const CMDCOMP_H: f32 = 27.0
 pub const MOUSE_MULTI_CLICK_NS: u64 = 500_000_000u64
 pub const MOUSE_AUTOSCROLL_NS: u64 = 50_000_000u64
 pub const MOUSE_SCROLL_VER: i64 = 3
@@ -124,8 +125,18 @@ pub fn split_gutter_cols(ed: Editor, split_idx: u64) -> u64 {
     NUM_GUTTER_COLS
 }
 
+pub fn cmdline_total_h(ed: Editor) -> f32 {
+    if ed.mode != Mode.Command && ed.mode != Mode.Search { return 0.0 }
+    let comp_h: f32 = if ed.mode == Mode.Command && ed.cmd_comp.active && ed.cmd_comp.items.len() > 1u64 {
+        CMDCOMP_H
+    } else {
+        0.0
+    }
+    CMDLINE_H + comp_h
+}
+
 pub fn workspace_body_h(ed: Editor, m: Metrics) -> f32 {
-    let cmd_h: f32 = if ed.mode == Mode.Command || ed.mode == Mode.Search { CMDLINE_H } else { 0.0 }
+    let cmd_h = cmdline_total_h(ed)
     let chrome = STATUSLINE_H + cmd_h
     if m.vp_h > chrome + 40.0 { m.vp_h - chrome } else { 40.0 }
 }
@@ -240,6 +251,13 @@ pub fn pointer_cursor_for(ed: Editor, m: Metrics, ms: MouseState) -> ui.PointerC
         .StatusBar => {
             let body_h = workspace_body_h(ed, m)
             if ms.y < body_h + STATUSLINE_H && ms.x >= m.vp_w - 38.0 && ms.x <= m.vp_w - 10.0 {
+                .Pointer
+            } else if ed.mode == Mode.Command
+                && ed.cmd_comp.active
+                && ed.cmd_comp.items.len() > 1u64
+                && ms.y >= body_h + STATUSLINE_H
+                && ms.y < body_h + STATUSLINE_H + CMDCOMP_H
+            {
                 .Pointer
             } else {
                 .Default
@@ -472,6 +490,11 @@ pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.But
         .Sidebar => {
             ms.drag = .None
             if button == ui.Button.Left {
+                if ed.mode == Mode.Command || ed.mode == Mode.Search {
+                    ed.mode = .Normal
+                    ed.cmdline = ""
+                    editor_clear_cmd_comp(mut ed)
+                }
                 ed.focus = .Tree
                 return .ForwardToScene
             }

@@ -20,6 +20,7 @@ pub enum GitReq {
 
 pub enum GitResp {
     Workspace {
+        pub cwd: str,
         pub branch: Option<str>,
         pub status: Option<Map<str, FileGitStatus>>,
         pub head_changed: bool,
@@ -164,7 +165,7 @@ pub fn run_git_worker(
             }
             let branch = git_cache_branch(mut cache, ws_cwd)
             let status = git_cache_worktree_statuses(mut cache, ws_cwd)
-            let _ = resp_ch.try_send(GitResp.Workspace { branch, status, head_changed })
+            let _ = resp_ch.try_send(GitResp.Workspace { cwd: ws_cwd, branch, status, head_changed })
         }
 
         for i in 0u64..diffs.len() {
@@ -406,7 +407,7 @@ pub fn drain_picker_responses(
             .Ok(resp) => {
                 match move resp {
                     .Files { gen, root, respect_gitignore, files } => {
-                        if gen < ed.picker.files_gen { continue }
+                        if gen < ed.picker.files_gen || root != ed.cwd { continue }
                         if gen == ed.picker.files_gen {
                             ed.picker.files_job = .Idle
                         }
@@ -543,7 +544,8 @@ pub fn drain_bg_responses(
         match git_resp_ch.try_recv() {
             .Ok(resp) => {
                 match move resp {
-                    .Workspace { branch, status, head_changed } => {
+                    .Workspace { cwd, branch, status, head_changed } => {
+                        if cwd != ed.cwd { continue }
                         if ed.git_branch != branch {
                             ed.git_branch = branch
                             changed = true

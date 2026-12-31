@@ -342,6 +342,7 @@ test "git status keeps prior map on transient failure, detects packed-refs and p
         let in_flight: Map<BufferId, u64> = Map.new()
 
         let _ = git_resp_ch.try_send(GitResp.Workspace {
+            cwd: ed.cwd.clone(),
             branch: .Some("main"),
             status: .None,
             head_changed: false,
@@ -352,6 +353,7 @@ test "git status keeps prior map on transient failure, detects packed-refs and p
 
         let clean_map: Map<str, FileGitStatus> = Map.new()
         let _ = git_resp_ch.try_send(GitResp.Workspace {
+            cwd: ed.cwd.clone(),
             branch: .Some("main"),
             status: .Some(clean_map),
             head_changed: false,

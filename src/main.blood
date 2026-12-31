@@ -102,7 +102,7 @@ priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, bool, bool, Option<
     let start_line: Option<u64> = .None
     let i = 0u64
     while i < args.len() {
-        let a = args[i].clone()
+        let a = expand_tilde(args[i].clone())
         if a == "--headless-render" || a == "--frames" || a == "--width" || a == "--height" {
             i += 2u64
             continue
@@ -137,14 +137,9 @@ priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, bool, bool, Option<
                 }
             }
         }
-        let st_r = try std.sys.Fs.stat(a)
-        if st_r is .Ok(st) {
-            if st.kind == std.sys.FileKind.Dir {
-                let res = std.sys.Fs.resolve(a) catch { std.sys.IoError { .. } => a.clone() }
-                dir_override = .Some(res)
-            } else {
-                files.push(a)
-            }
+        if fs_is_dir_follow(a) {
+            let res = std.sys.Fs.resolve(a) catch { std.sys.IoError { .. } => a.clone() }
+            dir_override = .Some(res)
         } else {
             files.push(a)
         }
@@ -549,6 +544,7 @@ pub fn main() -> u8 {
 
         let home_env = std.sys.Env.var("HOME")
         let watcher_gitignore = app.ed.tree.respect_gitignore
+        let watcher_cwd = app.ed.cwd.clone()
         let watcher_opt: Option<watch.Watch> = .None
         let watcher_disabled_for_root = false
         let watch_events: Vec<watch.Event> = []
@@ -849,8 +845,10 @@ pub fn main() -> u8 {
                     dirty = true
                 }
 
-                if app.ed.tree.respect_gitignore != watcher_gitignore {
+                if app.ed.tree.respect_gitignore != watcher_gitignore || app.ed.cwd != watcher_cwd {
+                    let cwd_changed = app.ed.cwd != watcher_cwd
                     watcher_gitignore = app.ed.tree.respect_gitignore
+                    watcher_cwd = app.ed.cwd.clone()
                     close_workspace_watcher(move watcher_opt)
                     match open_workspace_watcher_checked(app.ed.cwd, watcher_gitignore, home_env) {
                         .Attached { wt } => {
@@ -866,8 +864,8 @@ pub fn main() -> u8 {
                             watcher_disabled_for_root = false
                         }
                     }
-                    if app.ed.git_cache.repo is .Some(_) {
-                        editor_request_git_refresh(mut app.ed, false)
+                    if cwd_changed || app.ed.git_cache.repo is .Some(_) {
+                        editor_request_git_refresh(mut app.ed, cwd_changed)
                     }
                 }
 
