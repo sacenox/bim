@@ -249,6 +249,7 @@ priv fn editor_sync_tab_cwd(mut ed: Editor) needs { std.sys.Fs } {
         ed.tree.selected = 0u64
         ed.tree.scroll = 0u64
         ed.picker.files_cache = .Empty
+        ed.picker.all_files.clear()
         tree_refresh(mut ed.tree)
         editor_request_git_refresh(mut ed, true)
     }
@@ -281,6 +282,97 @@ pub fn editor_set_tab_cwd(mut ed: Editor, raw_dir: str) needs { std.sys.Fs } {
     editor_set_status(mut ed, "Not a directory: ${trimmed}", true)
 }
 
+priv fn editor_pause_inactive_videos(mut ed: Editor) {
+    for vi in 0u64..ed.videos.len() {
+        if ed.videos[vi].playing && !video_id_is_referenced_in_active_tab(ed, ed.videos[vi].id) {
+            video_enqueue_cmd(mut ed.videos[vi], .Pause)
+        }
+    }
+}
+
+priv fn editor_reset_transient_ui_for_tab_change(mut ed: Editor, keep_tree_focus: bool) {
+    ed.pending = .None
+    ed.count_buf = 0u64
+    ed.visual_return_insert = false
+    ed.cmdline = ""
+    if ed.mode != Mode.Normal {
+        ed.mode = .Normal
+    }
+    if ed.tree.prompt_kind != TreePromptKind.None {
+        ed.tree.prompt_kind = .None
+        ed.tree.prompt_input = ""
+    }
+    if ed.inline_prompt.active {
+        editor_inline_cancel(mut ed)
+    }
+    if ed.focus == Focus.Picker {
+        editor_close_picker(mut ed)
+    } else if ed.focus == Focus.Config {
+        ed.focus = .Editor
+        ed.config_mode = .Browse
+        ed.acp_cfg_edit_buf = ""
+    } else if !keep_tree_focus || ed.focus != Focus.Tree {
+        ed.focus = .Editor
+    }
+    ed.hover_tab = .None
+}
+
+priv fn split_buffer_id(sp: Split) -> Option<BufferId> {
+    match sp.content {
+        .Text { buffer_id } => .Some(buffer_id)
+        .MarkdownPreview { source_buffer_id } => .Some(source_buffer_id)
+        _ => .None
+    }
+}
+
+priv fn editor_buffer_referenced_in_tab(ed: Editor, tab_idx: u64, bid: BufferId) -> bool {
+    if tab_idx >= ed.tabs.len() { return false }
+    if tab_idx == ed.active_tab {
+        for si in 0u64..ed.splits.len() {
+            if split_buffer_id(ed.splits[si]) == .Some(bid) { return true }
+        }
+        return false
+    }
+    for si in 0u64..ed.tabs[tab_idx].splits.len() {
+        if split_buffer_id(ed.tabs[tab_idx].splits[si]) == .Some(bid) { return true }
+    }
+    false
+}
+
+priv fn editor_buffer_referenced_outside_tab(ed: Editor, exclude_tab: u64, bid: BufferId) -> bool {
+    for ti in 0u64..ed.tabs.len() {
+        if ti == exclude_tab { continue }
+        if editor_buffer_referenced_in_tab(ed, ti, bid) { return true }
+    }
+    false
+}
+
+pub fn editor_tab_has_exclusive_dirty_buffer(ed: Editor, target: u64) -> bool {
+    if target >= ed.tabs.len() { return false }
+    if target == ed.active_tab {
+        for si in 0u64..ed.splits.len() {
+            if split_buffer_id(ed.splits[si]) is .Some(bid) {
+                if editor_find_buffer_idx(ed, bid) is .Some(bi) {
+                    if ed.buffers[bi].dirty && !editor_buffer_referenced_outside_tab(ed, target, bid) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+    for si in 0u64..ed.tabs[target].splits.len() {
+        if split_buffer_id(ed.tabs[target].splits[si]) is .Some(bid) {
+            if editor_find_buffer_idx(ed, bid) is .Some(bi) {
+                if ed.buffers[bi].dirty && !editor_buffer_referenced_outside_tab(ed, target, bid) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn editor_switch_tab(mut ed: Editor, target: u64) needs { std.sys.Fs } {
     if target >= ed.tabs.len() || target == ed.active_tab { return }
     let old = ed.active_tab
@@ -301,18 +393,8 @@ pub fn editor_switch_tab(mut ed: Editor, target: u64) needs { std.sys.Fs } {
         ed.active_split = ed.splits.len() - 1u64
     }
     ed.active_tab = target
-    ed.pending = .None
-    ed.count_buf = 0u64
-    ed.visual_return_insert = false
-    if ed.mode != Mode.Normal {
-        ed.mode = .Normal
-    }
-    if ed.focus == Focus.InlinePrompt {
-        editor_inline_cancel(mut ed)
-    } else if ed.focus != Focus.Tree {
-        ed.focus = .Editor
-    }
-    ed.hover_tab = .None
+    editor_reset_transient_ui_for_tab_change(mut ed, true)
+    editor_pause_inactive_videos(mut ed)
     editor_sync_tab_cwd(mut ed)
     editor_set_status(mut ed, "", false)
 }
@@ -349,12 +431,8 @@ pub fn editor_new_tab(mut ed: Editor, opt_path: Option<str>) needs { std.sys.Fs 
         cwd: inherited_cwd,
     })
     ed.active_tab = ed.tabs.len() - 1u64
-    ed.focus = .Editor
-    ed.mode = .Normal
-    ed.pending = .None
-    ed.count_buf = 0u64
-    ed.visual_return_insert = false
-    ed.hover_tab = .None
+    editor_reset_transient_ui_for_tab_change(mut ed, false)
+    editor_pause_inactive_videos(mut ed)
     editor_set_status(mut ed, "", false)
 
     if opt_path is .Some(p) {
@@ -399,10 +477,13 @@ priv fn editor_cleanup_closed_splits(mut ed: Editor, closed: [Split]) needs { st
 }
 
 pub fn editor_close_tab(mut ed: Editor, target: u64, force: bool) needs { std.sys.Fs } {
-    let _ = force
     if target >= ed.tabs.len() { return }
     if ed.tabs.len() <= 1u64 {
         editor_set_status(mut ed, "Cannot close last tab", false)
+        return
+    }
+    if !force && editor_tab_has_exclusive_dirty_buffer(ed, target) {
+        editor_set_status(mut ed, "Unsaved changes in tab — save with :w or force with :tabclose!", true)
         return
     }
     let old_active = ed.active_tab
@@ -437,11 +518,8 @@ pub fn editor_close_tab(mut ed: Editor, target: u64, force: bool) needs { std.sy
             ed.active_split = ed.splits.len() - 1u64
         }
         ed.active_tab = next_idx
-        ed.mode = .Normal
-        ed.visual_return_insert = false
-        if ed.focus == Focus.InlinePrompt {
-            editor_inline_cancel(mut ed)
-        }
+        editor_reset_transient_ui_for_tab_change(mut ed, true)
+        editor_pause_inactive_videos(mut ed)
         editor_sync_tab_cwd(mut ed)
     } else if target < old_active {
         ed.active_tab = old_active - 1u64
@@ -453,13 +531,28 @@ pub fn editor_close_tab(mut ed: Editor, target: u64, force: bool) needs { std.sy
     editor_set_status(mut ed, "", false)
 }
 
-pub fn editor_close_other_tabs(mut ed: Editor) needs { std.sys.Fs } {
+pub fn editor_close_other_tabs(mut ed: Editor, force: bool = false) needs { std.sys.Fs } {
     if ed.tabs.len() <= 1u64 { return }
+    if !force {
+        for ti in 0u64..ed.tabs.len() {
+            if ti == ed.active_tab { continue }
+            for si in 0u64..ed.tabs[ti].splits.len() {
+                if split_buffer_id(ed.tabs[ti].splits[si]) is .Some(bid) {
+                    if editor_find_buffer_idx(ed, bid) is .Some(bi) {
+                        if ed.buffers[bi].dirty && !editor_buffer_referenced_in_tab(ed, ed.active_tab, bid) {
+                            editor_set_status(mut ed, "Unsaved changes in other tab — save with :S or force with :tabonly!", true)
+                            return
+                        }
+                    }
+                }
+            }
+        }
+    }
     let i = ed.tabs.len()
     while i > 0u64 {
         i -= 1u64
         if i != ed.active_tab {
-            editor_close_tab(mut ed, i, false)
+            editor_close_tab(mut ed, i, true)
         }
     }
 }
@@ -883,7 +976,11 @@ pub fn editor_open_path(mut ed: Editor, raw_path: str, opts: OpenOptions = OpenO
             })
             ed.active_split = ed.splits.len() - 1u64
         } else {
+            let scratch_opt = editor_active_replaceable_scratch_idx(ed)
             ed.splits[ed.active_split].content = .Video { video_id: vid }
+            if scratch_opt is .Some(sbi) {
+                editor_remove_buffer_at(mut ed, sbi)
+            }
         }
         ed.focus = .Editor
         ed.mode = .Normal
@@ -913,7 +1010,11 @@ pub fn editor_open_path(mut ed: Editor, raw_path: str, opts: OpenOptions = OpenO
             })
             ed.active_split = ed.splits.len() - 1u64
         } else {
+            let scratch_opt = editor_active_replaceable_scratch_idx(ed)
             ed.splits[ed.active_split].content = .Image { image_idx: img_idx }
+            if scratch_opt is .Some(sbi) {
+                editor_remove_buffer_at(mut ed, sbi)
+            }
         }
         ed.focus = .Editor
         ed.mode = .Normal
@@ -2401,7 +2502,7 @@ priv fn editor_finish_inline_turn(mut ed: Editor, ok: bool, err_msg: str) needs 
         .Complete => {
             push_undo(mut ed.buffers[bi], cpos)
             let end_p = insert_str(mut ed.buffers[bi], cpos, cleaned)
-            if sp < ed.splits.len() {
+            if sp < ed.splits.len() && ed.splits[sp].content == (SplitContent.Text { buffer_id: bid }) {
                 ed.splits[sp].cursor = clamp_pos_io(mut ed.buffers[bi], end_p, false)
             }
             editor_set_ai_review(mut ed, bid, AiReviewMeta {
@@ -2415,7 +2516,7 @@ priv fn editor_finish_inline_turn(mut ed: Editor, ok: bool, err_msg: str) needs 
         .VisualEdit => {
             push_undo(mut ed.buffers[bi], Pos { line: s0, col: 0u64 })
             let next_p = replace_lines(mut ed.buffers[bi], s0, s1, cleaned)
-            if sp < ed.splits.len() {
+            if sp < ed.splits.len() && ed.splits[sp].content == (SplitContent.Text { buffer_id: bid }) {
                 ed.splits[sp].cursor = clamp_pos_io(mut ed.buffers[bi], next_p, false)
             }
             editor_set_ai_review(mut ed, bid, AiReviewMeta {

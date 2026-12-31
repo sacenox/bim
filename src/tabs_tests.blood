@@ -307,5 +307,265 @@ test "tab bar overflow shrinks slots cleanly without overlapping plus button" {
         let last = lay.slots[15u64].clone()
         assert(last.x + last.w <= lay.plus_x + 0.5)
         assert(hit_test_tabbar(lay, lay.plus_x + 10.0, 14.0) == TabBarHit.NewTab)
+
+        // Narrow 640x420 with 12 tabs: widths distributed evenly (within 1px, no lopsided last tab)
+        let m_narrow = Metrics { vp_w: 640.0, vp_h: 420.0, cell_w: 9.0, cell_h: 22.0, chrome_h: 20.0 }
+        let ed_n = editor_new(".", default_config())
+        for _ in 0u64..11u64 {
+            editor_new_tab(mut ed_n, .None)
+        }
+        assert(ed_n.tabs.len() == 12u64)
+        let lay_n = compute_tabbar_layout(ed_n, m_narrow)
+        assert(lay_n.slots.len() == 12u64)
+        let min_w = lay_n.slots[0u64].w
+        let max_w = lay_n.slots[0u64].w
+        for si in 0u64..lay_n.slots.len() {
+            let sw = lay_n.slots[si].w
+            if sw < min_w { min_w = sw }
+            if sw > max_w { max_w = sw }
+            assert(!lay_n.slots[si].show_close)
+        }
+        assert(max_w - min_w <= 1.0)
+        let last_n = lay_n.slots[11u64].clone()
+        assert(last_n.x + last_n.w == lay_n.plus_x)
+        assert(hit_test_tabbar(lay_n, lay_n.plus_x + 10.0, 14.0) == TabBarHit.NewTab)
+    }
+}
+
+test "video splits across tabs preserve references, pause when backgrounded, and clean up on close" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bim_tabs_vid_") catch { _ => { assert(false); return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f1 = std.path.join(tmp.path(), "code.blood")
+        let v1 = std.path.join(tmp.path(), "clip.mp4")
+        let img1 = std.path.join(tmp.path(), "pic.png")
+        std.sys.Fs.write(f1, std.bytes.of_str("let x = 1\n")) catch { _ => assert(false) }
+        std.sys.Fs.write(v1, std.bytes.of_str("")) catch { _ => assert(false) }
+        std.sys.Fs.write(img1, std.bytes.of_str("")) catch { _ => assert(false) }
+
+        let ed = editor_new(tmp.path(), default_config())
+        editor_open_path(mut ed, f1)
+        let bufs_after_f1 = ed.buffers.len()
+
+        // Opening video in a new tab replaces its scratch buffer (no orphan buffer leak)
+        editor_new_tab(mut ed, .Some(v1.clone()))
+        assert(ed.tabs.len() == 2u64)
+        assert(ed.buffers.len() == bufs_after_f1)
+        assert(ed.videos.len() == 1u64)
+        let vid = ed.videos[0u64].id
+        assert(video_id_is_referenced(ed, vid))
+        assert(video_id_is_referenced_in_active_tab(ed, vid))
+
+        // Simulate playing video, then switch to Tab 0:
+        // Video MUST stay referenced across tabs AND enqueue Pause so audio stops!
+        ed.videos[0u64].playing = true
+        editor_switch_tab(mut ed, 0u64)
+        assert(video_id_is_referenced(ed, vid))
+        assert(!video_id_is_referenced_in_active_tab(ed, vid))
+        assert(ed.videos[0u64].pending_cmds.len() == 1u64)
+        assert(ed.videos[0u64].pending_cmds[0u64] == VideoCmd.Pause)
+
+        // Opening an image in a new tab also replaces its scratch buffer cleanly
+        editor_new_tab(mut ed, .Some(img1))
+        assert(ed.tabs.len() == 3u64)
+        assert(ed.buffers.len() == bufs_after_f1)
+
+        // Closing the video tab (tab 1) makes the video unreferenced so host reaps its slot
+        editor_close_tab(mut ed, 1u64, false)
+        assert(!video_id_is_referenced(ed, vid))
+        assert(!video_id_is_referenced_in_active_tab(ed, vid))
+
+        // Video hit-test respects TABBAR_H Y-offset when 2 tabs are open
+        editor_new_tab(mut ed, .Some(v1.clone()))
+        ed.tree.visible = false
+        let vi = editor_active_video_idx(ed).unwrap_or(0u64)
+        ed.videos[vi].duration_ms = 10_000i64
+        ed.videos[vi].has_audio = true
+        let m = Metrics { vp_w: 1200.0, vp_h: 800.0, cell_w: 9.0, cell_h: 22.0, chrome_h: 20.0 }
+        let ms = MouseState {}
+        let body_h = workspace_body_h(ed, m)
+        let vlay = compute_video_pane_layout(0.0, m.vp_w, body_h, ed.videos[vi], ed.config.chrome_font_size.to_f32())
+        let play_cx = vlay.play_x + vlay.play_w * 0.5
+        let play_cy = TABBAR_H + vlay.bar_y + 20.0
+        ed.videos[vi].pending_cmds.clear()
+        let _ = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, play_cx, play_cy, 100u64)
+        assert(ed.videos[vi].pending_cmds.len() == 1u64)
+        assert(ed.videos[vi].pending_cmds[0u64] == VideoCmd.TogglePlay)
+    }
+}
+
+test "ACP agent splits preserve sessions across tab switch and close cleanly on tab close" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bim_tabs_acp_") catch { _ => { assert(false); return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f1 = std.path.join(tmp.path(), "a.blood")
+        let f2 = std.path.join(tmp.path(), "b.blood")
+        std.sys.Fs.write(f1, std.bytes.of_str("fn a() {}\n")) catch { _ => assert(false) }
+        std.sys.Fs.write(f2, std.bytes.of_str("fn b() {}\n")) catch { _ => assert(false) }
+
+        let ed = editor_new(tmp.path(), default_config())
+        editor_open_path(mut ed, f1)
+        editor_new_tab(mut ed, .Some(f2))
+        editor_open_or_toggle_agent(mut ed, .None)
+        assert(ed.acp_sessions.len() == 1u64)
+        let sid = ed.acp_sessions[0u64].id
+        ed.acp_outbox.clear()
+
+        // Switching to Tab 0 preserves the ACP session cleanly
+        editor_switch_tab(mut ed, 0u64)
+        assert(ed.acp_sessions.len() == 1u64)
+        assert(editor_agent_ref_count(ed, sid) == 1u64)
+        assert(ed.acp_outbox.is_empty())
+
+        // Closing Tab 1 via :tabo terminates its ACP session and removes it
+        exec_ex_command(mut ed, "tabo")
+        assert(ed.tabs.len() == 1u64)
+        assert(ed.acp_sessions.is_empty())
+        assert(editor_agent_ref_count(ed, sid) == 0u64)
+        let saw_close = for i in 0u64..ed.acp_outbox.len() {
+            if ed.acp_outbox[i] is AcpWorkerCmd.CloseSession { session_id } {
+                if session_id == sid { break true }
+            }
+        } else { false }
+        assert(saw_close)
+    }
+}
+
+test "unsaved dirty buffers guard tabclose and tabonly unless forced" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bim_tabs_dirty_") catch { _ => { assert(false); return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f1 = std.path.join(tmp.path(), "a.txt")
+        let f2 = std.path.join(tmp.path(), "b.txt")
+        std.sys.Fs.write(f1, std.bytes.of_str("aaa\n")) catch { _ => assert(false) }
+        std.sys.Fs.write(f2, std.bytes.of_str("bbb\n")) catch { _ => assert(false) }
+
+        let ed = editor_new(tmp.path(), default_config())
+        editor_open_path(mut ed, f1)
+        editor_new_tab(mut ed, .Some(f2.clone()))
+        let bid2 = ed.buffers[editor_active_buffer_idx(ed).unwrap_or(0u64)].id
+        if editor_active_buffer_idx(ed) is .Some(bi) {
+            ed.buffers[bi].dirty = true
+        }
+
+        // :tabclose without ! refuses to hide exclusive dirty buffer
+        exec_ex_command(mut ed, "tabclose")
+        assert(ed.tabs.len() == 2u64)
+        assert(ed.status_is_error)
+
+        // Switching to Tab 0 and running :tabonly without ! also refuses
+        editor_switch_tab(mut ed, 0u64)
+        exec_ex_command(mut ed, "tabonly")
+        assert(ed.tabs.len() == 2u64)
+        assert(ed.status_is_error)
+
+        // If dirty buffer is ALSO open in Tab 0, closing Tab 1 without ! succeeds
+        editor_vsplit(mut ed, .Some(f2.clone()))
+        editor_close_tab(mut ed, 1u64, false)
+        assert(ed.tabs.len() == 1u64)
+
+        // Re-open Tab 1 with dirty f2 exclusively, then force-close with :tabclose!
+        editor_close_split_or_buffer(mut ed, false)
+        editor_new_tab(mut ed, .Some(f2.clone()))
+        assert(ed.tabs.len() == 2u64)
+        exec_ex_command(mut ed, "tabclose!")
+        assert(ed.tabs.len() == 1u64)
+        // Dirty buffer remains safely alive in ed.buffers (zero data loss!)
+        assert(editor_find_buffer_idx(ed, bid2).is_some())
+        assert(editor_has_dirty_buffers(ed))
+    }
+}
+
+test "1gt, tree <leader>t, Ex edge cases, and transient UI cleanup across tab switches" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bim_tabs_edge_") catch { _ => { assert(false); return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f1 = std.path.join(tmp.path(), "one.txt")
+        let f2 = std.path.join(tmp.path(), "two.txt")
+        let f3 = std.path.join(tmp.path(), "three.txt")
+        std.sys.Fs.write(f1, std.bytes.of_str("line1\nline2\n")) catch { _ => assert(false) }
+        std.sys.Fs.write(f2, std.bytes.of_str("two1\ntwo2\n")) catch { _ => assert(false) }
+        std.sys.Fs.write(f3, std.bytes.of_str("three1\n")) catch { _ => assert(false) }
+
+        let ed = editor_new(tmp.path(), default_config())
+        editor_open_path(mut ed, f1)
+        editor_new_tab(mut ed, .Some(f2))
+        editor_new_tab(mut ed, .Some(f3))
+        assert(ed.active_tab == 2u64)
+
+        // Regression: 1gt MUST jump to tab 1 (index 0), NOT step forward!
+        handle_key(mut ed, ui.KeyIn.Char { ch: '1' }, ui.Mods {}, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'g' }, ui.Mods {}, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: 't' }, ui.Mods {}, .None)
+        assert(ed.active_tab == 0u64)
+
+        // From tab 1 (index 0), 1gt stays on tab 1 (index 0)
+        handle_key(mut ed, ui.KeyIn.Char { ch: '1' }, ui.Mods {}, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'g' }, ui.Mods {}, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: 't' }, ui.Mods {}, .None)
+        assert(ed.active_tab == 0u64)
+
+        // 99gt is a safe no-op
+        handle_key(mut ed, ui.KeyIn.Char { ch: '9' }, ui.Mods {}, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: '9' }, ui.Mods {}, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'g' }, ui.Mods {}, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: 't' }, ui.Mods {}, .None)
+        assert(ed.active_tab == 0u64)
+
+        // 0gt moves to col 0 then steps forward to tab 2 (index 1)
+        handle_key(mut ed, ui.KeyIn.Char { ch: '0' }, ui.Mods {}, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: 'g' }, ui.Mods {}, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: 't' }, ui.Mods {}, .None)
+        assert(ed.active_tab == 1u64)
+
+        // Regression: <leader>t in File Tree executes tab command without getting stuck in PendingOp.Tab
+        ed.focus = .Tree
+        handle_key(mut ed, ui.KeyIn.Space, ui.Mods {}, .None)
+        handle_key(mut ed, ui.KeyIn.Char { ch: 't' }, ui.Mods {}, .None)
+        assert(ed.pending == PendingOp.Tab)
+        handle_key(mut ed, ui.KeyIn.Char { ch: '3' }, ui.Mods {}, .None)
+        assert(ed.pending == PendingOp.None)
+        assert(ed.active_tab == 2u64)
+
+        // Switching from Visual / Insert / Picker / Config / InlinePrompt / TreePrompt resets cleanly
+        ed.focus = .Editor
+        ed.mode = .Visual { anchor: Pos {} }
+        editor_switch_tab(mut ed, 0u64)
+        assert(ed.mode == Mode.Normal)
+
+        ed.mode = .Insert
+        editor_switch_tab(mut ed, 1u64)
+        assert(ed.mode == Mode.Normal)
+
+        editor_open_picker(mut ed, .OpenBuffers, "")
+        assert(ed.focus == Focus.Picker)
+        editor_switch_tab(mut ed, 0u64)
+        assert(ed.focus == Focus.Editor)
+
+        ed.focus = .Config
+        ed.config_mode = .CaptureLeader
+        editor_switch_tab(mut ed, 1u64)
+        assert(ed.focus == Focus.Editor)
+        assert(ed.config_mode == ConfigMode.Browse)
+
+        editor_inline_open_prompt(mut ed)
+        assert(ed.focus == Focus.InlinePrompt)
+        assert(ed.inline_prompt.active)
+        editor_new_tab(mut ed, .None)
+        assert(ed.focus == Focus.Editor)
+        assert(!ed.inline_prompt.active)
+        editor_close_tab(mut ed, ed.active_tab, false)
+
+        // Ex edge cases: :tcd invalid dir / file, :tabn invalid, :tabc <nr>
+        exec_ex_command(mut ed, "tcd nonexistent_dir_xyz")
+        assert(ed.status_is_error)
+        exec_ex_command(mut ed, "tcd one.txt")
+        assert(ed.status_is_error)
+        exec_ex_command(mut ed, "tabn 99")
+        assert(ed.status_is_error)
+        exec_ex_command(mut ed, "tabn nope")
+        assert(ed.status_is_error)
+        exec_ex_command(mut ed, "tabc 2")
+        assert(ed.tabs.len() == 2u64)
     }
 }

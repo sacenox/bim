@@ -44,7 +44,7 @@ priv fn pending_label(ed: Editor) -> str {
         .Leader => leader_key_label(ed.config.leader_key)
         .Tab => "${leader_key_label(ed.config.leader_key)}t"
         .Window => "Ctrl-w"
-        .Go => "g"
+        .Go { .. } => "g"
         .FindChar { forward, till } => if forward { if till { "t" } else { "f" } } else { if till { "T" } else { "F" } }
         .ReplaceChar => "r"
         .Indent => ">"
@@ -1718,10 +1718,39 @@ priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
     let pct_lbl = scroll_pct_label(ed)
     let pend = pending_label(ed)
 
-    // Subtle ACP indicator badge (dot + agent + live state / pending hunks)
+    // Subtle ACP indicator badge (prefer active tab's agent session, then any active/waiting session, else first)
     let total_hunks = editor_total_pending_ai_hunks(ed)
-    let acp_badge: Option<(ui.Color, str, bool)> = if !ed.acp_sessions.is_empty() {
-        let s0 = ed.acp_sessions[0u64].clone()
+    let badge_sess_idx: Option<u64> = if !ed.acp_sessions.is_empty() {
+        let from_tab: Option<u64> = match editor_find_agent_split_idx(ed) {
+            .Some(sp_i) => match ed.splits[sp_i].content {
+                .Agent { session_id } => editor_find_acp_session_idx(ed, session_id)
+                _ => .None
+            }
+            .None => .None
+        }
+        match from_tab {
+            .Some(si) => .Some(si)
+            .None => {
+                let busy: Option<u64> = for si in 0u64..ed.acp_sessions.len() {
+                    if ed.acp_sessions[si].status == AcpSessionStatus.WaitingPermission
+                        || ed.acp_sessions[si].status == AcpSessionStatus.Running
+                    {
+                        break Option.Some(si)
+                    }
+                } else {
+                    Option.None
+                }
+                match busy {
+                    .Some(si) => .Some(si)
+                    .None => .Some(0u64)
+                }
+            }
+        }
+    } else {
+        .None
+    }
+    let acp_badge: Option<(ui.Color, str, bool)> = if badge_sess_idx is .Some(bsi) {
+        let s0 = ed.acp_sessions[bsi].clone()
         let aid = if !s0.agent_id.is_empty() { s0.agent_id } else { "acp" }
         match s0.status {
             .Running => .Some((t.accent, "${aid} · running", true))
@@ -2816,15 +2845,16 @@ priv fn draw_config_overlay(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
 }
 
 priv fn truncate_tab_title(title: str, max_chars: u64) -> str {
+    if max_chars == 0u64 { return "" }
     let n = char_count(title)
-    if max_chars == 0u64 || n <= max_chars {
+    if n <= max_chars {
         return title.clone()
     }
-    if max_chars <= 3u64 {
-        return slice_chars(title, 0u64, max_chars)
+    if max_chars == 1u64 {
+        return slice_chars(title, 0u64, 1u64)
     }
-    let out = slice_chars(title, 0u64, max_chars - 3u64)
-    out.push("...")
+    let out = slice_chars(title, 0u64, max_chars - 1u64)
+    out.push("…")
     out
 }
 
@@ -2879,7 +2909,7 @@ priv fn draw_tabbar(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
     })
     let plus_plain_st = v.style(ui.Style {})
     let plus_hov_st = v.style(ui.Style { bg: .Some(t.raised) })
-    let char_px = pt * 0.64
+    let lbl_clip_st = v.style(ui.Style { clip_children: true })
 
     v.row("tabbar", ui.Box { h: .Fixed { pt: TABBAR_CONTENT_H }, align: .Center, style: bar_st }) { mut v =>
         for si in 0u64..layout.slots.len() {
@@ -2897,14 +2927,19 @@ priv fn draw_tabbar(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
             }
             let left_edge = is_active && si > 0u64
             let right_edge = is_active
-            let pad_l = if left_edge && TAB_PAD_L >= 1.0 { TAB_PAD_L - 1.0 } else { TAB_PAD_L }
-            let pad_r = if right_edge && TAB_PAD_R >= 1.0 { TAB_PAD_R - 1.0 } else { TAB_PAD_R }
-            let dirty_w: f32 = if slot.dirty { TAB_DIRTY_RESERVE } else { 0.0 }
-            let reserve = TAB_PAD_L + dirty_w + TAB_CLOSE_GAP + TAB_CLOSE_W + TAB_PAD_R
-            let avail_txt_w = if slot.w > reserve { slot.w - reserve } else { 12.0 }
-            let max_chars = if char_px > 1.0 { (avail_txt_w / char_px).to_u64() } else { 8u64 }
-            let max_chars_clamped = if max_chars < 3u64 { 3u64 } else { max_chars }
-            let label = truncate_tab_title(slot.title, max_chars_clamped)
+            let compact = slot.w < 80.0
+            let base_pad_l: f32 = if compact { 6.0 } else { TAB_PAD_L }
+            let base_pad_r: f32 = if compact { 6.0 } else { TAB_PAD_R }
+            let pad_l = if left_edge && base_pad_l >= 1.0 { base_pad_l - 1.0 } else { base_pad_l }
+            let pad_r = if right_edge && base_pad_r >= 1.0 { base_pad_r - 1.0 } else { base_pad_r }
+            let body_gap: f32 = if compact { 0.0 } else { TAB_CLOSE_GAP }
+            let dirty_w: f32 = if slot.dirty { if compact { 10.0 } else { TAB_DIRTY_RESERVE } } else { 0.0 }
+            let close_reserve: f32 = if compact { 0.0 } else { TAB_CLOSE_GAP + TAB_CLOSE_W }
+            let reserve = base_pad_l + dirty_w + close_reserve + base_pad_r
+            let avail_txt_w = if slot.w > reserve { slot.w - reserve } else { 0.0 }
+            let char_px = if is_active { pt * 0.64 } else { pt * 0.60 }
+            let max_chars = if char_px > 1.0 && avail_txt_w >= char_px { (avail_txt_w / char_px).to_u64() } else { 0u64 }
+            let label = truncate_tab_title(slot.title, max_chars)
             let txt_st = if is_active {
                 act_txt_st
             } else if is_hov_tab {
@@ -2928,14 +2963,16 @@ priv fn draw_tabbar(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
                         h: .Fill,
                         align: .Center,
                         justify: .SpaceBetween,
-                        gap: TAB_CLOSE_GAP,
+                        gap: body_gap,
                         pad: ui.Insets { left: pad_l, top: 0.0, right: pad_r, bottom: 1.0 },
                     }) { mut v =>
-                        v.row("tb_l", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                        v.row("tb_l", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: if compact { 4.0 } else { 7.0 }, style: lbl_clip_st }) { mut v =>
                             if slot.dirty {
                                 v.rect("tb_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dirty_dot_st })
                             }
-                            v.text("tb_lbl", label, txt_st)
+                            if !label.is_empty() {
+                                v.text("tb_lbl", label, txt_st)
+                            }
                         }
                         if slot.show_close {
                             let c_st = if is_hov_close {
@@ -2955,7 +2992,7 @@ priv fn draw_tabbar(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
                                     v.image("tb_xi", ui.Size { w: 11.0, h: 11.0 }, c_ico)
                                 }
                             }
-                        } else {
+                        } else if !compact {
                             v.rect("tb_xsp", ui.Box { w: .Fixed { pt: TAB_CLOSE_W }, h: .Fixed { pt: 1.0 } })
                         }
                     }

@@ -375,7 +375,7 @@ pub enum PendingOp {
     Leader,
     Tab,
     Window,
-    Go,
+    Go { pub had_count: bool },
     FindChar { pub forward: bool, pub till: bool },
     ReplaceChar,
     Indent,

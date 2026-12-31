@@ -600,10 +600,25 @@ pub fn sync_video_cmds_host(mut asset: VideoAsset, mut sh: ui.Window) -> bool ne
     changed
 }
 
-priv fn video_id_is_referenced(ed: Editor, vid: VideoId) -> bool {
+pub fn video_id_is_referenced_in_active_tab(ed: Editor, vid: VideoId) -> bool {
     for si in 0u64..ed.splits.len() {
         if ed.splits[si].content == (SplitContent.Video { video_id: vid }) {
             return true
+        }
+    }
+    false
+}
+
+pub fn video_id_is_referenced(ed: Editor, vid: VideoId) -> bool {
+    if video_id_is_referenced_in_active_tab(ed, vid) {
+        return true
+    }
+    for ti in 0u64..ed.tabs.len() {
+        if ti == ed.active_tab { continue }
+        for si in 0u64..ed.tabs[ti].splits.len() {
+            if ed.tabs[ti].splits[si].content == (SplitContent.Video { video_id: vid }) {
+                return true
+            }
         }
     }
     false
@@ -643,11 +658,12 @@ pub fn reap_unreferenced_videos_host(mut ed: Editor, mut sh: ui.Window) -> bool 
 pub fn sync_videos_host(mut ed: Editor, mut sh: ui.Window, now_ns: u64) -> bool needs { ui.WindowHost, video.Native } {
     let changed = reap_unreferenced_videos_host(mut ed, mut sh)
     for vi in 0u64..ed.videos.len() {
+        let in_active = video_id_is_referenced_in_active_tab(ed, ed.videos[vi].id)
         if !ed.videos[vi].opened {
             if ed.videos[vi].slot is .None {
                 ed.videos[vi].slot = slot_pool_alloc(mut ed.external_slots)
             }
-            if sync_video_open_host(mut ed.videos[vi], mut sh, true) {
+            if sync_video_open_host(mut ed.videos[vi], mut sh, in_active) {
                 ed.videos[vi].last_clock_poll_ns = now_ns
                 changed = true
             }
@@ -661,13 +677,13 @@ pub fn sync_videos_host(mut ed: Editor, mut sh: ui.Window, now_ns: u64) -> bool 
                 if ed.videos[vi].slot is .None {
                     ed.videos[vi].slot = slot_pool_alloc(mut ed.external_slots)
                 }
-                if sync_video_open_host(mut ed.videos[vi], mut sh, true) {
+                if sync_video_open_host(mut ed.videos[vi], mut sh, in_active) {
                     ed.videos[vi].last_clock_poll_ns = now_ns
                     changed = true
                 }
             }
         }
-        if ed.videos[vi].playing {
+        if ed.videos[vi].playing && in_active {
             let slot_opt = ed.videos[vi].slot
             let prev_playing = ed.videos[vi].playing
             let prev_eof = ed.videos[vi].eof

@@ -209,7 +209,7 @@ pub fn compute_tabbar_layout(ed: Editor, m: Metrics) -> TabBarLayout {
     if sum_nat <= tabs_avail {
         for i in 0u64..n {
             let w = nat_widths[i]
-            let show_close = (i == ed.active_tab || hov_idx == .Some(i)) && w >= 60.0
+            let show_close = (i == ed.active_tab || hov_idx == .Some(i)) && w >= 80.0
             let close_w = if show_close { TAB_CLOSE_W } else { 0.0 }
             let close_x = if show_close { x + w - TAB_PAD_R - TAB_CLOSE_W } else { x + w }
             let title = if i < titles.len() { titles[i].clone() } else { "[No Name]" }
@@ -226,16 +226,18 @@ pub fn compute_tabbar_layout(ed: Editor, m: Metrics) -> TabBarLayout {
             x += w
         }
     } else {
-        let used: f32 = 0.0
+        let avail_u = tabs_avail.to_u64()
+        let base_widths: Vec<u64> = []
+        let used_u = 0u64
         for i in 0u64..n {
-            let w = if i + 1u64 == n {
-                if tabs_avail > used { tabs_avail - used } else { 0.0 }
-            } else {
-                let scaled = if sum_nat > 0.0 { tabs_avail * (nat_widths[i] / sum_nat) } else { 0.0 }
-                scaled.to_u64().to_f32()
-            }
-            used += w
-            let show_close = (i == ed.active_tab || hov_idx == .Some(i)) && w >= 60.0
+            let w_u = if sum_nat > 0.0 { (tabs_avail * (nat_widths[i] / sum_nat)).to_u64() } else { 0u64 }
+            base_widths.push(w_u)
+            used_u += w_u
+        }
+        let rem = if avail_u > used_u { avail_u - used_u } else { 0u64 }
+        for i in 0u64..n {
+            let w = (base_widths[i] + if i < rem { 1u64 } else { 0u64 }).to_f32()
+            let show_close = (i == ed.active_tab || hov_idx == .Some(i)) && w >= 80.0
             let close_w = if show_close { TAB_CLOSE_W } else { 0.0 }
             let close_x = if show_close { x + w - TAB_PAD_R - TAB_CLOSE_W } else { x + w }
             let title = if i < titles.len() { titles[i].clone() } else { "[No Name]" }
