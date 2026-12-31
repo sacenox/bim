@@ -3,6 +3,18 @@ namespace bim
 pub const FONT_SIZE_MIN: u64 = 10u64
 pub const FONT_SIZE_MAX: u64 = 32u64
 
+pub fn default_acp_agents() -> Vec<AcpAgentConfig> {
+    [
+        AcpAgentConfig {
+            id: "agy",
+            name: "Antigravity",
+            command: "agy",
+            args: ["acp"],
+            env: [],
+        },
+    ]
+}
+
 @derive(Eq)
 pub struct Config {
     pub theme: ThemeId = .Blood,
@@ -17,10 +29,121 @@ pub struct Config {
     pub soft_wrap: bool = true,
     pub tab_width: u64 = 2u64,
     pub sidebar_width: u64 = 260u64,
+    pub acp_default: str = "agy",
+    pub acp_inline: str = "",
+    pub acp_permission_mode: AcpPermissionMode = .Ask,
+    pub acp_agents: Vec<AcpAgentConfig> = [
+        AcpAgentConfig {
+            id: "agy",
+            name: "Antigravity",
+            command: "agy",
+            args: ["acp"],
+            env: [],
+        },
+    ],
 }
 
 pub fn default_config() -> Config {
     Config {}
+}
+
+pub fn acp_format_args(args: [str]) -> str {
+    let out = ""
+    for i in 0u64..args.len() {
+        if i > 0u64 { out.push(" ") }
+        let a = args[i]
+        let needs_quote = a.is_empty() || a.contains(" ") || a.contains("\t")
+        if needs_quote {
+            out.push("\"")
+            let bytes: [u8] = a
+            for bi in 0u64..bytes.len() {
+                if bytes[bi] == '"' || bytes[bi] == '\\' {
+                    out.push("\\")
+                }
+                out.push(encode_char(bytes[bi].to_u32()))
+            }
+            out.push("\"")
+        } else {
+            out.push(a)
+        }
+    }
+    out
+}
+
+pub fn acp_parse_args(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = raw
+    let n = bytes.len()
+    let i = 0u64
+    while i < n {
+        while i < n && (bytes[i] == ' ' || bytes[i] == '\t') {
+            i += 1u64
+        }
+        if i >= n { break }
+        let cur = std.bytes.Bytes.new()
+        let quote: u8 = 0u8
+        while i < n {
+            let b = bytes[i]
+            if quote != 0u8 {
+                if b == '\\' && quote == '"' && i + 1u64 < n {
+                    i += 1u64
+                    cur.push_byte(bytes[i])
+                    i += 1u64
+                    continue
+                }
+                if b == quote {
+                    quote = 0u8
+                    i += 1u64
+                    continue
+                }
+                cur.push_byte(b)
+                i += 1u64
+            } else if b == ' ' || b == '\t' {
+                break
+            } else if b == '"' || b == '\'' {
+                quote = b
+                i += 1u64
+            } else {
+                cur.push_byte(b)
+                i += 1u64
+            }
+        }
+        out.push(std.text.from_utf8_lossy(cur.view_of()))
+    }
+    out
+}
+
+pub fn acp_agent_command_preview(ag: AcpAgentConfig) -> str {
+    let cmd = ag.command.trim()
+    if cmd.is_empty() { return "(no command)" }
+    if ag.args.is_empty() { return cmd }
+    let joined = acp_format_args(ag.args.view_of())
+    "${cmd} ${joined}"
+}
+
+pub fn resolve_acp_agent(cfg: Config, preferred_id: str) -> Option<AcpAgentConfig> {
+    let target = if !preferred_id.is_empty() {
+        preferred_id
+    } else {
+        cfg.acp_default.clone()
+    }
+    let fallback: Option<AcpAgentConfig> = .None
+    for i in 0u64..cfg.acp_agents.len() {
+        let ag = cfg.acp_agents[i].clone()
+        if ag.command.trim().is_empty() { continue }
+        if !target.is_empty() && ag.id == target {
+            return .Some(ag)
+        }
+        if fallback is .None {
+            fallback = .Some(ag)
+        }
+    }
+    fallback
+}
+
+pub fn resolve_acp_inline_agent(cfg: Config) -> Option<AcpAgentConfig> {
+    let pref = if !cfg.acp_inline.is_empty() { cfg.acp_inline.clone() } else { cfg.acp_default.clone() }
+    resolve_acp_agent(cfg, pref)
 }
 
 pub fn effective_code_font(cfg: Config) -> str {
@@ -73,6 +196,67 @@ priv fn parse_accent_pref(raw: str) -> AccentPref {
     .Preset { name: s }
 }
 
+priv fn parse_toml_str_array(arr: Vec<toml.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..arr.len() {
+        if arr[i] is toml.Value.Str { v } {
+            out.push(v.clone())
+        }
+    }
+    out
+}
+
+priv fn parse_acp_table(mut cfg: Config, acp_tbl: toml.Value) {
+    if acp_tbl.get_str("default_agent") is .Some(v) {
+        cfg.acp_default = v.trim()
+    } else if acp_tbl.get_str("default") is .Some(v) {
+        cfg.acp_default = v.trim()
+    }
+    if acp_tbl.get_str("inline_agent") is .Some(v) {
+        cfg.acp_inline = v.trim()
+    } else if acp_tbl.get_str("inline") is .Some(v) {
+        cfg.acp_inline = v.trim()
+    }
+    if acp_tbl.get_str("permission_mode") is .Some(v) {
+        cfg.acp_permission_mode = acp_permission_mode_from_name(v)
+    }
+    if acp_tbl.get_array("agents") is .Some(items) {
+        let agents: Vec<AcpAgentConfig> = []
+        for i in 0u64..items.len() {
+            let item = items[i].clone()
+            if item is toml.Value.Table { .. } {
+                let id = item.get_str("id").unwrap_or("").trim()
+                let name = item.get_str("name").unwrap_or("").trim()
+                let command = item.get_str("command").unwrap_or("").trim()
+                let args = match item.get_array("args") {
+                    .Some(a) => parse_toml_str_array(a)
+                    .None => []
+                }
+                let env = match item.get_array("env") {
+                    .Some(e) => parse_toml_str_array(e)
+                    .None => []
+                }
+                let final_id = if !id.is_empty() {
+                    id
+                } else if !name.is_empty() {
+                    lower_ascii(name)
+                } else {
+                    "agent-${i + 1u64}"
+                }
+                let final_name = if !name.is_empty() { name } else { final_id.clone() }
+                agents.push(AcpAgentConfig {
+                    id: final_id,
+                    name: final_name,
+                    command,
+                    args,
+                    env,
+                })
+            }
+        }
+        cfg.acp_agents = agents
+    }
+}
+
 pub fn parse_config(raw: str) -> Config {
     let cfg = default_config()
     let parsed = try toml.parse(raw)
@@ -118,11 +302,23 @@ pub fn parse_config(raw: str) -> Config {
     if val.get_int("sidebar_width") is .Some(v) {
         cfg.sidebar_width = clamp_u64(v, 160u64, 520u64)
     }
+    if val.get_table("acp") is .Some(acp_tbl) {
+        parse_acp_table(mut cfg, acp_tbl)
+    }
     cfg
 }
 
 priv fn bool_str(v: bool) -> str {
     if v { "true" } else { "false" }
+}
+
+priv fn push_toml_str_array(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte('[')
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(toml.format_toml_string(items[i]))
+    }
+    out.push_byte(']')
 }
 
 pub fn serialize_config(cfg: Config) -> str {
@@ -157,6 +353,30 @@ pub fn serialize_config(cfg: Config) -> str {
     out.push_u64(cfg.tab_width)
     out.push_str("\nsidebar_width = ")
     out.push_u64(cfg.sidebar_width)
+
+    out.push_str("\n\n[acp]\ndefault_agent = ")
+    out.push_str(toml.format_toml_string(cfg.acp_default))
+    out.push_str("\ninline_agent = ")
+    out.push_str(toml.format_toml_string(cfg.acp_inline))
+    out.push_str("\npermission_mode = ")
+    out.push_str(toml.format_toml_string(acp_permission_mode_name(cfg.acp_permission_mode)))
+    if cfg.acp_agents.is_empty() {
+        out.push_str("\nagents = []")
+    } else {
+        for i in 0u64..cfg.acp_agents.len() {
+            let ag = cfg.acp_agents[i].clone()
+            out.push_str("\n\n[[acp.agents]]\nid = ")
+            out.push_str(toml.format_toml_string(ag.id))
+            out.push_str("\nname = ")
+            out.push_str(toml.format_toml_string(ag.name))
+            out.push_str("\ncommand = ")
+            out.push_str(toml.format_toml_string(ag.command))
+            out.push_str("\nargs = ")
+            push_toml_str_array(mut out, ag.args.view_of())
+            out.push_str("\nenv = ")
+            push_toml_str_array(mut out, ag.env.view_of())
+        }
+    }
     out.push_byte('\n')
     match try out.to_str() {
         .Ok(s) => s

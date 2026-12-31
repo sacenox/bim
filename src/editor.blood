@@ -88,6 +88,13 @@ pub struct Editor {
     pub picker: PickerState = PickerState {},
     pub config_row: ConfigRow = .Theme,
     pub config_mode: ConfigMode = .Browse,
+    pub config_tab: ConfigTab = .General,
+    pub acp_cfg_row: AcpConfigRow = .Profiles,
+    pub acp_cfg_selected: u64 = 0u64,
+    pub acp_cfg_edit_buf: str = "",
+    pub acp_probe_gen: u64 = 0u64,
+    pub acp_probe_pending: Option<AcpProbeReq> = .None,
+    pub acp_probe_status: Map<str, AcpProbeState> = Map.new(),
     pub font_picker: FontPickerState = FontPickerState {},
     pub system_fonts: Vec<FontFamily> = [],
     pub system_fonts_loaded: bool = false,
@@ -1243,6 +1250,235 @@ pub fn editor_apply_config_adjust(mut ed: Editor, row: ConfigRow, delta: i64) ne
     }
 }
 
+pub fn acp_config_row_step(cur: AcpConfigRow, delta: i64) -> AcpConfigRow {
+    let rows: Vec<AcpConfigRow> = [
+        .Profiles,
+        .Name,
+        .Command,
+        .Args,
+        .DefaultAgent,
+        .InlineAgent,
+        .Permissions,
+        .Actions,
+    ]
+    let idx = 0u64
+    for i in 0u64..rows.len() {
+        if rows[i] == cur {
+            idx = i
+            break
+        }
+    }
+    let next = idx.to_i64() + delta
+    if next < 0 { return rows[0u64] }
+    if next.to_u64() >= rows.len() { return rows[rows.len() - 1u64] }
+    rows[next.to_u64()]
+}
+
+pub fn editor_acp_selected_idx(ed: Editor) -> Option<u64> {
+    if ed.config.acp_agents.is_empty() { return .None }
+    if ed.acp_cfg_selected < ed.config.acp_agents.len() {
+        .Some(ed.acp_cfg_selected)
+    } else {
+        .Some(ed.config.acp_agents.len() - 1u64)
+    }
+}
+
+pub fn editor_acp_probe_state(ed: Editor, agent_id: str) -> AcpProbeState {
+    match ed.acp_probe_status.lookup(agent_id) {
+        .Some(st) => st.clone()
+        .None => .Idle
+    }
+}
+
+pub fn editor_acp_select_profile(mut ed: Editor, idx: u64) {
+    if ed.config.acp_agents.is_empty() {
+        ed.acp_cfg_selected = 0u64
+        return
+    }
+    let clamped = if idx >= ed.config.acp_agents.len() {
+        ed.config.acp_agents.len() - 1u64
+    } else {
+        idx
+    }
+    ed.acp_cfg_selected = clamped
+    ed.config_mode = .Browse
+    ed.acp_cfg_edit_buf = ""
+}
+
+priv fn acp_next_custom_id(cfg: Config) -> str {
+    let n = cfg.acp_agents.len() + 1u64
+    loop {
+        let cand = "custom-${n}"
+        let exists = for i in 0u64..cfg.acp_agents.len() {
+            if cfg.acp_agents[i].id == cand { break true }
+        } else { false }
+        if !exists { return cand }
+        n += 1u64
+    }
+}
+
+pub fn editor_acp_add_profile(mut ed: Editor) needs { std.sys.Env, std.sys.Fs } {
+    let id = acp_next_custom_id(ed.config)
+    let was_empty = ed.config.acp_agents.is_empty()
+    ed.config.acp_agents.push(AcpAgentConfig {
+        id: id.clone(),
+        name: "Custom ACP",
+        command: "",
+        args: [],
+        env: [],
+    })
+    ed.acp_cfg_selected = ed.config.acp_agents.len() - 1u64
+    if was_empty || ed.config.acp_default.is_empty() {
+        ed.config.acp_default = id
+    }
+    ed.acp_cfg_row = .Name
+    ed.config_mode = .Browse
+    editor_persist_config(mut ed)
+}
+
+pub fn editor_acp_remove_profile(mut ed: Editor) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(idx) = editor_acp_selected_idx(ed) else { return }
+    let removed_id = ed.config.acp_agents[idx].id.clone()
+    let next: Vec<AcpAgentConfig> = []
+    for i in 0u64..ed.config.acp_agents.len() {
+        if i != idx {
+            next.push(ed.config.acp_agents[i].clone())
+        }
+    }
+    ed.config.acp_agents = next
+    let _ = ed.acp_probe_status.remove(removed_id)
+    if ed.config.acp_default == removed_id {
+        ed.config.acp_default = if !ed.config.acp_agents.is_empty() {
+            ed.config.acp_agents[0u64].id.clone()
+        } else {
+            ""
+        }
+    }
+    if ed.config.acp_inline == removed_id {
+        ed.config.acp_inline = ""
+    }
+    if ed.config.acp_agents.is_empty() {
+        ed.acp_cfg_selected = 0u64
+    } else if ed.acp_cfg_selected >= ed.config.acp_agents.len() {
+        ed.acp_cfg_selected = ed.config.acp_agents.len() - 1u64
+    }
+    ed.config_mode = .Browse
+    ed.acp_cfg_edit_buf = ""
+    editor_persist_config(mut ed)
+}
+
+pub fn editor_acp_start_edit(mut ed: Editor, field: AcpEditField) {
+    let .Some(idx) = editor_acp_selected_idx(ed) else { return }
+    ed.acp_cfg_row = match field {
+        .Name => .Name
+        .Command => .Command
+        .Args => .Args
+    }
+    ed.acp_cfg_edit_buf = match field {
+        .Name => ed.config.acp_agents[idx].name.clone()
+        .Command => ed.config.acp_agents[idx].command.clone()
+        .Args => acp_format_args(ed.config.acp_agents[idx].args.view_of())
+    }
+    ed.config_mode = .EditAcpField { field }
+}
+
+pub fn editor_acp_commit_edit(mut ed: Editor) needs { std.sys.Env, std.sys.Fs } {
+    let ConfigMode.EditAcpField { field } = ed.config_mode else { return }
+    let .Some(idx) = editor_acp_selected_idx(ed) else {
+        ed.config_mode = .Browse
+        return
+    }
+    let val = ed.acp_cfg_edit_buf.trim()
+    match field {
+        .Name => {
+            if !val.is_empty() {
+                ed.config.acp_agents[idx].name = val
+            }
+        }
+        .Command => {
+            ed.config.acp_agents[idx].command = val
+            let aid = ed.config.acp_agents[idx].id.clone()
+            let _ = ed.acp_probe_status.remove(aid)
+        }
+        .Args => {
+            ed.config.acp_agents[idx].args = acp_parse_args(val)
+            let aid = ed.config.acp_agents[idx].id.clone()
+            let _ = ed.acp_probe_status.remove(aid)
+        }
+    }
+    ed.config_mode = .Browse
+    ed.acp_cfg_edit_buf = ""
+    editor_persist_config(mut ed)
+}
+
+pub fn editor_acp_toggle_default(mut ed: Editor) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(idx) = editor_acp_selected_idx(ed) else { return }
+    let aid = ed.config.acp_agents[idx].id.clone()
+    if ed.config.acp_default == aid {
+        ed.config.acp_default = ""
+    } else {
+        ed.config.acp_default = aid
+    }
+    editor_persist_config(mut ed)
+}
+
+pub fn editor_acp_cycle_inline(mut ed: Editor, delta: i64) needs { std.sys.Env, std.sys.Fs } {
+    let total = ed.config.acp_agents.len() + 1u64
+    let cur = 0u64
+    if !ed.config.acp_inline.is_empty() {
+        for i in 0u64..ed.config.acp_agents.len() {
+            if ed.config.acp_agents[i].id == ed.config.acp_inline {
+                cur = i + 1u64
+                break
+            }
+        }
+    }
+    let n = total.to_i64()
+    let next = ((cur.to_i64() + delta) % n + n) % n
+    if next == 0 {
+        ed.config.acp_inline = ""
+    } else {
+        ed.config.acp_inline = ed.config.acp_agents[(next - 1).to_u64()].id.clone()
+    }
+    editor_persist_config(mut ed)
+}
+
+pub fn editor_acp_inline_label(cfg: Config) -> str {
+    if cfg.acp_inline.is_empty() {
+        if !cfg.acp_default.is_empty() {
+            return "Same (${cfg.acp_default})"
+        }
+        return "Same (default)"
+    }
+    for i in 0u64..cfg.acp_agents.len() {
+        if cfg.acp_agents[i].id == cfg.acp_inline {
+            return "${cfg.acp_agents[i].name} (${cfg.acp_agents[i].id})"
+        }
+    }
+    cfg.acp_inline.clone()
+}
+
+pub fn editor_acp_set_permission(mut ed: Editor, mode: AcpPermissionMode) needs { std.sys.Env, std.sys.Fs } {
+    ed.config.acp_permission_mode = mode
+    editor_persist_config(mut ed)
+}
+
+pub fn editor_acp_request_probe(mut ed: Editor) needs { std.sys.Env } {
+    let .Some(idx) = editor_acp_selected_idx(ed) else { return }
+    let ag = ed.config.acp_agents[idx].clone()
+    ed.acp_probe_gen += 1u64
+    ed.acp_probe_status.insert(ag.id.clone(), .Testing)
+    let merged_env = acp_merge_env_overrides(ag.env.view_of())
+    ed.acp_probe_pending = .Some(AcpProbeReq {
+        gen: ed.acp_probe_gen,
+        agent_id: ag.id,
+        command: ag.command,
+        args: ag.args,
+        merged_env,
+        cwd: ed.cwd.clone(),
+    })
+}
+
 pub fn editor_apply_ui_msg(mut ed: Editor, msg: Msg) needs { std.sys.Env, std.sys.Fs } {
     match msg {
         .Noop => ()
@@ -1329,6 +1565,59 @@ pub fn editor_apply_ui_msg(mut ed: Editor, msg: Msg) needs { std.sys.Env, std.sy
         .ConfigStartLeaderCapture => {
             ed.config_row = .LeaderKey
             ed.config_mode = if ed.config_mode == ConfigMode.CaptureLeader { .Browse } else { .CaptureLeader }
+        }
+        .ConfigSetTab { tab } => {
+            ed.config_tab = tab
+            ed.config_mode = .Browse
+            ed.acp_cfg_edit_buf = ""
+        }
+        .ConfigAcpSelectProfile { idx } => {
+            ed.acp_cfg_row = .Profiles
+            editor_acp_select_profile(mut ed, idx)
+        }
+        .ConfigAcpAddProfile => {
+            editor_acp_add_profile(mut ed)
+        }
+        .ConfigAcpRemoveProfile => {
+            editor_acp_remove_profile(mut ed)
+        }
+        .ConfigAcpSelectRow { row } => {
+            if ed.config_mode is ConfigMode.EditAcpField { .. } {
+                editor_acp_commit_edit(mut ed)
+            }
+            ed.acp_cfg_row = row
+        }
+        .ConfigAcpStartEdit { field } => {
+            if ed.config_mode is ConfigMode.EditAcpField { field: cur_f } {
+                if cur_f != field {
+                    editor_acp_commit_edit(mut ed)
+                    editor_acp_start_edit(mut ed, field)
+                }
+            } else {
+                editor_acp_start_edit(mut ed, field)
+            }
+        }
+        .ConfigAcpToggleDefault => {
+            ed.acp_cfg_row = .DefaultAgent
+            ed.config_mode = .Browse
+            editor_acp_toggle_default(mut ed)
+        }
+        .ConfigAcpCycleInline { delta } => {
+            ed.acp_cfg_row = .InlineAgent
+            ed.config_mode = .Browse
+            editor_acp_cycle_inline(mut ed, delta)
+        }
+        .ConfigAcpSetPermission { mode } => {
+            ed.acp_cfg_row = .Permissions
+            ed.config_mode = .Browse
+            editor_acp_set_permission(mut ed, mode)
+        }
+        .ConfigAcpTestConnection => {
+            if ed.config_mode is ConfigMode.EditAcpField { .. } {
+                editor_acp_commit_edit(mut ed)
+            }
+            ed.acp_cfg_row = .Actions
+            editor_acp_request_probe(mut ed)
         }
         .ToggleSidebar => {
             ed.tree.visible = !ed.tree.visible

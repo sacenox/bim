@@ -177,6 +177,149 @@ priv fn handle_config_font_picker_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mo
     }
 }
 
+priv fn handle_config_acp_edit_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Env, std.sys.Fs } {
+    if is_paste_shortcut(key, mods) {
+        if paste_single_line(ed) is .Some(txt) {
+            ed.acp_cfg_edit_buf.push(txt)
+        }
+        return
+    }
+    if mods.ctrl || mods.cmd {
+        if key is ui.KeyIn.Char { ch } {
+            if ch == 'c' {
+                ed.config_mode = .Browse
+                ed.acp_cfg_edit_buf = ""
+            } else if ch == 'u' {
+                ed.acp_cfg_edit_buf = ""
+            }
+        }
+        return
+    }
+    match key {
+        .Escape => {
+            ed.config_mode = .Browse
+            ed.acp_cfg_edit_buf = ""
+        }
+        .Enter => {
+            editor_acp_commit_edit(mut ed)
+        }
+        .Backspace => {
+            ed.acp_cfg_edit_buf = pop_last_char(ed.acp_cfg_edit_buf)
+        }
+        .Space => {
+            ed.acp_cfg_edit_buf.push(" ")
+        }
+        .Char { ch } => {
+            if ch >= 32u32 {
+                ed.acp_cfg_edit_buf.push(encode_char(ch))
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn handle_config_acp_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Env, std.sys.Fs } {
+    if mods.ctrl || mods.cmd { return }
+    match key {
+        .Escape => {
+            ed.focus = .Editor
+            ed.config_mode = .Browse
+        }
+        .Tab => {
+            ed.config_tab = .General
+            ed.config_mode = .Browse
+        }
+        .Down => {
+            ed.acp_cfg_row = acp_config_row_step(ed.acp_cfg_row, 1)
+        }
+        .Up => {
+            ed.acp_cfg_row = acp_config_row_step(ed.acp_cfg_row, -1)
+        }
+        .Left => {
+            match ed.acp_cfg_row {
+                .Profiles => {
+                    if !ed.config.acp_agents.is_empty() {
+                        let cur = editor_acp_selected_idx(ed).unwrap_or(0u64)
+                        let next = if cur == 0u64 { ed.config.acp_agents.len() - 1u64 } else { cur - 1u64 }
+                        editor_acp_select_profile(mut ed, next)
+                    }
+                }
+                .DefaultAgent => { editor_acp_toggle_default(mut ed) }
+                .InlineAgent => { editor_acp_cycle_inline(mut ed, -1) }
+                .Permissions => {
+                    editor_acp_set_permission(mut ed, acp_permission_mode_step(ed.config.acp_permission_mode, -1))
+                }
+                _ => ()
+            }
+        }
+        .Right => {
+            match ed.acp_cfg_row {
+                .Profiles => {
+                    if !ed.config.acp_agents.is_empty() {
+                        let cur = editor_acp_selected_idx(ed).unwrap_or(0u64)
+                        let next = (cur + 1u64) % ed.config.acp_agents.len()
+                        editor_acp_select_profile(mut ed, next)
+                    }
+                }
+                .DefaultAgent => { editor_acp_toggle_default(mut ed) }
+                .InlineAgent => { editor_acp_cycle_inline(mut ed, 1) }
+                .Permissions => {
+                    editor_acp_set_permission(mut ed, acp_permission_mode_step(ed.config.acp_permission_mode, 1))
+                }
+                _ => ()
+            }
+        }
+        .Enter | .Space => {
+            match ed.acp_cfg_row {
+                .Profiles => {
+                    if ed.config.acp_agents.is_empty() {
+                        editor_acp_add_profile(mut ed)
+                    } else {
+                        let cur = editor_acp_selected_idx(ed).unwrap_or(0u64)
+                        let next = (cur + 1u64) % ed.config.acp_agents.len()
+                        editor_acp_select_profile(mut ed, next)
+                    }
+                }
+                .Name => { editor_acp_start_edit(mut ed, .Name) }
+                .Command => { editor_acp_start_edit(mut ed, .Command) }
+                .Args => { editor_acp_start_edit(mut ed, .Args) }
+                .DefaultAgent => { editor_acp_toggle_default(mut ed) }
+                .InlineAgent => { editor_acp_cycle_inline(mut ed, 1) }
+                .Permissions => {
+                    editor_acp_set_permission(mut ed, acp_permission_mode_step(ed.config.acp_permission_mode, 1))
+                }
+                .Actions => { editor_acp_request_probe(mut ed) }
+            }
+        }
+        .Delete => {
+            if ed.acp_cfg_row == AcpConfigRow.Profiles || ed.acp_cfg_row == AcpConfigRow.Actions {
+                editor_acp_remove_profile(mut ed)
+            }
+        }
+        .Char { ch } => {
+            if ch == 'q' {
+                ed.focus = .Editor
+                ed.config_mode = .Browse
+            } else if ch == 'j' {
+                ed.acp_cfg_row = acp_config_row_step(ed.acp_cfg_row, 1)
+            } else if ch == 'k' {
+                ed.acp_cfg_row = acp_config_row_step(ed.acp_cfg_row, -1)
+            } else if ch == 'h' {
+                handle_config_acp_key(mut ed, .Left, mods)
+            } else if ch == 'l' {
+                handle_config_acp_key(mut ed, .Right, mods)
+            } else if ch == 't' {
+                editor_acp_request_probe(mut ed)
+            } else if ch == 'a' {
+                editor_acp_add_profile(mut ed)
+            } else if ch == 'x' {
+                editor_acp_remove_profile(mut ed)
+            }
+        }
+        _ => ()
+    }
+}
+
 priv fn handle_config_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Env, std.sys.Fs } {
     match ed.config_mode {
         .CaptureLeader => {
@@ -194,11 +337,23 @@ priv fn handle_config_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
             handle_config_font_picker_key(mut ed, key, mods)
             return
         }
+        .EditAcpField { .. } => {
+            handle_config_acp_edit_key(mut ed, key, mods)
+            return
+        }
         .Browse => ()
+    }
+    if ed.config_tab == ConfigTab.Acp {
+        handle_config_acp_key(mut ed, key, mods)
+        return
     }
     match key {
         .Escape => {
             ed.focus = .Editor
+            ed.config_mode = .Browse
+        }
+        .Tab => {
+            ed.config_tab = .Acp
             ed.config_mode = .Browse
         }
         .Down => {

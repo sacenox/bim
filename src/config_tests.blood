@@ -255,3 +255,129 @@ test "svg icons rasterize non-empty alpha" {
         assert(non_zero > 10u64)
     }
 }
+
+test "acp config defaults seed agy when acp section is absent" {
+    let cfg = parse_config("theme = \"blood\"\ncode_font_size = 16\n")
+    assert(cfg.theme == ThemeId.Blood)
+    assert(cfg.code_font_size == 16u64)
+    assert(cfg.acp_default == "agy")
+    assert(cfg.acp_inline == "")
+    assert(cfg.acp_permission_mode == AcpPermissionMode.Ask)
+    assert(cfg.acp_agents.len() == 1u64)
+    assert(cfg.acp_agents[0u64].id == "agy")
+    assert(cfg.acp_agents[0u64].name == "Antigravity")
+    assert(cfg.acp_agents[0u64].command == "agy")
+    assert(cfg.acp_agents[0u64].args == ["acp"])
+}
+
+test "acp config roundtrips multiple agents and preserves empty list" {
+    let cfg = Config {
+        theme: .Jellybeans,
+        acp_default: "pi",
+        acp_inline: "agy",
+        acp_permission_mode: .AutoRead,
+        acp_agents: [
+            AcpAgentConfig {
+                id: "agy",
+                name: "Antigravity",
+                command: "agy",
+                args: ["acp"],
+                env: [],
+            },
+            AcpAgentConfig {
+                id: "pi",
+                name: "Pi",
+                command: "pi",
+                args: ["--acp", "--model", "fast model"],
+                env: ["FOO=bar", "BAZ=1"],
+            },
+        ],
+    }
+    let raw = serialize_config(cfg)
+    assert(raw.contains("[acp]"))
+    assert(raw.contains("[[acp.agents]]"))
+    let back = parse_config(raw)
+    assert(back == cfg)
+    let resolved = resolve_acp_agent(back, "") ?? AcpAgentConfig {}
+    assert(resolved.id == "pi")
+    let resolved_inl = resolve_acp_inline_agent(back) ?? AcpAgentConfig {}
+    assert(resolved_inl.id == "agy")
+
+    let empty_cfg = Config {
+        acp_default: "",
+        acp_inline: "",
+        acp_permission_mode: .AllowAll,
+        acp_agents: [],
+    }
+    let empty_raw = serialize_config(empty_cfg)
+    assert(empty_raw.contains("agents = []"))
+    let empty_back = parse_config(empty_raw)
+    assert(empty_back.acp_agents.is_empty())
+    assert(empty_back.acp_permission_mode == AcpPermissionMode.AllowAll)
+}
+
+test "acp args parsing and formatting handles quotes" {
+    let parsed = acp_parse_args("acp --profile \"my profile\" --flag")
+    assert(parsed == ["acp", "--profile", "my profile", "--flag"])
+    let formatted = acp_format_args(parsed.view_of())
+    assert(acp_parse_args(formatted) == parsed)
+}
+
+test "settings acp tab keyboard and mouse messages manage profiles" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ed = editor_new("/work", default_config())
+        ed.focus = .Config
+        assert(ed.config_tab == ConfigTab.General)
+
+        // Tab switches to ACP Agents
+        handle_key(mut ed, .Tab, ui.Mods {}, .None)
+        assert(ed.config_tab == ConfigTab.Acp)
+
+        // Add profile via UI message
+        editor_apply_ui_msg(mut ed, .ConfigAcpAddProfile)
+        assert(ed.config.acp_agents.len() == 2u64)
+        assert(ed.acp_cfg_selected == 1u64)
+
+        // Edit Name, Command, Args via keyboard
+        editor_apply_ui_msg(mut ed, .ConfigAcpStartEdit { field: .Name })
+        assert(ed.config_mode == ConfigMode.EditAcpField { field: .Name })
+        ed.acp_cfg_edit_buf = "Pi"
+        handle_key(mut ed, .Enter, ui.Mods {}, .None)
+        assert(ed.config.acp_agents[1u64].name == "Pi")
+        assert(ed.config_mode == ConfigMode.Browse)
+
+        editor_apply_ui_msg(mut ed, .ConfigAcpStartEdit { field: .Command })
+        ed.acp_cfg_edit_buf = "pi"
+        handle_key(mut ed, .Enter, ui.Mods {}, .None)
+        assert(ed.config.acp_agents[1u64].command == "pi")
+
+        editor_apply_ui_msg(mut ed, .ConfigAcpStartEdit { field: .Args })
+        ed.acp_cfg_edit_buf = "--acp --fast"
+        handle_key(mut ed, .Enter, ui.Mods {}, .None)
+        assert(ed.config.acp_agents[1u64].args == ["--acp", "--fast"])
+
+        // Toggle default, cycle inline, set permission mode
+        editor_apply_ui_msg(mut ed, .ConfigAcpToggleDefault)
+        assert(ed.config.acp_default == ed.config.acp_agents[1u64].id)
+
+        editor_apply_ui_msg(mut ed, .ConfigAcpCycleInline { delta: 1 })
+        assert(ed.config.acp_inline == "agy")
+
+        editor_apply_ui_msg(mut ed, .ConfigAcpSetPermission { mode: .AutoRead })
+        assert(ed.config.acp_permission_mode == AcpPermissionMode.AutoRead)
+
+        // Request probe sets Testing state and pending request
+        handle_key(mut ed, .Char { ch: 't' }, ui.Mods {}, .None)
+        assert(ed.acp_probe_pending.is_some())
+        assert(editor_acp_probe_state(ed, ed.config.acp_agents[1u64].id) == AcpProbeState.Testing)
+
+        // Remove profile
+        editor_apply_ui_msg(mut ed, .ConfigAcpRemoveProfile)
+        assert(ed.config.acp_agents.len() == 1u64)
+        assert(ed.config.acp_default == "agy")
+
+        // Tab switches back to General
+        handle_key(mut ed, .Tab, ui.Mods {}, .None)
+        assert(ed.config_tab == ConfigTab.General)
+    }
+}

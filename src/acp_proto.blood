@@ -1,0 +1,360 @@
+namespace bim
+
+@derive(Eq, Show)
+pub enum AcpProbeState {
+    Idle,
+    Testing,
+    Ok { pub summary: str },
+    Err { pub message: str },
+}
+
+pub struct AcpProbeReq {
+    pub gen: u64,
+    pub agent_id: str,
+    pub command: str,
+    pub args: Vec<str>,
+    pub merged_env: Option<Vec<str>>,
+    pub cwd: str,
+}
+
+pub struct AcpProbeResp {
+    pub gen: u64,
+    pub agent_id: str,
+    pub state: AcpProbeState,
+}
+
+@derive(Eq, Show)
+pub struct AcpInitResult {
+    pub protocol_version: u64,
+    pub agent_name: str,
+    pub agent_version: str,
+    pub supports_load_session: bool,
+    pub supports_image: bool,
+    pub supports_embedded_context: bool,
+    pub auth_methods: Vec<str>,
+}
+
+pub fn acp_encode_initialize_request(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.key("id")
+    w.u64(id)
+    w.field_str("method", "initialize")
+    w.key("params")
+    w.begin_object()
+    w.key("protocolVersion")
+    w.u64(1u64)
+    w.key("clientCapabilities")
+    w.begin_object()
+    w.key("fs")
+    w.begin_object()
+    w.key("readTextFile")
+    w.bool(true)
+    w.key("writeTextFile")
+    w.bool(true)
+    w.end_object()
+    w.key("terminal")
+    w.bool(true)
+    w.end_object()
+    w.key("clientInfo")
+    w.begin_object()
+    w.field_str("name", "bim")
+    w.field_str("version", "0.1.0")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn acp_json_str(obj: std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str().unwrap_or("")
+        .None => ""
+    }
+}
+
+pub fn acp_json_str_opt(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+}
+
+pub fn acp_json_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_u64()
+        .None => .None
+    }
+}
+
+pub fn acp_json_i64(obj: std.json.Value, key: str) -> Option<i64> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_i64()
+        .None => .None
+    }
+}
+
+pub fn acp_json_bool(obj: std.json.Value, key: str) -> bool {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool().unwrap_or(false)
+        .None => false
+    }
+}
+
+pub fn acp_json_obj(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match try obj.get(key) {
+        .Ok(v) => if v.is_object() { .Some(v) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+pub fn acp_json_arr(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match try obj.get(key) {
+        .Ok(v) => if v.is_array() { .Some(v) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+pub fn acp_parse_init_result(result: std.json.Value) -> AcpInitResult {
+    let proto = match acp_json_u64(result, "protocolVersion") {
+        .Some(n) => n
+        .None => {
+            let s = acp_json_str(result, "protocolVersion")
+            let parsed: Option<u64> = try std.num.parse_u64(s)
+            parsed.unwrap_or(1u64)
+        }
+    }
+    let agent_name = ""
+    let agent_version = ""
+    if acp_json_obj(result, "agentInfo") is .Some(info) {
+        agent_name = acp_json_str(info, "name")
+        agent_version = acp_json_str(info, "version")
+    }
+    let supports_load = false
+    let supports_img = false
+    let supports_emb = false
+    if acp_json_obj(result, "agentCapabilities") is .Some(caps) {
+        supports_load = acp_json_bool(caps, "loadSession") || acp_json_bool(caps, "load_session")
+        if acp_json_obj(caps, "promptCapabilities") is .Some(pc) {
+            supports_img = acp_json_bool(pc, "image")
+            supports_emb = acp_json_bool(pc, "embeddedContext") || acp_json_bool(pc, "embedded_context")
+        }
+    }
+    let auth_methods: Vec<str> = []
+    if acp_json_arr(result, "authMethods") is .Some(arr) {
+        for i in 0u64..arr.len() {
+            if (try arr.at(i)) is .Ok(item) {
+                let id = acp_json_str(item, "id")
+                if !id.is_empty() {
+                    auth_methods.push(id)
+                }
+            }
+        }
+    }
+    AcpInitResult {
+        protocol_version: proto,
+        agent_name,
+        agent_version,
+        supports_load_session: supports_load,
+        supports_image: supports_img,
+        supports_embedded_context: supports_emb,
+        auth_methods,
+    }
+}
+
+pub fn acp_format_init_summary(command: str, res: AcpInitResult, elapsed_ms: u64) -> str {
+    let label = if !res.agent_name.is_empty() {
+        if !res.agent_version.is_empty() {
+            "${res.agent_name} ${res.agent_version}"
+        } else {
+            res.agent_name.clone()
+        }
+    } else {
+        command.clone()
+    }
+    let out = "OK · ${label} · ACP v${res.protocol_version}"
+    if res.supports_load_session {
+        out.push(" · sessions")
+    }
+    if res.supports_embedded_context {
+        out.push(" · context")
+    }
+    if elapsed_ms > 0u64 {
+        out.push(" (${elapsed_ms} ms)")
+    }
+    out
+}
+
+pub fn acp_merge_env_overrides(env_overrides: [str]) -> Option<Vec<str>> needs { std.sys.Env } {
+    if env_overrides.is_empty() { return .None }
+    let base_vars = std.sys.Env.vars()
+    let merged: Vec<str> = []
+    let override_keys: Vec<str> = []
+    for oi in 0u64..env_overrides.len() {
+        let entry = env_overrides[oi].clone()
+        let eq = entry.find("=") catch { std.NotFound { .. } => entry.len() }
+        if eq > 0u64 && eq < entry.len() {
+            let k = ""
+            k.push(entry[0u64..eq])
+            override_keys.push(k)
+        }
+    }
+    for bi in 0u64..base_vars.len() {
+        let (bk, bv) = base_vars[bi].clone()
+        let replaced = for ki in 0u64..override_keys.len() {
+            if override_keys[ki] == bk { break true }
+        } else { false }
+        if !replaced {
+            merged.push("${bk}=${bv}")
+        }
+    }
+    for oi in 0u64..env_overrides.len() {
+        let entry = env_overrides[oi].clone()
+        let eq = entry.find("=") catch { std.NotFound { .. } => entry.len() }
+        if eq > 0u64 && eq < entry.len() {
+            merged.push(entry)
+        }
+    }
+    .Some(merged)
+}
+
+pub fn acp_build_command(program: str, args: [str], merged_env: Option<Vec<str>>, cwd: str) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    let a: Vec<str> = []
+    for i in 0u64..args.len() {
+        a.push(args[i].clone())
+    }
+    cmd.args = a
+    if !cwd.is_empty() {
+        cmd.cwd = cwd.clone()
+    }
+    cmd.env = merged_env.clone()
+    cmd
+}
+
+priv fn extract_next_line(mut buf: std.bytes.Bytes) -> Option<str> {
+    let view = buf.view_of()
+    let nl_idx: Option<u64> = .None
+    for i in 0u64..view.len() {
+        if view[i] == '\n' {
+            nl_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = nl_idx else { return .None }
+    let line_end = if idx > 0u64 && view[idx - 1u64] == '\r' { idx - 1u64 } else { idx }
+    let line = std.text.from_utf8_lossy(view[0u64..line_end])
+    buf.consume(idx + 1u64)
+    .Some(line)
+}
+
+pub fn acp_probe_once(req: AcpProbeReq, timeout_ns: u64 = 8_000_000_000u64) -> AcpProbeState needs { std.sys.Process } {
+    let trimmed_cmd = req.command.trim()
+    if trimmed_cmd.is_empty() {
+        return .Err { message: "Command is empty" }
+    }
+    let start_ns = std.perf.now_ns()
+    let cmd = acp_build_command(trimmed_cmd, req.args.view_of(), req.merged_env, req.cwd)
+    let child_r = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    let .Ok(child) = child_r else {
+        return .Err { message: "Failed to spawn \"${trimmed_cmd}\"" }
+    }
+
+    let init_line = acp_encode_initialize_request(1u64)
+    init_line.push("\n")
+    let init_bytes = std.bytes.of_str(init_line)
+    let wr = try child.write_all(init_bytes.view_of())
+    if wr is .Err(_) {
+        child.abort()
+        return .Err { message: "Failed writing initialize request" }
+    }
+
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let deadline_ns = start_ns + timeout_ns
+    let result_state: Option<AcpProbeState> = .None
+
+    while result_state is .None {
+        let now = std.perf.now_ns()
+        if now >= deadline_ns {
+            result_state = .Some(.Err { message: "Timed out waiting for initialize response" })
+            break
+        }
+        let rem = deadline_ns - now
+        let step_ns = if rem > 250_000_000u64 { 250_000_000u64 } else { rem }
+        let read_r = try child.read_stdout_within(mut out_buf, step_ns)
+        if (try child.read_stderr_within(mut err_buf, 1_000_000u64)) is .Err(_) {
+            // Best-effort stderr drain while probing stdout.
+        }
+
+        while extract_next_line(mut out_buf) is .Some(line) {
+            let trimmed = line.trim()
+            if trimmed.is_empty() { continue }
+            let val_r = try std.json.Value.parse(trimmed)
+            let .Ok(val) = val_r else { continue }
+            let id_opt = acp_json_u64(val, "id")
+            if id_opt != .Some(1u64) { continue }
+            if acp_json_obj(val, "error") is .Some(err_obj) {
+                let msg = acp_json_str(err_obj, "message")
+                let clean = if msg.is_empty() { "Agent returned JSON-RPC error" } else { msg }
+                result_state = .Some(.Err { message: clean })
+                break
+            }
+            if acp_json_obj(val, "result") is .Some(res_obj) {
+                let parsed = acp_parse_init_result(res_obj)
+                let elapsed_ms = (std.perf.now_ns() - start_ns) / 1_000_000u64
+                result_state = .Some(.Ok { summary: acp_format_init_summary(trimmed_cmd, parsed, elapsed_ms) })
+                break
+            }
+        }
+
+        if result_state is .Some(_) { break }
+        if read_r is .Ok(0u64) {
+            if (try child.try_wait()) is .Ok(.Some(_)) {
+                let err_txt = std.text.from_utf8_lossy(err_buf.view_of()).trim()
+                let msg = if !err_txt.is_empty() {
+                    let first_nl = err_txt.find("\n") catch { std.NotFound { .. } => err_txt.len() }
+                    let s = ""
+                    s.push(err_txt[0u64..first_nl])
+                    s
+                } else {
+                    "Process exited before responding to initialize"
+                }
+                result_state = .Some(.Err { message: msg })
+                break
+            }
+        } else if read_r is .Err(_) {
+            result_state = .Some(.Err { message: "Read error from agent stdout" })
+            break
+        }
+    }
+
+    child.abort()
+    result_state ?? .Err { message: "Probe cancelled" }
+}
+
+pub fn run_acp_probe_worker(
+    req_ch: std.sync.Channel<AcpProbeReq>,
+    resp_ch: std.sync.Channel<AcpProbeResp>,
+) needs { std.sys.Process } {
+    loop {
+        let req_r = try req_ch.recv()
+        let .Ok(req) = req_r else { break }
+        let latest = req
+        loop {
+            match req_ch.try_recv() {
+                .Ok(more) => {
+                    if more.gen >= latest.gen {
+                        latest = more
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+        let gen = latest.gen
+        let agent_id = latest.agent_id.clone()
+        let state = acp_probe_once(latest)
+        let _ = resp_ch.try_send(AcpProbeResp { gen, agent_id, state })
+    }
+}

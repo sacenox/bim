@@ -112,6 +112,82 @@ pub enum FontTarget {
 }
 
 @derive(Copy, Eq, Show)
+pub enum AcpPermissionMode {
+    Ask,
+    AutoRead,
+    AllowAll,
+}
+
+pub fn acp_permission_mode_name(m: AcpPermissionMode) -> str {
+    match m {
+        .Ask => "ask"
+        .AutoRead => "auto_read"
+        .AllowAll => "allow_all"
+    }
+}
+
+pub fn acp_permission_mode_label(m: AcpPermissionMode) -> str {
+    match m {
+        .Ask => "Ask"
+        .AutoRead => "Auto-read"
+        .AllowAll => "Allow all"
+    }
+}
+
+pub fn acp_permission_mode_from_name(raw: str) -> AcpPermissionMode {
+    let s = raw.trim()
+    if s == "auto_read" || s == "auto-read" || s == "autoread" { return .AutoRead }
+    if s == "allow_all" || s == "allow-all" || s == "allowall" { return .AllowAll }
+    .Ask
+}
+
+pub fn acp_permission_mode_step(m: AcpPermissionMode, delta: i64) -> AcpPermissionMode {
+    let idx: i64 = match m {
+        .Ask => 0
+        .AutoRead => 1
+        .AllowAll => 2
+    }
+    let next = ((idx + delta) % 3 + 3) % 3
+    if next == 1 { return .AutoRead }
+    if next == 2 { return .AllowAll }
+    .Ask
+}
+
+@derive(Eq, Show)
+pub struct AcpAgentConfig {
+    pub id: str = "",
+    pub name: str = "",
+    pub command: str = "",
+    pub args: Vec<str> = [],
+    pub env: Vec<str> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConfigTab {
+    General,
+    Acp,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AcpConfigRow {
+    Profiles,
+    Name,
+    Command,
+    Args,
+    DefaultAgent,
+    InlineAgent,
+    Permissions,
+    Actions,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AcpEditField {
+    Name,
+    Command,
+    Args,
+}
+
+@derive(Copy, Eq, Show)
 pub enum ConfigRow {
     Theme,
     Accent,
@@ -128,6 +204,7 @@ pub enum ConfigMode {
     Browse,
     CaptureLeader,
     PickFont { pub target: FontTarget },
+    EditAcpField { pub field: AcpEditField },
 }
 
 @derive(Copy, Eq, Show)
@@ -321,6 +398,16 @@ pub enum Msg {
     ConfigToggleMonoOnly,
     ConfigCloseSubView,
     ConfigStartLeaderCapture,
+    ConfigSetTab { pub tab: ConfigTab },
+    ConfigAcpSelectProfile { pub idx: u64 },
+    ConfigAcpAddProfile,
+    ConfigAcpRemoveProfile,
+    ConfigAcpSelectRow { pub row: AcpConfigRow },
+    ConfigAcpStartEdit { pub field: AcpEditField },
+    ConfigAcpToggleDefault,
+    ConfigAcpCycleInline { pub delta: i64 },
+    ConfigAcpSetPermission { pub mode: AcpPermissionMode },
+    ConfigAcpTestConnection,
     ToggleSidebar,
 }
 

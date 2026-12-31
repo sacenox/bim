@@ -92,11 +92,12 @@ priv fn on_bim_live(mut app: AppView, move msg: Msg, move cmds: ui.Cmds<Msg>) ->
     cmds
 }
 
-priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, Option<u64>) needs { std.sys.Env, std.sys.Fs } {
+priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, bool, Option<u64>) needs { std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
     let dir_override: Option<str> = .None
     let files: Vec<str> = []
     let open_config = false
+    let open_config_acp = false
     let start_line: Option<u64> = .None
     let i = 0u64
     while i < args.len() {
@@ -107,6 +108,12 @@ priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, Option<u64>) needs 
         }
         if a == "--config" {
             open_config = true
+            i += 1u64
+            continue
+        }
+        if a == "--config-acp" {
+            open_config = true
+            open_config_acp = true
             i += 1u64
             continue
         }
@@ -137,7 +144,7 @@ priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, Option<u64>) needs 
         }
         i += 1u64
     }
-    (dir_override, files, open_config, start_line)
+    (dir_override, files, open_config, open_config_acp, start_line)
 }
 
 priv fn window_title_base(ed: Editor) -> str {
@@ -252,7 +259,7 @@ pub fn main() -> u8 {
         let _ = sh.set_min_size(640.0, 420.0)
 
         let cwd0 = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
-        let (dir_override, cli_files, open_config, start_line) = parse_cli_targets()
+        let (dir_override, cli_files, open_config, open_config_acp, start_line) = parse_cli_targets()
         let cwd = match dir_override {
             .Some(d) => d
             .None => cwd0
@@ -305,6 +312,9 @@ pub fn main() -> u8 {
         }
         if open_config {
             ed.focus = .Config
+            if open_config_acp {
+                ed.config_tab = .Acp
+            }
         }
 
         update_split_geometry(mut ed, metrics)
@@ -340,12 +350,16 @@ pub fn main() -> u8 {
         let picker_req_ch = std.sync.Channel.unbounded<PickerReq>()
         let picker_resp_ch = std.sync.Channel.unbounded<PickerResp>()
         let picker_grep_gen = std.sync.Atomic.new(0u64)
+        let acp_probe_req_ch = std.sync.Channel.unbounded<AcpProbeReq>()
+        let acp_probe_resp_ch = std.sync.Channel.unbounded<AcpProbeResp>()
         defer std.sync.Channel.release(move git_req_ch)
         defer std.sync.Channel.release(move git_resp_ch)
         defer std.sync.Channel.release(move idx_req_ch)
         defer std.sync.Channel.release(move idx_resp_ch)
         defer std.sync.Channel.release(move picker_req_ch)
         defer std.sync.Channel.release(move picker_resp_ch)
+        defer std.sync.Channel.release(move acp_probe_req_ch)
+        defer std.sync.Channel.release(move acp_probe_resp_ch)
 
         let watcher_gitignore = app.ed.tree.respect_gitignore
         let watcher_opt: Option<watch.Watch> = .None
@@ -366,6 +380,7 @@ pub fn main() -> u8 {
             let git_task = fork { run_git_worker(git_req_ch, git_resp_ch) }
             let idx_task = fork { run_index_worker(idx_req_ch, idx_resp_ch) }
             let picker_task = fork { run_picker_worker(picker_req_ch, picker_resp_ch, picker_grep_gen) }
+            let acp_probe_task = fork { run_acp_probe_worker(acp_probe_req_ch, acp_probe_resp_ch) }
 
             dispatch_bg_jobs(
                 mut app.ed,
@@ -732,6 +747,22 @@ pub fn main() -> u8 {
                 if drain_picker_responses(mut app.ed, picker_resp_ch) {
                     dirty = true
                 }
+                loop {
+                    match acp_probe_resp_ch.try_recv() {
+                        .Ok(resp) => {
+                            if resp.gen == app.ed.acp_probe_gen {
+                                app.ed.acp_probe_status.insert(resp.agent_id, resp.state)
+                                dirty = true
+                            }
+                        }
+                        .Err(_) => break
+                    }
+                }
+                if app.ed.acp_probe_pending is .Some(_) {
+                    if std.mem.replace(mut app.ed.acp_probe_pending, .None) is .Some(req) {
+                        let _ = acp_probe_req_ch.try_send(req)
+                    }
+                }
                 dispatch_bg_jobs(
                     mut app.ed,
                     now_ns,
@@ -782,9 +813,12 @@ pub fn main() -> u8 {
             std.sync.Channel.close(git_resp_ch)
             std.sync.Channel.close(idx_resp_ch)
             std.sync.Channel.close(picker_resp_ch)
+            std.sync.Channel.close(acp_probe_req_ch)
+            std.sync.Channel.close(acp_probe_resp_ch)
             let _ = std.tasks.Task.join_ok(move git_task)
             let _ = std.tasks.Task.join_ok(move idx_task)
             let _ = std.tasks.Task.join_ok(move picker_task)
+            let _ = std.tasks.Task.join_ok(move acp_probe_task)
         }
 
         close_all_videos_host(mut app.ed, mut sh)
