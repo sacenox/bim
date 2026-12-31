@@ -216,12 +216,23 @@ pub fn acp_session_apply_update(mut sess: AcpSession, move upd: AcpUpdate, now_n
                         let next_title = if update.has_title && !update.title.is_empty() { update.title } else { title }
                         let next_kind = if update.has_kind { update.kind } else { kind }
                         let next_status = if update.has_status { update.status } else { status }
-                        let next_content = if !update.content_text.is_empty() { update.content_text } else { content_text }
-                        let next_diffs = if !update.diffs.is_empty() { update.diffs } else { diffs }
-                        let next_tid = if update.terminal_id.is_some() { update.terminal_id } else { terminal_id }
-                        let next_locs = if !update.locations.is_empty() { update.locations } else { locations }
-                        let (a_cnt, d_cnt) = if !next_diffs.is_empty() {
-                            acp_count_diff_lines(next_diffs.view_of())
+                        // Per ACP ToolCallUpdate schema: omitted/null `content` or `locations` preserves prior values;
+                        // a non-null array (including `[]`) replaces the entire previous collection.
+                        let replace_content = update.has_content
+                            || !update.content_text.is_empty()
+                            || !update.diffs.is_empty()
+                            || update.terminal_id.is_some()
+                        let next_content = if replace_content { update.content_text } else { content_text }
+                        let next_diffs = if replace_content { update.diffs } else { diffs }
+                        let next_tid = if replace_content { update.terminal_id } else { terminal_id }
+                        let replace_locs = update.has_locations || !update.locations.is_empty()
+                        let next_locs = if replace_locs { update.locations } else { locations }
+                        let (a_cnt, d_cnt) = if replace_content {
+                            if !next_diffs.is_empty() {
+                                acp_count_diff_lines(next_diffs.view_of())
+                            } else {
+                                (0u64, 0u64)
+                            }
                         } else {
                             (added_lines, deleted_lines)
                         }
@@ -296,6 +307,7 @@ pub fn acp_session_apply_update(mut sess: AcpSession, move upd: AcpUpdate, now_n
                 }
             }
         }
+        .SessionInfo { .. } => ()
         .Usage { usage } => {
             sess.usage = .Some(usage)
         }

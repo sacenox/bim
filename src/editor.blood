@@ -3307,6 +3307,16 @@ pub fn editor_handle_acp_fs_read(
     line: Option<u64>,
     limit: Option<u64>,
 ) needs { std.sys.Fs } {
+    if !path.starts_with("/") {
+        ed.acp_outbox.push(AcpWorkerCmd.FsReadResp {
+            session_id: sid,
+            rpc_id: rpc_id.clone(),
+            ok: false,
+            content: "",
+            error: "path must be an absolute path: ${path}",
+        })
+        return
+    }
     let full = editor_resolve_path(ed.cwd, path)
     // Prefer LIVE unsaved open Buffer contents first!
     for i in 0u64..ed.buffers.len() {
@@ -3768,6 +3778,15 @@ pub fn editor_handle_acp_fs_write(
     path: str,
     content: str,
 ) needs { std.sys.Fs } {
+    if !path.starts_with("/") {
+        ed.acp_outbox.push(AcpWorkerCmd.FsWriteResp {
+            session_id: sid,
+            rpc_id: rpc_id.clone(),
+            ok: false,
+            error: "path must be an absolute path: ${path}",
+        })
+        return
+    }
     let full = editor_resolve_path(ed.cwd, path)
     let rel = std.path.relative(ed.cwd, full)
     let rel_disp = if !rel.is_empty() && !rel.starts_with("..") { rel } else { path.clone() }

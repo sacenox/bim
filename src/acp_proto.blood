@@ -82,10 +82,13 @@ pub struct AcpToolCallUpdate {
     pub has_kind: bool = false,
     pub status: AcpToolStatus = .Pending,
     pub has_status: bool = false,
+    pub has_content: bool = false,
     pub content_text: str = "",
     pub diffs: Vec<AcpToolDiff> = [],
     pub terminal_id: Option<str> = .None,
+    pub has_locations: bool = false,
     pub locations: Vec<str> = [],
+    pub location_lines: Vec<Option<u64>> = [],
     pub raw_input: str = "",
     pub raw_output: str = "",
 }
@@ -190,6 +193,12 @@ pub enum AcpUpdate {
     ConfigOptions { pub options: Vec<AcpConfigOption> },
     CurrentMode { pub mode_id: str },
     CurrentModel { pub model_id: str },
+    SessionInfo {
+        pub title: Option<str>,
+        pub has_title: bool,
+        pub updated_at: Option<str>,
+        pub has_updated_at: bool,
+    },
     Usage { pub usage: AcpUsageInfo },
     Unknown { pub kind: str },
 }
@@ -213,6 +222,7 @@ pub enum AcpInbound {
     TerminalWaitForExit { pub id: AcpRpcId, pub terminal_id: str },
     TerminalKill { pub id: AcpRpcId, pub terminal_id: str },
     TerminalRelease { pub id: AcpRpcId, pub terminal_id: str },
+    InvalidParams { pub id: AcpRpcId, pub message: str },
     UnsupportedRequest { pub id: AcpRpcId, pub method: str },
     Ignored,
 }
@@ -612,7 +622,7 @@ pub fn acp_parse_init_result(result: std.json.Value) -> AcpInitResult {
         .None => {
             let s = acp_json_str(result, "protocolVersion")
             let parsed: Option<u64> = try std.num.parse_u64(s)
-            parsed.unwrap_or(1u64)
+            parsed.unwrap_or(0u64)
         }
     }
     let agent_name = ""
@@ -636,7 +646,8 @@ pub fn acp_parse_init_result(result: std.json.Value) -> AcpInitResult {
         for i in 0u64..arr.len() {
             if (try arr.at(i)) is .Ok(item) {
                 let auth_ty = acp_json_str(item, "type")
-                if auth_ty == "terminal" { continue }
+                // Per ACP AuthMethod schema: only omitted type or "agent" uses the `authenticate` RPC.
+                if !auth_ty.is_empty() && auth_ty != "agent" { continue }
                 let id = acp_json_str(item, "id")
                 if !id.is_empty() {
                     auth_methods.push(id)
@@ -659,6 +670,9 @@ pub fn acp_parse_config_options_array(arr: std.json.Value) -> Vec<AcpConfigOptio
     let out: Vec<AcpConfigOption> = []
     for i in 0u64..arr.len() {
         let .Ok(item) = try arr.at(i) else { continue }
+        let opt_ty = acp_json_str(item, "type")
+        // Per ACP Session Config Options spec: ignore unrecognized/unadvertised option types.
+        if !opt_ty.is_empty() && opt_ty != "select" { continue }
         let id = acp_json_str(item, "id")
         if id.is_empty() { continue }
         let name = acp_json_str(item, "name")
@@ -787,9 +801,31 @@ pub fn acp_parse_session_new_result(result: std.json.Value) -> AcpSessionNewResu
     }
 }
 
+priv fn acp_extract_content_block_text(block: std.json.Value) -> str {
+    let ty = acp_json_str(block, "type")
+    if ty == "text" || ty.is_empty() {
+        return acp_json_str(block, "text")
+    }
+    if ty == "resource" {
+        if acp_json_obj(block, "resource") is .Some(res) {
+            let t = acp_json_str(res, "text")
+            if !t.is_empty() { return t }
+            return acp_json_str(res, "uri")
+        }
+    }
+    if ty == "resource_link" {
+        let title = acp_json_str(block, "title")
+        if !title.is_empty() { return title }
+        let name = acp_json_str(block, "name")
+        if !name.is_empty() { return name }
+        return acp_json_str(block, "uri")
+    }
+    acp_json_str(block, "text")
+}
+
 priv fn acp_extract_chunk_text(upd: std.json.Value) -> str {
     if acp_json_obj(upd, "content") is .Some(content) {
-        let t = acp_json_str(content, "text")
+        let t = acp_extract_content_block_text(content)
         if !t.is_empty() { return t }
     }
     acp_json_str(upd, "text")
@@ -800,10 +836,12 @@ priv fn acp_parse_tool_call_update(upd: std.json.Value) -> AcpToolCallUpdate {
     let title_opt = acp_json_str_opt(upd, "title")
     let kind_opt = acp_json_str_opt(upd, "kind")
     let status_opt = acp_json_str_opt(upd, "status")
+    let has_content = false
     let content_text = ""
     let diffs: Vec<AcpToolDiff> = []
     let terminal_id: Option<str> = .None
     if acp_json_arr(upd, "content") is .Some(arr) {
+        has_content = true
         for i in 0u64..arr.len() {
             let .Ok(item) = try arr.at(i) else { continue }
             let ty = acp_json_str(item, "type")
@@ -822,7 +860,7 @@ priv fn acp_parse_tool_call_update(upd: std.json.Value) -> AcpToolCallUpdate {
                 }
             } else if ty == "content" {
                 if acp_json_obj(item, "content") is .Some(inner) {
-                    let txt = acp_json_str(inner, "text")
+                    let txt = acp_extract_content_block_text(inner)
                     if !txt.is_empty() {
                         if !content_text.is_empty() { content_text.push("\n") }
                         content_text.push(txt)
@@ -837,13 +875,17 @@ priv fn acp_parse_tool_call_update(upd: std.json.Value) -> AcpToolCallUpdate {
             }
         }
     }
+    let has_locations = false
     let locations: Vec<str> = []
+    let location_lines: Vec<Option<u64>> = []
     if acp_json_arr(upd, "locations") is .Some(loc_arr) {
+        has_locations = true
         for i in 0u64..loc_arr.len() {
             let .Ok(loc) = try loc_arr.at(i) else { continue }
             let p = acp_json_str(loc, "path")
             if !p.is_empty() {
                 locations.push(p)
+                location_lines.push(acp_json_u64(loc, "line"))
             }
         }
     }
@@ -863,10 +905,13 @@ priv fn acp_parse_tool_call_update(upd: std.json.Value) -> AcpToolCallUpdate {
         has_kind: kind_opt.is_some(),
         status: match status_opt.clone() { .Some(s) => acp_tool_status_from_str(s), .None => .Pending },
         has_status: status_opt.is_some(),
+        has_content,
         content_text,
         diffs,
         terminal_id,
+        has_locations,
         locations,
+        location_lines,
         raw_input,
         raw_output,
     }
@@ -889,7 +934,7 @@ priv fn acp_parse_session_update_obj(upd: std.json.Value) -> AcpUpdate {
     if kind == "tool_call_update" {
         return .ToolCallUpdate { update: acp_parse_tool_call_update(upd) }
     }
-    if kind == "plan" || kind == "plan_update" {
+    if kind == "plan" {
         let entries: Vec<AcpPlanEntry> = []
         if acp_json_arr(upd, "entries") is .Some(arr) {
             for i in 0u64..arr.len() {
@@ -942,6 +987,13 @@ priv fn acp_parse_session_update_obj(upd: std.json.Value) -> AcpUpdate {
         let eff = if !mid.is_empty() { mid } else { acp_json_str(upd, "modelId") }
         return .CurrentModel { model_id: eff }
     }
+    if kind == "session_info_update" {
+        let has_title = upd.get_view("title").is_some()
+        let title = acp_json_str_opt(upd, "title")
+        let has_updated_at = upd.get_view("updatedAt").is_some()
+        let updated_at = acp_json_str_opt(upd, "updatedAt")
+        return .SessionInfo { title, has_title, updated_at, has_updated_at }
+    }
     if kind == "usage_update" {
         let used = acp_json_u64(upd, "used").unwrap_or(0u64)
         let size = acp_json_u64(upd, "size").unwrap_or(0u64)
@@ -960,6 +1012,36 @@ priv fn acp_parse_session_update_obj(upd: std.json.Value) -> AcpUpdate {
     .Unknown { kind }
 }
 
+priv fn acp_json_opt_u64_strict(obj: std.json.Value, key: str, min_val: u64) -> Result<Option<u64>, str> {
+    match obj.get_view(key) {
+        .None => .Ok(.None)
+        .Some(v) => {
+            if v.is_null() { return .Ok(.None) }
+            if v.as_u64() is .Some(n) {
+                if n < min_val {
+                    return .Err("Invalid ${key}: must be >= ${min_val}")
+                }
+                return .Ok(.Some(n))
+            }
+            .Err("Invalid ${key}: expected integer or null")
+        }
+    }
+}
+
+priv fn acp_json_req_str_nonempty(obj: std.json.Value, key: str) -> Result<str, str> {
+    match acp_json_str_opt(obj, key) {
+        .Some(s) => if !s.is_empty() { .Ok(s) } else { .Err("Missing or empty required field: ${key}") }
+        .None => .Err("Missing or invalid required string field: ${key}")
+    }
+}
+
+priv fn acp_json_req_str_any(obj: std.json.Value, key: str) -> Result<str, str> {
+    match acp_json_str_opt(obj, key) {
+        .Some(s) => .Ok(s)
+        .None => .Err("Missing or invalid required string field: ${key}")
+    }
+}
+
 pub fn acp_parse_inbound_line(line: str) -> AcpInbound {
     let trimmed = line.trim()
     if trimmed.is_empty() { return .Ignored }
@@ -967,14 +1049,14 @@ pub fn acp_parse_inbound_line(line: str) -> AcpInbound {
     let .Ok(val) = val_r else { return .Ignored }
     if !val.is_object() { return .Ignored }
 
-    let method = acp_json_str(val, "method")
+    let method_view = val.get_view("method")
     let id_opt = acp_json_rpc_id(val)
 
-    // JSON-RPC Response (no method, has id)
-    if method.is_empty() {
+    // JSON-RPC Response (no method field, has id)
+    if method_view.is_none() {
         let .Some(id) = id_opt else { return .Ignored }
         if acp_json_obj(val, "error") is .Some(err_obj) {
-            let code = acp_json_i64(err_obj, "code").unwrap_or(-32000)
+            let code = acp_json_i64(err_obj, "code").unwrap_or(-32603)
             let msg = acp_json_str(err_obj, "message")
             return .ResponseErr { id, code, message: msg }
         }
@@ -984,10 +1066,24 @@ pub fn acp_parse_inbound_line(line: str) -> AcpInbound {
         return .Ignored
     }
 
-    let params = acp_json_obj(val, "params") ?? std.json.Value.Null
+    let method = match method_view {
+        .Some(mv) => match mv.as_str() {
+            .Some(s) => s
+            .None => {
+                if id_opt is .Some(rpc_id) {
+                    return .InvalidParams { id: rpc_id, message: "Invalid method type" }
+                }
+                return .Ignored
+            }
+        }
+        .None => ""
+    }
+
+    let params_opt = acp_json_obj(val, "params")
 
     // Notification: session/update
     if method == "session/update" {
+        let .Some(params) = params_opt else { return .Ignored }
         let sid = acp_json_str(params, "sessionId")
         if acp_json_obj(params, "update") is .Some(upd_obj) {
             return .SessionUpdate {
@@ -1002,50 +1098,69 @@ pub fn acp_parse_inbound_line(line: str) -> AcpInbound {
     let .Some(rpc_id) = id_opt else { return .Ignored }
 
     if method == "session/request_permission" {
-        let tc_id = ""
+        let .Some(params) = params_opt else {
+            return .InvalidParams { id: rpc_id, message: "params must be an object" }
+        }
+        if acp_json_req_str_nonempty(params, "sessionId") is .Err(e) {
+            return .InvalidParams { id: rpc_id, message: e }
+        }
+        let .Some(tc) = acp_json_obj(params, "toolCall") else {
+            return .InvalidParams { id: rpc_id, message: "Missing or invalid toolCall object" }
+        }
+        let tc_id = match acp_json_req_str_nonempty(tc, "toolCallId") {
+            .Ok(s) => s
+            .Err(e) => return .InvalidParams { id: rpc_id, message: e }
+        }
+        let .Some(opt_arr) = acp_json_arr(params, "options") else {
+            return .InvalidParams { id: rpc_id, message: "Missing or invalid options array" }
+        }
         let title = "Permission requested"
         let kind = AcpToolKind.Other
         let detail = ""
-        if acp_json_obj(params, "toolCall") is .Some(tc) {
-            tc_id = acp_json_str(tc, "toolCallId")
-            let t = acp_json_str(tc, "title")
-            if !t.is_empty() { title = t }
-            let k = acp_json_str(tc, "kind")
-            if !k.is_empty() { kind = acp_tool_kind_from_str(k) }
-            if acp_json_obj(tc, "rawInput") is .Some(ri) {
-                let cmd = acp_json_str(ri, "command")
-                let p = acp_json_str(ri, "path")
-                if !cmd.is_empty() {
-                    detail = cmd
-                } else if !p.is_empty() {
-                    detail = p
-                } else {
-                    detail = ri.encode()
-                }
-            } else if acp_json_arr(tc, "locations") is .Some(locs) {
-                if locs.len() > 0u64 {
-                    if (try locs.at(0u64)) is .Ok(l0) {
-                        detail = acp_json_str(l0, "path")
-                    }
+        let t = acp_json_str(tc, "title")
+        if !t.is_empty() { title = t }
+        let k = acp_json_str(tc, "kind")
+        if !k.is_empty() { kind = acp_tool_kind_from_str(k) }
+        if acp_json_obj(tc, "rawInput") is .Some(ri) {
+            let cmd = acp_json_str(ri, "command")
+            let p = acp_json_str(ri, "path")
+            if !cmd.is_empty() {
+                detail = cmd
+            } else if !p.is_empty() {
+                detail = p
+            } else {
+                detail = ri.encode()
+            }
+        } else if acp_json_arr(tc, "locations") is .Some(locs) {
+            if locs.len() > 0u64 {
+                if (try locs.at(0u64)) is .Ok(l0) {
+                    detail = acp_json_str(l0, "path")
                 }
             }
         }
         let options: Vec<AcpPermissionOption> = []
-        if acp_json_arr(params, "options") is .Some(opt_arr) {
-            for i in 0u64..opt_arr.len() {
-                let .Ok(o) = try opt_arr.at(i) else { continue }
-                let oid = acp_json_str(o, "optionId")
-                if !oid.is_empty() {
-                    options.push(AcpPermissionOption {
-                        option_id: oid.clone(),
-                        name: {
-                            let n = acp_json_str(o, "name")
-                            if n.is_empty() { oid } else { n }
-                        },
-                        kind: acp_json_str(o, "kind"),
-                    })
-                }
+        for i in 0u64..opt_arr.len() {
+            let .Ok(o) = try opt_arr.at(i) else { continue }
+            if !o.is_object() {
+                return .InvalidParams { id: rpc_id, message: "Invalid permission option entry" }
             }
+            let oid = match acp_json_req_str_nonempty(o, "optionId") {
+                .Ok(s) => s
+                .Err(e) => return .InvalidParams { id: rpc_id, message: e }
+            }
+            let oname = match acp_json_req_str_nonempty(o, "name") {
+                .Ok(s) => s
+                .Err(e) => return .InvalidParams { id: rpc_id, message: e }
+            }
+            let okind = match acp_json_req_str_nonempty(o, "kind") {
+                .Ok(s) => s
+                .Err(e) => return .InvalidParams { id: rpc_id, message: e }
+            }
+            options.push(AcpPermissionOption {
+                option_id: oid,
+                name: oname,
+                kind: okind,
+            })
         }
         return .RequestPermission {
             req: AcpPermissionReq {
@@ -1060,48 +1175,125 @@ pub fn acp_parse_inbound_line(line: str) -> AcpInbound {
     }
 
     if method == "fs/read_text_file" {
+        let .Some(params) = params_opt else {
+            return .InvalidParams { id: rpc_id, message: "params must be an object" }
+        }
+        if acp_json_req_str_nonempty(params, "sessionId") is .Err(e) {
+            return .InvalidParams { id: rpc_id, message: e }
+        }
+        let path = match acp_json_req_str_nonempty(params, "path") {
+            .Ok(s) => s
+            .Err(e) => return .InvalidParams { id: rpc_id, message: e }
+        }
+        if !path.starts_with("/") {
+            return .InvalidParams { id: rpc_id, message: "path must be an absolute path" }
+        }
+        let line_num = match acp_json_opt_u64_strict(params, "line", 1u64) {
+            .Ok(v) => v
+            .Err(e) => return .InvalidParams { id: rpc_id, message: e }
+        }
+        let limit = match acp_json_opt_u64_strict(params, "limit", 0u64) {
+            .Ok(v) => v
+            .Err(e) => return .InvalidParams { id: rpc_id, message: e }
+        }
         return .FsReadTextFile {
             id: rpc_id,
-            path: acp_json_str(params, "path"),
-            line: acp_json_u64(params, "line"),
-            limit: acp_json_u64(params, "limit"),
+            path,
+            line: line_num,
+            limit,
         }
     }
 
     if method == "fs/write_text_file" {
+        let .Some(params) = params_opt else {
+            return .InvalidParams { id: rpc_id, message: "params must be an object" }
+        }
+        if acp_json_req_str_nonempty(params, "sessionId") is .Err(e) {
+            return .InvalidParams { id: rpc_id, message: e }
+        }
+        let path = match acp_json_req_str_nonempty(params, "path") {
+            .Ok(s) => s
+            .Err(e) => return .InvalidParams { id: rpc_id, message: e }
+        }
+        if !path.starts_with("/") {
+            return .InvalidParams { id: rpc_id, message: "path must be an absolute path" }
+        }
+        let content = match acp_json_req_str_any(params, "content") {
+            .Ok(s) => s
+            .Err(e) => return .InvalidParams { id: rpc_id, message: e }
+        }
         return .FsWriteTextFile {
             id: rpc_id,
-            path: acp_json_str(params, "path"),
-            content: acp_json_str(params, "content"),
+            path,
+            content,
         }
     }
 
     if method == "terminal/create" {
-        let command = acp_json_str(params, "command")
+        let .Some(params) = params_opt else {
+            return .InvalidParams { id: rpc_id, message: "params must be an object" }
+        }
+        if acp_json_req_str_nonempty(params, "sessionId") is .Err(e) {
+            return .InvalidParams { id: rpc_id, message: e }
+        }
+        let command = match acp_json_req_str_nonempty(params, "command") {
+            .Ok(s) => s
+            .Err(e) => return .InvalidParams { id: rpc_id, message: e }
+        }
         let args: Vec<str> = []
-        if acp_json_arr(params, "args") is .Some(a_arr) {
-            for i in 0u64..a_arr.len() {
-                if (try a_arr.at(i)) is .Ok(av) {
-                    if av.as_str() is .Some(s) {
-                        args.push(s)
+        if params.get_view("args") is .Some(av_raw) {
+            if !av_raw.is_null() {
+                let .Some(a_arr) = acp_json_arr(params, "args") else {
+                    return .InvalidParams { id: rpc_id, message: "args must be an array of strings" }
+                }
+                for i in 0u64..a_arr.len() {
+                    let .Ok(av) = try a_arr.at(i) else { continue }
+                    let .Some(s) = av.as_str() else {
+                        return .InvalidParams { id: rpc_id, message: "args entries must be strings" }
                     }
+                    args.push(s)
                 }
             }
         }
-        let cwd = acp_json_str(params, "cwd")
+        let cwd = ""
+        if params.get_view("cwd") is .Some(cv_raw) {
+            if !cv_raw.is_null() {
+                let .Some(cs) = cv_raw.as_str() else {
+                    return .InvalidParams { id: rpc_id, message: "cwd must be an absolute path string or null" }
+                }
+                if !cs.starts_with("/") {
+                    return .InvalidParams { id: rpc_id, message: "cwd must be an absolute path" }
+                }
+                cwd = cs
+            }
+        }
         let env: Vec<str> = []
-        if acp_json_arr(params, "env") is .Some(e_arr) {
-            for i in 0u64..e_arr.len() {
-                if (try e_arr.at(i)) is .Ok(ev) {
-                    let k = acp_json_str(ev, "name")
-                    let v = acp_json_str(ev, "value")
-                    if !k.is_empty() {
-                        env.push("${k}=${v}")
+        if params.get_view("env") is .Some(ev_raw) {
+            if !ev_raw.is_null() {
+                let .Some(e_arr) = acp_json_arr(params, "env") else {
+                    return .InvalidParams { id: rpc_id, message: "env must be an array of EnvVariable objects" }
+                }
+                for i in 0u64..e_arr.len() {
+                    let .Ok(ev) = try e_arr.at(i) else { continue }
+                    if !ev.is_object() {
+                        return .InvalidParams { id: rpc_id, message: "env entries must be objects" }
                     }
+                    let k = match acp_json_req_str_nonempty(ev, "name") {
+                        .Ok(s) => s
+                        .Err(e) => return .InvalidParams { id: rpc_id, message: e }
+                    }
+                    let v = match acp_json_req_str_any(ev, "value") {
+                        .Ok(s) => s
+                        .Err(e) => return .InvalidParams { id: rpc_id, message: e }
+                    }
+                    env.push("${k}=${v}")
                 }
             }
         }
-        let limit = acp_json_u64(params, "outputByteLimit")
+        let limit = match acp_json_opt_u64_strict(params, "outputByteLimit", 0u64) {
+            .Ok(v) => v
+            .Err(e) => return .InvalidParams { id: rpc_id, message: e }
+        }
         return .TerminalCreate {
             id: rpc_id,
             command,
@@ -1113,30 +1305,70 @@ pub fn acp_parse_inbound_line(line: str) -> AcpInbound {
     }
 
     if method == "terminal/output" {
+        let .Some(params) = params_opt else {
+            return .InvalidParams { id: rpc_id, message: "params must be an object" }
+        }
+        if acp_json_req_str_nonempty(params, "sessionId") is .Err(e) {
+            return .InvalidParams { id: rpc_id, message: e }
+        }
+        let terminal_id = match acp_json_req_str_nonempty(params, "terminalId") {
+            .Ok(s) => s
+            .Err(e) => return .InvalidParams { id: rpc_id, message: e }
+        }
         return .TerminalOutput {
             id: rpc_id,
-            terminal_id: acp_json_str(params, "terminalId"),
+            terminal_id,
         }
     }
 
     if method == "terminal/wait_for_exit" {
+        let .Some(params) = params_opt else {
+            return .InvalidParams { id: rpc_id, message: "params must be an object" }
+        }
+        if acp_json_req_str_nonempty(params, "sessionId") is .Err(e) {
+            return .InvalidParams { id: rpc_id, message: e }
+        }
+        let terminal_id = match acp_json_req_str_nonempty(params, "terminalId") {
+            .Ok(s) => s
+            .Err(e) => return .InvalidParams { id: rpc_id, message: e }
+        }
         return .TerminalWaitForExit {
             id: rpc_id,
-            terminal_id: acp_json_str(params, "terminalId"),
+            terminal_id,
         }
     }
 
     if method == "terminal/kill" {
+        let .Some(params) = params_opt else {
+            return .InvalidParams { id: rpc_id, message: "params must be an object" }
+        }
+        if acp_json_req_str_nonempty(params, "sessionId") is .Err(e) {
+            return .InvalidParams { id: rpc_id, message: e }
+        }
+        let terminal_id = match acp_json_req_str_nonempty(params, "terminalId") {
+            .Ok(s) => s
+            .Err(e) => return .InvalidParams { id: rpc_id, message: e }
+        }
         return .TerminalKill {
             id: rpc_id,
-            terminal_id: acp_json_str(params, "terminalId"),
+            terminal_id,
         }
     }
 
     if method == "terminal/release" {
+        let .Some(params) = params_opt else {
+            return .InvalidParams { id: rpc_id, message: "params must be an object" }
+        }
+        if acp_json_req_str_nonempty(params, "sessionId") is .Err(e) {
+            return .InvalidParams { id: rpc_id, message: e }
+        }
+        let terminal_id = match acp_json_req_str_nonempty(params, "terminalId") {
+            .Ok(s) => s
+            .Err(e) => return .InvalidParams { id: rpc_id, message: e }
+        }
         return .TerminalRelease {
             id: rpc_id,
-            terminal_id: acp_json_str(params, "terminalId"),
+            terminal_id,
         }
     }
 
@@ -1283,6 +1515,12 @@ pub fn acp_probe_once(req: AcpProbeReq, timeout_ns: u64 = 8_000_000_000u64) -> A
             }
             if acp_json_obj(val, "result") is .Some(res_obj) {
                 let parsed = acp_parse_init_result(res_obj)
+                if parsed.protocol_version != 1u64 {
+                    result_state = .Some(.Err {
+                        message: "Unsupported ACP protocol version: ${parsed.protocol_version} (expected 1)",
+                    })
+                    break
+                }
                 let elapsed_ms = (std.perf.now_ns() - start_ns) / 1_000_000u64
                 result_state = .Some(.Ok { summary: acp_format_init_summary(trimmed_cmd, parsed, elapsed_ms) })
                 break

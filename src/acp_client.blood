@@ -135,6 +135,8 @@ priv struct LiveAcpSession {
     pub init_info: Option<AcpInitResult> = .None,
     pub remote_session_id: str = "",
     pub queued_prompt: Option<str> = .None,
+    pub cancelling_turn: bool = false,
+    pub fatal: bool = false,
     pub pending_perm_rpc_ids: Vec<AcpRpcId> = [],
     pub out_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
     pub err_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
@@ -242,10 +244,30 @@ priv fn acp_tail_lines(raw: [u8], max_lines: u64) -> str {
     out
 }
 
+priv fn acp_signal_name(number: u8) -> str {
+    if number == 1u8 { return "SIGHUP" }
+    if number == 2u8 { return "SIGINT" }
+    if number == 3u8 { return "SIGQUIT" }
+    if number == 6u8 { return "SIGABRT" }
+    if number == 9u8 { return "SIGKILL" }
+    if number == 11u8 { return "SIGSEGV" }
+    if number == 13u8 { return "SIGPIPE" }
+    if number == 14u8 { return "SIGALRM" }
+    if number == 15u8 { return "SIGTERM" }
+    "SIG${number}"
+}
+
+priv fn acp_bytes_has_newline(raw: [u8]) -> bool {
+    for i in 0u64..raw.len() {
+        if raw[i] == '\n' { return true }
+    }
+    false
+}
+
 priv fn acp_exit_to_fields(ex: std.sys.Exit) -> (Option<u64>, Option<str>) {
     match ex {
         .Code { code } => (.Some(code.to_u64()), .None)
-        .Signal { number } => (.None, .Some("SIG${number}"))
+        .Signal { number } => (.None, .Some(acp_signal_name(number)))
         .Unknown => (.Some(1u64), .None)
     }
 }
@@ -257,9 +279,9 @@ priv fn find_session_idx(sessions: Vec<LiveAcpSession>, sid: AcpSessionId) -> Op
     .None
 }
 
-priv fn find_terminal_idx(terms: Vec<LiveAcpTerminal>, tid: str) -> Option<u64> {
+priv fn find_terminal_idx_for_session(terms: Vec<LiveAcpTerminal>, owner: AcpSessionId, tid: str) -> Option<u64> {
     for i in 0u64..terms.len() {
-        if terms[i].id == tid { return .Some(i) }
+        if terms[i].owner == owner && terms[i].id == tid { return .Some(i) }
     }
     .None
 }
@@ -328,18 +350,34 @@ priv fn poll_terminal_step(
     let c_opt = std.mem.replace(mut term.child, .None)
     match move c_opt {
         .Some(c) => {
-            if (try c.read_stdout_within(mut chunk, 1_000_000u64)) is .Ok(n) {
-                if n > 0u64 {
-                    acp_append_ring_output(mut term.output, chunk.view_of(), term.byte_limit, mut term.truncated)
-                    got_bytes = true
+            for _ in 0u64..16u64 {
+                chunk.clear()
+                match try c.read_stdout_within(mut chunk, 1_000_000u64) {
+                    .Ok(n) => {
+                        if n > 0u64 {
+                            acp_append_ring_output(mut term.output, chunk.view_of(), term.byte_limit, mut term.truncated)
+                            got_bytes = true
+                        } else {
+                            break
+                        }
+                    }
+                    .Err(_) => break
                 }
             }
             if (try c.try_wait()) is .Ok(.Some(ex)) {
-                let tail = std.bytes.Bytes.new()
-                if (try c.read_stdout_within(mut tail, 1_000_000u64)) is .Ok(tn) {
-                    if tn > 0u64 {
-                        acp_append_ring_output(mut term.output, tail.view_of(), term.byte_limit, mut term.truncated)
-                        got_bytes = true
+                // Drain remaining buffered stdout completely until EOF before closing pipe.
+                loop {
+                    let tail = std.bytes.Bytes.new()
+                    match try c.read_stdout_within(mut tail, 5_000_000u64) {
+                        .Ok(tn) => {
+                            if tn > 0u64 {
+                                acp_append_ring_output(mut term.output, tail.view_of(), term.byte_limit, mut term.truncated)
+                                got_bytes = true
+                            } else {
+                                break
+                            }
+                        }
+                        .Err(_) => break
                     }
                 }
                 c.abort()
@@ -397,6 +435,14 @@ priv fn handle_session_inbound(
         .ResponseOk { id, result } => {
             if id == (AcpRpcId.Int { v: sessions[si].init_rpc_id.to_i64() }) && sessions[si].phase == AcpSessionPhase.InitPending {
                 let init_res = acp_parse_init_result(result)
+                if init_res.protocol_version != 1u64 {
+                    sessions[si].fatal = true
+                    let _ = ev_ch.try_send(AcpWorkerEvent.SessionError {
+                        session_id: sid,
+                        message: "Unsupported ACP protocol version: ${init_res.protocol_version} (expected 1)",
+                    })
+                    return
+                }
                 sessions[si].init_info = .Some(init_res)
                 sessions[si].phase = .SessionNewPending
                 let new_id = sessions[si].next_rpc_id
@@ -431,6 +477,14 @@ priv fn handle_session_inbound(
             }
             if id == (AcpRpcId.Int { v: sessions[si].session_new_rpc_id.to_i64() }) && sessions[si].phase == AcpSessionPhase.SessionNewPending {
                 let sess_res = acp_parse_session_new_result(result)
+                if sess_res.remote_session_id.is_empty() {
+                    sessions[si].fatal = true
+                    let _ = ev_ch.try_send(AcpWorkerEvent.SessionError {
+                        session_id: sid,
+                        message: "Agent returned empty sessionId from session/new",
+                    })
+                    return
+                }
                 sessions[si].remote_session_id = sess_res.remote_session_id.clone()
                 sessions[si].phase = .Ready
                 let init_info = sessions[si].init_info.clone() ?? AcpInitResult {
@@ -451,6 +505,7 @@ priv fn handle_session_inbound(
                     let pid = sessions[si].next_rpc_id
                     sessions[si].next_rpc_id += 1u64
                     sessions[si].prompt_rpc_id = pid
+                    sessions[si].cancelling_turn = false
                     let preq = acp_encode_session_prompt_request(pid, sessions[si].remote_session_id, qprompt)
                     let _ = acp_write_json_line(mut sessions[si].child, preq)
                 }
@@ -458,6 +513,7 @@ priv fn handle_session_inbound(
             }
             if sessions[si].prompt_rpc_id != 0u64 && id == (AcpRpcId.Int { v: sessions[si].prompt_rpc_id.to_i64() }) {
                 sessions[si].prompt_rpc_id = 0u64
+                sessions[si].cancelling_turn = false
                 sessions[si].pending_perm_rpc_ids.clear()
                 let stop_reason = acp_json_str(result, "stopReason")
                 let reason = if stop_reason.is_empty() { "end_turn" } else { stop_reason }
@@ -532,6 +588,7 @@ priv fn handle_session_inbound(
             }
             if sessions[si].prompt_rpc_id != 0u64 && id == (AcpRpcId.Int { v: sessions[si].prompt_rpc_id.to_i64() }) {
                 sessions[si].prompt_rpc_id = 0u64
+                sessions[si].cancelling_turn = false
                 sessions[si].pending_perm_rpc_ids.clear()
                 let _ = ev_ch.try_send(AcpWorkerEvent.TurnError {
                     session_id: sid,
@@ -572,7 +629,10 @@ priv fn handle_session_inbound(
             })
         }
         .RequestPermission { req } => {
-            if acp_should_auto_allow(sessions[si].permission_mode, req.kind) {
+            if sessions[si].cancelling_turn {
+                let resp = acp_encode_permission_cancelled_response(req.rpc_id)
+                let _ = acp_write_json_line(mut sessions[si].child, resp)
+            } else if acp_should_auto_allow(sessions[si].permission_mode, req.kind) {
                 let resp = match acp_pick_auto_allow_option(req.options.view_of()) {
                     .Some(oid) => acp_encode_permission_selected_response(req.rpc_id, oid)
                     .None => acp_encode_permission_cancelled_response(req.rpc_id)
@@ -653,7 +713,7 @@ priv fn handle_session_inbound(
             }
         }
         .TerminalOutput { id, terminal_id } => {
-            if find_terminal_idx(terms, terminal_id) is .Some(ti) {
+            if find_terminal_idx_for_session(terms, sid, terminal_id) is .Some(ti) {
                 poll_terminal_step(mut terms[ti], mut sessions, ev_ch)
                 let out_str = std.text.from_utf8_lossy(terms[ti].output.view_of())
                 let resp = acp_encode_terminal_output_response(
@@ -665,12 +725,12 @@ priv fn handle_session_inbound(
                 )
                 let _ = acp_write_json_line(mut sessions[si].child, resp)
             } else {
-                let resp = acp_encode_error_response(id, -32602, "Unknown terminalId")
+                let resp = acp_encode_error_response(id, -32002, "Unknown terminalId")
                 let _ = acp_write_json_line(mut sessions[si].child, resp)
             }
         }
         .TerminalWaitForExit { id, terminal_id } => {
-            if find_terminal_idx(terms, terminal_id) is .Some(ti) {
+            if find_terminal_idx_for_session(terms, sid, terminal_id) is .Some(ti) {
                 poll_terminal_step(mut terms[ti], mut sessions, ev_ch)
                 if terms[ti].child.is_none() {
                     let resp = acp_encode_terminal_wait_response(id, terms[ti].exit_code, terms[ti].exit_signal.clone())
@@ -679,12 +739,13 @@ priv fn handle_session_inbound(
                     terms[ti].waiters.push(id)
                 }
             } else {
-                let resp = acp_encode_error_response(id, -32602, "Unknown terminalId")
+                let resp = acp_encode_error_response(id, -32002, "Unknown terminalId")
                 let _ = acp_write_json_line(mut sessions[si].child, resp)
             }
         }
         .TerminalKill { id, terminal_id } => {
-            if find_terminal_idx(terms, terminal_id) is .Some(ti) {
+            if find_terminal_idx_for_session(terms, sid, terminal_id) is .Some(ti) {
+                poll_terminal_step(mut terms[ti], mut sessions, ev_ch)
                 let c_opt = std.mem.replace(mut terms[ti].child, .None)
                 match move c_opt {
                     .Some(c) => {
@@ -701,12 +762,12 @@ priv fn handle_session_inbound(
                 let resp = acp_encode_empty_ok_response(id)
                 let _ = acp_write_json_line(mut sessions[si].child, resp)
             } else {
-                let resp = acp_encode_error_response(id, -32602, "Unknown terminalId")
+                let resp = acp_encode_error_response(id, -32002, "Unknown terminalId")
                 let _ = acp_write_json_line(mut sessions[si].child, resp)
             }
         }
         .TerminalRelease { id, terminal_id } => {
-            if find_terminal_idx(terms, terminal_id) is .Some(ti) {
+            if find_terminal_idx_for_session(terms, sid, terminal_id) is .Some(ti) {
                 if terms[ti].child.is_some() && !terms[ti].waiters.is_empty() {
                     let c_opt = std.mem.replace(mut terms[ti].child, .None)
                     match move c_opt {
@@ -723,8 +784,15 @@ priv fn handle_session_inbound(
                     }
                 }
                 remove_terminal_at(mut terms, ti)
+                let resp = acp_encode_empty_ok_response(id)
+                let _ = acp_write_json_line(mut sessions[si].child, resp)
+            } else {
+                let resp = acp_encode_error_response(id, -32002, "Unknown terminalId")
+                let _ = acp_write_json_line(mut sessions[si].child, resp)
             }
-            let resp = acp_encode_empty_ok_response(id)
+        }
+        .InvalidParams { id, message } => {
+            let resp = acp_encode_error_response(id, -32602, message)
             let _ = acp_write_json_line(mut sessions[si].child, resp)
         }
         .UnsupportedRequest { id, method } => {
@@ -739,7 +807,7 @@ priv fn handle_worker_cmd(
     mut sessions: Vec<LiveAcpSession>,
     mut terms: Vec<LiveAcpTerminal>,
     ev_ch: std.sync.Channel<AcpWorkerEvent>,
-) needs { std.sys.Process } {
+) needs { std.sys.Process, std.sys.Fs } {
     match move cmd {
         .StartSession { session_id, command, args, merged_env, cwd, permission_mode, initial_prompt } => {
             if find_session_idx(sessions, session_id) is .Some(old_i) {
@@ -753,7 +821,14 @@ priv fn handle_worker_cmd(
                 })
                 return
             }
-            let sys_cmd = acp_build_command(trimmed, args.view_of(), merged_env, cwd)
+            // Per ACP NewSessionRequest: cwd MUST be an absolute path.
+            let abs_cwd = if cwd.starts_with("/") {
+                cwd.clone()
+            } else {
+                let target = if cwd.is_empty() { "." } else { cwd.clone() }
+                std.sys.Fs.resolve(target) catch { std.sys.IoError { .. } => "/tmp" }
+            }
+            let sys_cmd = acp_build_command(trimmed, args.view_of(), merged_env, abs_cwd)
             let child_r = try std.sys.spawn_io(sys_cmd, std.sys.SpawnOptions.piped())
             let .Ok(child) = child_r else {
                 let _ = ev_ch.try_send(AcpWorkerEvent.SessionError {
@@ -774,7 +849,7 @@ priv fn handle_worker_cmd(
             sessions.push(LiveAcpSession {
                 session_id,
                 child,
-                cwd,
+                cwd: abs_cwd,
                 permission_mode,
                 queued_prompt: initial_prompt,
             })
@@ -787,6 +862,7 @@ priv fn handle_worker_cmd(
                     let pid = sessions[si].next_rpc_id
                     sessions[si].next_rpc_id += 1u64
                     sessions[si].prompt_rpc_id = pid
+                    sessions[si].cancelling_turn = false
                     let req = acp_encode_session_prompt_request(pid, sessions[si].remote_session_id, prompt)
                     if !acp_write_json_line(mut sessions[si].child, req) {
                         sessions[si].prompt_rpc_id = 0u64
@@ -800,6 +876,10 @@ priv fn handle_worker_cmd(
         }
         .CancelTurn { session_id } => {
             if find_session_idx(sessions, session_id) is .Some(si) {
+                sessions[si].queued_prompt = .None
+                if sessions[si].prompt_rpc_id != 0u64 {
+                    sessions[si].cancelling_turn = true
+                }
                 let pending = std.mem.replace(mut sessions[si].pending_perm_rpc_ids, [])
                 for pi in 0u64..pending.len() {
                     let presp = acp_encode_permission_cancelled_response(pending[pi].clone())
@@ -882,7 +962,7 @@ priv fn handle_worker_cmd(
 pub fn run_acp_worker(
     cmd_ch: std.sync.Channel<AcpWorkerCmd>,
     ev_ch: std.sync.Channel<AcpWorkerEvent>,
-) needs { std.sys.Process } {
+) needs { std.sys.Process, std.sys.Fs } {
     let sessions: Vec<LiveAcpSession> = []
     let terms: Vec<LiveAcpTerminal> = []
     let next_term_id = 1u64
@@ -912,25 +992,48 @@ pub fn run_acp_worker(
 
         // Poll stdout/stderr of each active session.
         let dead_sessions: Vec<AcpSessionId> = []
+        let fatal_sessions: Vec<AcpSessionId> = []
         let step_ns = if sessions.len() <= 1u64 { 8_000_000u64 } else { 4_000_000u64 }
         for si in 0u64..sessions.len() {
             let sid = sessions[si].session_id
             let read_r = try sessions[si].child.read_stdout_within(mut sessions[si].out_buf, step_ns)
+            // Fast-drain large single-line JSON-RPC payloads without stalling on stderr timeouts.
+            if read_r is .Ok(first_n) && first_n > 0u64 {
+                for _ in 0u64..256u64 {
+                    if acp_bytes_has_newline(sessions[si].out_buf.view_of()) { break }
+                    match try sessions[si].child.read_stdout_within(mut sessions[si].out_buf, 1_000_000u64) {
+                        .Ok(more_n) => if more_n == 0u64 { break }
+                        .Err(_) => break
+                    }
+                }
+            }
             if (try sessions[si].child.read_stderr_within(mut sessions[si].err_buf, 500_000u64)) is .Err(_) {
                 // Best-effort stderr drain.
             }
             while acp_extract_next_line(mut sessions[si].out_buf) is .Some(line) {
                 let msg = acp_parse_inbound_line(line)
                 handle_session_inbound(mut sessions, si, mut terms, mut next_term_id, move msg, ev_ch)
+                if sessions[si].fatal {
+                    fatal_sessions.push(sid)
+                    break
+                }
             }
-            if read_r is .Ok(0u64) {
-                if (try sessions[si].child.try_wait()) is .Ok(.Some(_)) {
-                    dead_sessions.push(sid)
+            if !sessions[si].fatal {
+                if read_r is .Ok(0u64) {
+                    if (try sessions[si].child.try_wait()) is .Ok(.Some(_)) {
+                        dead_sessions.push(sid)
+                    }
+                } else if read_r is .Err(e) {
+                    if e.kind != std.sys.IoKind.TimedOut {
+                        dead_sessions.push(sid)
+                    }
                 }
-            } else if read_r is .Err(e) {
-                if e.kind != std.sys.IoKind.TimedOut {
-                    dead_sessions.push(sid)
-                }
+            }
+        }
+
+        for fi in 0u64..fatal_sessions.len() {
+            if find_session_idx(sessions, fatal_sessions[fi]) is .Some(si) {
+                remove_session_at(mut sessions, mut terms, si)
             }
         }
 
@@ -1002,7 +1105,7 @@ pub fn acp_slice_text_lines(text: str, line_opt: Option<u64>, limit_opt: Option<
                 found_start = true
             } else if found_start {
                 if limit_opt is .Some(limit) {
-                    if cur_line >= start_line + limit {
+                    if cur_line - start_line >= limit {
                         end_byte = i + 1u64
                         break
                     }
