@@ -92,12 +92,13 @@ priv fn on_bim_live(mut app: AppView, move msg: Msg, move cmds: ui.Cmds<Msg>) ->
     cmds
 }
 
-priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, bool, Option<u64>) needs { std.sys.Env, std.sys.Fs } {
+priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, bool, bool, Option<u64>) needs { std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
     let dir_override: Option<str> = .None
     let files: Vec<str> = []
     let open_config = false
     let open_config_acp = false
+    let open_agent = false
     let start_line: Option<u64> = .None
     let i = 0u64
     while i < args.len() {
@@ -114,6 +115,11 @@ priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, bool, Option<u64>) 
         if a == "--config-acp" {
             open_config = true
             open_config_acp = true
+            i += 1u64
+            continue
+        }
+        if a == "--agent" {
+            open_agent = true
             i += 1u64
             continue
         }
@@ -144,7 +150,7 @@ priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, bool, Option<u64>) 
         }
         i += 1u64
     }
-    (dir_override, files, open_config, open_config_acp, start_line)
+    (dir_override, files, open_config, open_config_acp, open_agent, start_line)
 }
 
 priv fn window_title_base(ed: Editor) -> str {
@@ -162,7 +168,13 @@ priv fn window_title_base(ed: Editor) -> str {
                 .Some(ii) => std.path.file_name(ed.images[ii].path) catch { std.NotFound { .. } => ed.images[ii].path.clone() }
                 .None => match editor_active_video_idx(ed) {
                     .Some(vi) => std.path.file_name(ed.videos[vi].path) catch { std.NotFound { .. } => ed.videos[vi].path.clone() }
-                    .None => "bim"
+                    .None => match editor_active_agent_session_id(ed) {
+                        .Some(sid) => match editor_find_acp_session_idx(ed, sid) {
+                            .Some(si) => "ACP · ${ed.acp_sessions[si].agent_name}"
+                            .None => "ACP"
+                        }
+                        .None => "bim"
+                    }
                 }
             }
         }
@@ -259,7 +271,7 @@ pub fn main() -> u8 {
         let _ = sh.set_min_size(640.0, 420.0)
 
         let cwd0 = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
-        let (dir_override, cli_files, open_config, open_config_acp, start_line) = parse_cli_targets()
+        let (dir_override, cli_files, open_config, open_config_acp, open_agent, start_line) = parse_cli_targets()
         let cwd = match dir_override {
             .Some(d) => d
             .None => cwd0
@@ -309,6 +321,9 @@ pub fn main() -> u8 {
                 let col = first_non_blank(line_txt)
                 ed.splits[ed.active_split].cursor = clamp_pos_io(mut ed.buffers[bi], Pos { line: clamped_line, col }, false)
             }
+        }
+        if open_agent {
+            editor_open_or_toggle_agent(mut ed, .None)
         }
         if open_config {
             ed.focus = .Config
@@ -573,9 +588,14 @@ pub fn main() -> u8 {
                                 dirty = true
                             }
                             .Commit { text, .. } => {
-                                if !text.is_empty() && app.ed.focus == Focus.Editor && app.ed.mode == Mode.Insert {
-                                    handle_key(mut app.ed, ui.KeyIn.Space, ui.Mods {}, .Some(text.clone()))
-                                    dirty = true
+                                if !text.is_empty() {
+                                    if app.ed.focus == Focus.Editor && (app.ed.mode == Mode.Insert || editor_active_agent_session_id(app.ed).is_some()) {
+                                        handle_key(mut app.ed, ui.KeyIn.Space, ui.Mods {}, .Some(text.clone()))
+                                        dirty = true
+                                    } else if app.ed.focus == Focus.InlinePrompt && !app.ed.inline_prompt.running {
+                                        app.ed.inline_prompt.input.push(text.clone())
+                                        dirty = true
+                                    }
                                 }
                             }
                             .Cancel => {

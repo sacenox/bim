@@ -1642,6 +1642,7 @@ priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
 
     let preview_bi = editor_active_preview_buffer_idx(ed)
     let active_vi = editor_active_video_idx(ed)
+    let active_agent_sid = editor_active_agent_session_id(ed)
     let fname = match editor_active_buffer_idx(ed) {
         .Some(bi) => buffer_display_name(ed.buffers[bi], ed.cwd)
         .None => match preview_bi {
@@ -1656,7 +1657,13 @@ priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
                         let rel = std.path.relative(ed.cwd, ed.videos[vi].path)
                         if !rel.is_empty() && !rel.starts_with("..") { rel } else { ed.videos[vi].path.clone() }
                     }
-                    .None => "[No Name]"
+                    .None => match active_agent_sid {
+                        .Some(sid) => match editor_find_acp_session_idx(ed, sid) {
+                            .Some(si) => "ACP · ${ed.acp_sessions[si].agent_name}"
+                            .None => "ACP"
+                        }
+                        .None => "[No Name]"
+                    }
                 }
             }
         }
@@ -1686,12 +1693,19 @@ priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
                         let ext = path_ext_lower(ed.videos[vi].path)
                         if !ext.is_empty() { ext } else { "video" }
                     }
-                    .None => "plain"
+                    .None => if active_agent_sid.is_some() { "acp" } else { "plain" }
                 }
             }
         }
     }
-    let st_mode_text = if ed.mode == Mode.Normal && preview_bi.is_some() {
+    let st_mode_text = if ed.focus == Focus.InlinePrompt {
+        "INLINE"
+    } else if ed.mode == Mode.Normal && active_agent_sid is .Some(sid) {
+        match editor_find_acp_session_idx(ed, sid) {
+            .Some(si) => if ed.acp_sessions[si].composer_focused { "AGENT · INPUT" } else { "AGENT" }
+            .None => "AGENT"
+        }
+    } else if ed.mode == Mode.Normal && preview_bi.is_some() {
         "PREVIEW"
     } else if ed.mode == Mode.Normal && active_vi.is_some() {
         "VIDEO"
@@ -1702,6 +1716,43 @@ priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
     let pct_lbl = scroll_pct_label(ed)
     let pend = pending_label(ed)
 
+    // Subtle ACP indicator badge (dot + agent + live state / pending hunks)
+    let total_hunks = editor_total_pending_ai_hunks(ed)
+    let acp_badge: Option<(ui.Color, str, bool)> = if !ed.acp_sessions.is_empty() {
+        let s0 = ed.acp_sessions[0u64].clone()
+        let aid = if !s0.agent_id.is_empty() { s0.agent_id } else { "acp" }
+        match s0.status {
+            .Running => .Some((t.accent, "${aid} · running", true))
+            .WaitingPermission => .Some((t.git_mod, "${aid} · approval", true))
+            .Connecting => .Some((t.git_mod, "${aid} · connecting", false))
+            .Error { .. } => .Some((t.danger, "${aid} · error", true))
+            .Idle => {
+                if total_hunks > 0u64 {
+                    let hlbl = if total_hunks == 1u64 { "1 hunk" } else { "${total_hunks} hunks" }
+                    .Some((t.git_add, "${aid} · ${hlbl}", true))
+                } else if !s0.edited_files.is_empty() {
+                    let flbl = if s0.edited_files.len() == 1u64 { "1 file" } else { "${s0.edited_files.len()} files" }
+                    .Some((t.git_add, "${aid} · ${flbl}", false))
+                } else {
+                    .Some((t.git_add, "${aid} · ready", false))
+                }
+            }
+            .Closed => .Some((t.faint, "${aid} · closed", false))
+        }
+    } else if ed.inline_prompt.active || ed.inline_prompt.running {
+        let aid = match resolve_acp_inline_agent(ed.config) { .Some(a) => a.id, .None => "acp" }
+        .Some((if ed.inline_prompt.running { t.accent } else { t.git_add }, "${aid} · inline", true))
+    } else if total_hunks > 0u64 {
+        let aid = match resolve_acp_inline_agent(ed.config) { .Some(a) => a.id, .None => "acp" }
+        let hlbl = if total_hunks == 1u64 { "1 hunk" } else { "${total_hunks} hunks" }
+        .Some((t.git_add, "${aid} · ${hlbl}", true))
+    } else if resolve_acp_agent(ed.config, "") is .Some(ag) {
+        .Some((t.git_add, "${ag.id} · ready", false))
+    } else {
+        .None
+    }
+    let acp_btn_st = v.style(ui.Style { hover_bg: .Some(t.raised), radius: t.radius, pad: ui.Insets.xy(5.0, 2.0) })
+
     v.row("statusline", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
         v.row("st_left", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 14.0 }) { mut v =>
             v.text("st_mode", st_mode_text, mode_st)
@@ -1709,6 +1760,14 @@ priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
                 v.text("st_fname", fname, file_st)
                 if is_dirty {
                     v.text("st_dirty", "+", dirty_st)
+                }
+            }
+            if acp_badge is .Some((bcol, blbl, bstrong)) {
+                let bdot_st = v.style(ui.Style { bg: .Some(bcol), radius: 3.0 })
+                v.row("st_acp", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0, style: acp_btn_st }) { mut v =>
+                    v.on_click(Msg.AgentToggle)
+                    v.rect("st_acp_d", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: bdot_st })
+                    v.text("st_acp_t", blbl, if bstrong { file_st } else { muted_st })
                 }
             }
             if !ed.status_msg.is_empty() {
@@ -2800,6 +2859,9 @@ pub fn draw_bim(app: AppView, mut v: ui.View<Msg>) {
                             }
                             .MarkdownPreview { source_buffer_id } => {
                                 draw_markdown_preview_split(ed, m, si, source_buffer_id, sw, body_h, mut v)
+                            }
+                            .Agent { session_id } => {
+                                draw_agent_split(ed, m, si, session_id, sw, body_h, mut v)
                             }
                         }
                     }

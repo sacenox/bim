@@ -6,6 +6,7 @@ pub enum SplitContent {
     Image { pub image_idx: u64 },
     Video { pub video_id: VideoId },
     MarkdownPreview { pub source_buffer_id: BufferId },
+    Agent { pub session_id: AcpSessionId },
 }
 
 pub struct Split {
@@ -96,6 +97,7 @@ pub struct Editor {
     pub acp_probe_pending: Option<AcpProbeReq> = .None,
     pub acp_probe_status: Map<str, AcpProbeState> = Map.new(),
     pub next_acp_session_id: u64 = 1u64,
+    pub acp_sessions: Vec<AcpSession> = [],
     pub acp_outbox: Vec<AcpWorkerCmd> = [],
     pub ai_reviews: Vec<BufferAiReview> = [],
     pub inline_prompt: InlinePromptState = InlinePromptState {},
@@ -142,7 +144,7 @@ pub fn editor_active_buffer_idx(ed: Editor) -> Option<u64> {
     if ed.active_split >= ed.splits.len() { return .None }
     match ed.splits[ed.active_split].content {
         .Text { buffer_id } => editor_find_buffer_idx(ed, buffer_id)
-        .Image { .. } | .Video { .. } | .MarkdownPreview { .. } => .None
+        .Image { .. } | .Video { .. } | .MarkdownPreview { .. } | .Agent { .. } => .None
     }
 }
 
@@ -150,7 +152,7 @@ pub fn editor_active_image_idx(ed: Editor) -> Option<u64> {
     if ed.active_split >= ed.splits.len() { return .None }
     match ed.splits[ed.active_split].content {
         .Image { image_idx } => if image_idx < ed.images.len() { .Some(image_idx) } else { .None }
-        .Text { .. } | .Video { .. } | .MarkdownPreview { .. } => .None
+        .Text { .. } | .Video { .. } | .MarkdownPreview { .. } | .Agent { .. } => .None
     }
 }
 
@@ -165,7 +167,7 @@ pub fn editor_active_video_idx(ed: Editor) -> Option<u64> {
     if ed.active_split >= ed.splits.len() { return .None }
     match ed.splits[ed.active_split].content {
         .Video { video_id } => editor_find_video_idx(ed, video_id)
-        .Text { .. } | .Image { .. } | .MarkdownPreview { .. } => .None
+        .Text { .. } | .Image { .. } | .MarkdownPreview { .. } | .Agent { .. } => .None
     }
 }
 
@@ -192,8 +194,32 @@ pub fn editor_active_preview_buffer_idx(ed: Editor) -> Option<u64> {
     if ed.active_split >= ed.splits.len() { return .None }
     match ed.splits[ed.active_split].content {
         .MarkdownPreview { source_buffer_id } => editor_find_buffer_idx(ed, source_buffer_id)
-        .Text { .. } | .Image { .. } | .Video { .. } => .None
+        .Text { .. } | .Image { .. } | .Video { .. } | .Agent { .. } => .None
     }
+}
+
+pub fn editor_find_acp_session_idx(ed: Editor, id: AcpSessionId) -> Option<u64> {
+    for i in 0u64..ed.acp_sessions.len() {
+        if ed.acp_sessions[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn editor_active_agent_session_id(ed: Editor) -> Option<AcpSessionId> {
+    if ed.active_split >= ed.splits.len() { return .None }
+    match ed.splits[ed.active_split].content {
+        .Agent { session_id } => .Some(session_id)
+        _ => .None
+    }
+}
+
+pub fn editor_find_agent_split_idx(ed: Editor) -> Option<u64> {
+    for i in 0u64..ed.splits.len() {
+        if ed.splits[i].content is SplitContent.Agent { .. } {
+            return .Some(i)
+        }
+    }
+    .None
 }
 
 pub fn editor_open_markdown_preview(mut ed: Editor) {
@@ -232,6 +258,9 @@ pub fn editor_open_markdown_preview(mut ed: Editor) {
         }
         .Video { .. } => {
             editor_set_status(mut ed, "Active pane holds a video", false)
+        }
+        .Agent { .. } => {
+            editor_set_status(mut ed, "Active pane holds an ACP agent", false)
         }
         .Text { buffer_id } => {
             let .Some(bi) = editor_find_buffer_idx(ed, buffer_id) else { return }
@@ -549,6 +578,8 @@ pub fn editor_save_active(mut ed: Editor, opt_path: Option<str>) needs { std.sys
             editor_set_status(mut ed, "Markdown preview is read-only", false)
         } else if editor_active_video_idx(ed).is_some() {
             editor_set_status(mut ed, "Active pane holds a video", false)
+        } else if editor_active_agent_session_id(ed).is_some() {
+            editor_set_status(mut ed, "Active pane holds an ACP agent", false)
         } else {
             editor_set_status(mut ed, "Active pane holds an image", false)
         }
@@ -609,6 +640,12 @@ pub fn editor_save_all(mut ed: Editor) needs { std.sys.Fs } {
 }
 
 pub fn editor_close_split_or_buffer(mut ed: Editor, force: bool) needs { std.sys.Fs } {
+    if ed.active_split < ed.splits.len() {
+        if ed.splits[ed.active_split].content is SplitContent.Agent { session_id } {
+            editor_agent_close(mut ed, session_id)
+            return
+        }
+    }
     if ed.splits.len() > 1u64 {
         let next: Vec<Split> = []
         for i in 0u64..ed.splits.len() {
@@ -1499,7 +1536,14 @@ pub fn editor_total_pending_ai_hunks(ed: Editor) -> u64 {
 }
 
 pub fn editor_has_active_acp_work(ed: Editor) -> bool {
-    ed.inline_prompt.running || !ed.acp_outbox.is_empty()
+    if ed.inline_prompt.running || !ed.acp_outbox.is_empty() { return true }
+    for i in 0u64..ed.acp_sessions.len() {
+        match ed.acp_sessions[i].status {
+            .Connecting | .Running | .WaitingPermission => return true
+            _ => ()
+        }
+    }
+    false
 }
 
 priv fn editor_remove_ai_review(mut ed: Editor, bid: BufferId) {
@@ -1979,8 +2023,528 @@ pub fn editor_handle_acp_fs_read(
     }
 }
 
+pub fn editor_open_or_toggle_agent(mut ed: Editor, attach_ref: Option<str>) needs { std.sys.Env } {
+    if editor_find_agent_split_idx(ed) is .Some(sp_idx) {
+        if ed.splits[sp_idx].content is SplitContent.Agent { session_id } {
+            if attach_ref is .Some(r) {
+                if editor_find_acp_session_idx(ed, session_id) is .Some(si) {
+                    if !r.is_empty() {
+                        ed.acp_sessions[si].context_refs.push(r.clone())
+                    }
+                    ed.acp_sessions[si].composer_focused = true
+                }
+                ed.active_split = sp_idx
+                ed.focus = .Editor
+                ed.mode = .Normal
+                return
+            }
+            if ed.active_split == sp_idx && ed.focus == Focus.Editor {
+                // Toggle focus back to left code split if one exists.
+                if sp_idx > 0u64 {
+                    ed.active_split = sp_idx - 1u64
+                } else if ed.splits.len() > 1u64 {
+                    ed.active_split = 1u64
+                }
+                ed.mode = .Normal
+                return
+            }
+            ed.active_split = sp_idx
+            ed.focus = .Editor
+            ed.mode = .Normal
+            if editor_find_acp_session_idx(ed, session_id) is .Some(si) {
+                ed.acp_sessions[si].composer_focused = true
+            }
+            return
+        }
+    }
+
+    let ag_opt = resolve_acp_agent(ed.config, "")
+    let sid = AcpSessionId { raw: ed.next_acp_session_id }
+    ed.next_acp_session_id += 1u64
+
+    let refs: Vec<str> = []
+    if attach_ref is .Some(r) {
+        if !r.is_empty() { refs.push(r.clone()) }
+    }
+
+    match ag_opt {
+        .Some(ag) => {
+            let cmd_prev = acp_agent_command_preview(ag)
+            let merged_env = acp_merge_env_overrides(ag.env.view_of())
+            ed.acp_sessions.push(AcpSession {
+                id: sid,
+                agent_id: ag.id.clone(),
+                agent_name: ag.name.clone(),
+                agent_cmd_preview: cmd_prev,
+                status: .Connecting,
+                context_refs: refs,
+                composer_focused: true,
+            })
+            ed.acp_outbox.push(AcpWorkerCmd.StartSession {
+                session_id: sid,
+                command: ag.command,
+                args: ag.args,
+                merged_env,
+                cwd: ed.cwd.clone(),
+                permission_mode: ed.config.acp_permission_mode,
+                initial_prompt: .None,
+            })
+        }
+        .None => {
+            ed.acp_sessions.push(AcpSession {
+                id: sid,
+                agent_id: "none",
+                agent_name: "ACP",
+                agent_cmd_preview: "",
+                status: .Error { message: "No ACP agent configured. Open :config -> ACP Agents to add one." },
+                context_refs: refs,
+                composer_focused: false,
+            })
+        }
+    }
+
+    let split_id = SplitId { raw: ed.next_split_id }
+    ed.next_split_id += 1u64
+    ed.splits.push(Split {
+        id: split_id,
+        content: .Agent { session_id: sid },
+        weight: 0.62,
+    })
+    ed.active_split = ed.splits.len() - 1u64
+    ed.focus = .Editor
+    ed.mode = .Normal
+    ed.pending = .None
+    // Pre-warm file list for @file completion if not cached.
+    if ed.picker.all_files.is_empty() && ed.picker.files_job == PickerJobState.Idle {
+        ed.picker.files_gen += 1u64
+        ed.picker.files_job = .Queued
+    }
+}
+
+pub fn editor_agent_new_session(mut ed: Editor, old_sid: AcpSessionId) needs { std.sys.Env } {
+    ed.acp_outbox.push(AcpWorkerCmd.CloseSession { session_id: old_sid })
+    let next_sessions: Vec<AcpSession> = []
+    for i in 0u64..ed.acp_sessions.len() {
+        if ed.acp_sessions[i].id != old_sid {
+            next_sessions.push(ed.acp_sessions[i].clone())
+        }
+    }
+    ed.acp_sessions = next_sessions
+
+    let new_sid = AcpSessionId { raw: ed.next_acp_session_id }
+    ed.next_acp_session_id += 1u64
+    match resolve_acp_agent(ed.config, "") {
+        .Some(ag) => {
+            let merged_env = acp_merge_env_overrides(ag.env.view_of())
+            ed.acp_sessions.push(AcpSession {
+                id: new_sid,
+                agent_id: ag.id.clone(),
+                agent_name: ag.name.clone(),
+                agent_cmd_preview: acp_agent_command_preview(ag),
+                status: .Connecting,
+                composer_focused: true,
+            })
+            ed.acp_outbox.push(AcpWorkerCmd.StartSession {
+                session_id: new_sid,
+                command: ag.command,
+                args: ag.args,
+                merged_env,
+                cwd: ed.cwd.clone(),
+                permission_mode: ed.config.acp_permission_mode,
+                initial_prompt: .None,
+            })
+        }
+        .None => {
+            ed.acp_sessions.push(AcpSession {
+                id: new_sid,
+                agent_id: "none",
+                agent_name: "ACP",
+                status: .Error { message: "No ACP agent configured" },
+                composer_focused: false,
+            })
+        }
+    }
+    for si in 0u64..ed.splits.len() {
+        if ed.splits[si].content == (SplitContent.Agent { session_id: old_sid }) {
+            ed.splits[si].content = .Agent { session_id: new_sid }
+        }
+    }
+}
+
+pub fn editor_agent_close(mut ed: Editor, sid: AcpSessionId) {
+    ed.acp_outbox.push(AcpWorkerCmd.CloseSession { session_id: sid })
+    let next_sessions: Vec<AcpSession> = []
+    for i in 0u64..ed.acp_sessions.len() {
+        if ed.acp_sessions[i].id != sid {
+            next_sessions.push(ed.acp_sessions[i].clone())
+        }
+    }
+    ed.acp_sessions = next_sessions
+
+    if ed.splits.len() > 1u64 {
+        let next_splits: Vec<Split> = []
+        for i in 0u64..ed.splits.len() {
+            if ed.splits[i].content != (SplitContent.Agent { session_id: sid }) {
+                next_splits.push(ed.splits[i].clone())
+            }
+        }
+        if !next_splits.is_empty() {
+            ed.splits = next_splits
+            if ed.active_split >= ed.splits.len() {
+                ed.active_split = ed.splits.len() - 1u64
+            }
+            return
+        }
+    }
+    if !ed.buffers.is_empty() {
+        ed.splits[0u64].content = .Text { buffer_id: ed.buffers[0u64].id }
+        ed.splits[0u64].weight = 1.0
+        ed.active_split = 0u64
+    }
+}
+
+pub fn editor_agent_send_prompt(mut ed: Editor, sid: AcpSessionId) {
+    let .Some(si) = editor_find_acp_session_idx(ed, sid) else { return }
+    let text = ed.acp_sessions[si].composer_text.trim()
+    if text.is_empty() { return }
+    let refs = ed.acp_sessions[si].context_refs.clone()
+    let full_prompt = ""
+    if !refs.is_empty() {
+        full_prompt.push("Context references:\n")
+        for ri in 0u64..refs.len() {
+            full_prompt.push("- ")
+            full_prompt.push(refs[ri])
+            full_prompt.push("\n")
+        }
+        full_prompt.push("\n")
+    }
+    full_prompt.push(text)
+
+    ed.acp_sessions[si].items.push(AcpStreamItem.UserMsg {
+        text: text.clone(),
+        refs,
+    })
+    ed.acp_sessions[si].composer_text = ""
+    ed.acp_sessions[si].context_refs.clear()
+    ed.acp_sessions[si].edited_files.clear()
+    ed.acp_sessions[si].plan.clear()
+    ed.acp_sessions[si].pending_perm = .None
+    ed.acp_sessions[si].auto_follow = true
+    ed.acp_sessions[si].selected_item = ed.acp_sessions[si].items.len() - 1u64
+    ed.acp_sessions[si].status = .Running
+
+    ed.acp_outbox.push(AcpWorkerCmd.SendPrompt {
+        session_id: sid,
+        prompt: full_prompt,
+    })
+}
+
+pub fn editor_agent_cancel_turn(mut ed: Editor, sid: AcpSessionId) {
+    let .Some(si) = editor_find_acp_session_idx(ed, sid) else { return }
+    ed.acp_sessions[si].pending_perm = .None
+    ed.acp_outbox.push(AcpWorkerCmd.CancelTurn { session_id: sid })
+    editor_set_status(mut ed, "Cancelling ACP turn...", false)
+}
+
+pub fn editor_agent_respond_permission(mut ed: Editor, sid: AcpSessionId, kind: u8) {
+    let .Some(si) = editor_find_acp_session_idx(ed, sid) else { return }
+    let .Some(perm) = std.mem.replace(mut ed.acp_sessions[si].pending_perm, .None) else { return }
+    let want_kind = if kind == 0u8 {
+        "allow_once"
+    } else if kind == 1u8 {
+        "allow_always"
+    } else if kind == 2u8 {
+        "reject_once"
+    } else {
+        "reject_always"
+    }
+    let chosen: Option<str> = .None
+    for i in 0u64..perm.options.len() {
+        if perm.options[i].kind == want_kind {
+            chosen = .Some(perm.options[i].option_id.clone())
+            break
+        }
+    }
+    if chosen.is_none() {
+        // Fallback: match allow vs reject prefix.
+        let is_allow = kind == 0u8 || kind == 1u8
+        for i in 0u64..perm.options.len() {
+            let k = perm.options[i].kind.clone()
+            if (is_allow && k.starts_with("allow")) || (!is_allow && k.starts_with("reject")) {
+                chosen = .Some(perm.options[i].option_id.clone())
+                break
+            }
+        }
+    }
+    ed.acp_sessions[si].status = .Running
+    ed.acp_outbox.push(AcpWorkerCmd.PermissionResp {
+        session_id: sid,
+        rpc_id: perm.rpc_id,
+        option_id: chosen,
+    })
+}
+
+pub fn editor_agent_cycle_config_option(mut ed: Editor, sid: AcpSessionId, opt_idx: u64) {
+    let .Some(si) = editor_find_acp_session_idx(ed, sid) else { return }
+    if opt_idx >= ed.acp_sessions[si].config_options.len() { return }
+    let opt = ed.acp_sessions[si].config_options[opt_idx].clone()
+    if opt.options.is_empty() { return }
+    let cur = 0u64
+    for i in 0u64..opt.options.len() {
+        if opt.options[i].value == opt.current_value {
+            cur = i
+            break
+        }
+    }
+    let next_idx = (cur + 1u64) % opt.options.len()
+    let next_val = opt.options[next_idx].value.clone()
+    ed.acp_sessions[si].config_options[opt_idx].current_value = next_val.clone()
+    ed.acp_outbox.push(AcpWorkerCmd.SetConfigOption {
+        session_id: sid,
+        config_id: opt.id,
+        value: next_val,
+    })
+}
+
+priv fn editor_first_non_agent_split_idx(ed: Editor) -> Option<u64> {
+    for i in 0u64..ed.splits.len() {
+        if !(ed.splits[i].content is SplitContent.Agent { .. }) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn editor_agent_open_edited_file(mut ed: Editor, sid: AcpSessionId, file_idx: u64) needs { std.sys.Fs } {
+    let .Some(si) = editor_find_acp_session_idx(ed, sid) else { return }
+    if file_idx >= ed.acp_sessions[si].edited_files.len() { return }
+    let ef = ed.acp_sessions[si].edited_files[file_idx].clone()
+    if editor_first_non_agent_split_idx(ed) is .Some(target_sp) {
+        ed.active_split = target_sp
+    }
+    editor_open_path(mut ed, ef.path, OpenOptions { in_vsplit: false, reveal_in_tree: true })
+    if editor_find_ai_review_idx(ed, ef.buffer_id) is .Some(ri) {
+        if !ed.ai_reviews[ri].hunks.is_empty() {
+            let ln = ed.ai_reviews[ri].hunks[0u64].new_start_line
+            if editor_find_buffer_idx(ed, ef.buffer_id) is .Some(bi) {
+                ed.splits[ed.active_split].cursor = clamp_pos_io(mut ed.buffers[bi], Pos { line: ln, col: 0u64 }, false)
+                editor_ensure_cursor_visible(mut ed)
+            }
+        }
+    }
+}
+
+pub fn editor_agent_toggle_item(mut ed: Editor, sid: AcpSessionId, item_idx: u64) needs { std.sys.Fs } {
+    let .Some(si) = editor_find_acp_session_idx(ed, sid) else { return }
+    if item_idx >= ed.acp_sessions[si].items.len() { return }
+    ed.acp_sessions[si].selected_item = item_idx
+    let prev = std.mem.replace(mut ed.acp_sessions[si].items[item_idx], AcpStreamItem.SystemNote { text: "", is_error: false })
+    match move prev {
+        .Thought { text, expanded, start_ns, elapsed_ms } => {
+            ed.acp_sessions[si].items[item_idx] = AcpStreamItem.Thought {
+                text,
+                expanded: !expanded,
+                start_ns,
+                elapsed_ms,
+            }
+        }
+        .ToolCall { id, title, kind, status, expanded, content_text, diffs, terminal_id, terminal_tail, added_lines, deleted_lines, locations } => {
+            let open_path: Option<str> = if expanded && kind == AcpToolKind.Edit && !locations.is_empty() {
+                .Some(locations[0u64].clone())
+            } else {
+                .None
+            }
+            ed.acp_sessions[si].items[item_idx] = AcpStreamItem.ToolCall {
+                id,
+                title,
+                kind,
+                status,
+                expanded: !expanded,
+                content_text,
+                diffs,
+                terminal_id,
+                terminal_tail,
+                added_lines,
+                deleted_lines,
+                locations,
+            }
+            if open_path is .Some(p) {
+                if editor_first_non_agent_split_idx(ed) is .Some(target_sp) {
+                    ed.active_split = target_sp
+                }
+                editor_open_path(mut ed, p, OpenOptions { in_vsplit: false, reveal_in_tree: true })
+            }
+        }
+        other => {
+            ed.acp_sessions[si].items[item_idx] = other
+        }
+    }
+}
+
+pub fn editor_agent_keep_all_edits(mut ed: Editor, sid: AcpSessionId) {
+    let .Some(si) = editor_find_acp_session_idx(ed, sid) else { return }
+    let files = ed.acp_sessions[si].edited_files.clone()
+    for fi in 0u64..files.len() {
+        editor_ai_accept_all_hunks(mut ed, files[fi].buffer_id)
+    }
+    ed.acp_sessions[si].edited_files.clear()
+    editor_set_status(mut ed, "Kept all agent edits (${files.len()} file(s))", false)
+}
+
+pub fn editor_agent_revert_all_edits(mut ed: Editor, sid: AcpSessionId) needs { std.sys.Fs } {
+    let .Some(si) = editor_find_acp_session_idx(ed, sid) else { return }
+    let files = ed.acp_sessions[si].edited_files.clone()
+    for fi in 0u64..files.len() {
+        editor_ai_reject_all_hunks(mut ed, files[fi].buffer_id, true)
+    }
+    ed.acp_sessions[si].edited_files.clear()
+    editor_request_git_refresh(mut ed, false)
+    editor_set_status(mut ed, "Reverted all agent edits (${files.len()} file(s))", false)
+}
+
+pub fn editor_agent_pick_mention(mut ed: Editor, sid: AcpSessionId, cand_idx: u64) {
+    let .Some(si) = editor_find_acp_session_idx(ed, sid) else { return }
+    let .Some((at_pos, mq)) = acp_composer_active_mention(ed.acp_sessions[si].composer_text) else { return }
+    let cands = acp_mention_candidates(ed, mq)
+    if cand_idx >= cands.len() { return }
+    let chosen = cands[cand_idx].clone()
+    let prefix = ""
+    if at_pos > 0u64 {
+        prefix.push(ed.acp_sessions[si].composer_text[0u64..at_pos])
+    }
+    prefix.push("@")
+    prefix.push(chosen)
+    prefix.push(" ")
+    ed.acp_sessions[si].composer_text = prefix
+    ed.acp_sessions[si].mention_selected = 0u64
+}
+
+pub fn editor_agent_pick_slash(mut ed: Editor, sid: AcpSessionId, cand_idx: u64) {
+    let .Some(si) = editor_find_acp_session_idx(ed, sid) else { return }
+    let .Some(sq) = acp_composer_active_slash(ed.acp_sessions[si].composer_text) else { return }
+    let cands = acp_slash_candidates(ed.acp_sessions[si], sq)
+    if cand_idx >= cands.len() { return }
+    ed.acp_sessions[si].composer_text = "/${cands[cand_idx].name} "
+    ed.acp_sessions[si].slash_selected = 0u64
+}
+
+pub fn editor_handle_acp_fs_write(
+    mut ed: Editor,
+    sid: AcpSessionId,
+    rpc_id: AcpRpcId,
+    path: str,
+    content: str,
+) needs { std.sys.Fs } {
+    let full = editor_resolve_path(ed.cwd, path)
+    let rel = std.path.relative(ed.cwd, full)
+    let rel_disp = if !rel.is_empty() && !rel.starts_with("..") { rel } else { path.clone() }
+    let agent_lbl = match editor_find_acp_session_idx(ed, sid) {
+        .Some(si) => ed.acp_sessions[si].agent_cmd_preview.clone()
+        .None => "acp"
+    }
+
+    // Find existing open buffer or load/create one silently (never stealing focus!).
+    let bi_opt: Option<u64> = .None
+    for i in 0u64..ed.buffers.len() {
+        if !ed.buffers[i].norm_path.is_empty() && ed.buffers[i].norm_path == full {
+            bi_opt = .Some(i)
+            break
+        }
+    }
+    let bi = match bi_opt {
+        .Some(i) => i
+        .None => {
+            let bid = BufferId { raw: ed.next_buffer_id }
+            ed.next_buffer_id += 1u64
+            let opened: Option<Buffer> = try buffer_open_file(bid, full, .Eager)
+            let b = match opened {
+                .Some(ob) => ob
+                .None => buffer_from_text(bid, .Some(full.clone()), "")
+            }
+            ed.buffers.push(b)
+            ed.buffers.len() - 1u64
+        }
+    }
+
+    let bid = ed.buffers[bi].id
+    store_finish_indexing(mut ed.buffers[bi].store)
+    // Preserve first pre-edit baseline snapshot if already reviewing this buffer.
+    let baseline = match editor_find_ai_review_idx(ed, bid) {
+        .Some(ri) => ed.ai_reviews[ri].baseline_text.clone()
+        .None => buffer_to_text(ed.buffers[bi])
+    }
+
+    buffer_replace_all_text(mut ed.buffers[bi], content, Pos {})
+    // Ensure parent directory exists, then persist to disk so subsequent agent commands see the edit.
+    if (try std.path.parent(full)) is .Ok(parent) {
+        if !parent.is_empty() {
+            let mk_r: Option<()> = try std.sys.Fs.make_dir_all(parent)
+            let _ = mk_r
+        }
+    }
+    let save_r: Option<()> = try buffer_save(mut ed.buffers[bi])
+    if save_r.is_none() {
+        let raw = std.bytes.of_str(content)
+        let wr_r = try std.sys.Fs.write_atomic(full, raw.view_of())
+        if wr_r is .Err(_) {
+            ed.acp_outbox.push(AcpWorkerCmd.FsWriteResp {
+                session_id: sid,
+                rpc_id: rpc_id.clone(),
+                ok: false,
+                error: "Failed writing ${path}",
+            })
+            return
+        }
+    }
+    ed.buffers[bi].git_diff_dirty = true
+    ed.buffers[bi].git_diff_immediate = true
+    ed.git_edit_seq += 1u64
+    editor_request_git_refresh(mut ed, false)
+
+    editor_set_ai_review(mut ed, bid, AiReviewMeta {
+        baseline_text: baseline,
+        agent_label: agent_lbl,
+        source_prompt: "",
+        source_range: .None,
+        is_visual_edit: false,
+    })
+
+    // Update session's edited_files rollup.
+    let (added, deleted) = match editor_find_ai_review_idx(ed, bid) {
+        .Some(ri) => ai_hunk_totals(ed.ai_reviews[ri].hunks.view_of())
+        .None => (0u64, 0u64)
+    }
+    if editor_find_acp_session_idx(ed, sid) is .Some(si) {
+        let updated = false
+        for fi in 0u64..ed.acp_sessions[si].edited_files.len() {
+            if ed.acp_sessions[si].edited_files[fi].buffer_id == bid {
+                ed.acp_sessions[si].edited_files[fi].added = added
+                ed.acp_sessions[si].edited_files[fi].deleted = deleted
+                updated = true
+                break
+            }
+        }
+        if !updated {
+            ed.acp_sessions[si].edited_files.push(AcpEditedFile {
+                path: full,
+                rel_path: rel_disp,
+                buffer_id: bid,
+                added,
+                deleted,
+            })
+        }
+    }
+
+    ed.acp_outbox.push(AcpWorkerCmd.FsWriteResp {
+        session_id: sid,
+        rpc_id: rpc_id.clone(),
+        ok: true,
+        error: "",
+    })
+}
+
 pub fn editor_handle_acp_event(mut ed: Editor, move ev: AcpWorkerEvent) -> bool needs { std.sys.Fs } {
-    let is_inline = match ev {
+    let ev_sid = match ev {
         .Ready { session_id, .. }
         | .Update { session_id, .. }
         | .TurnDone { session_id, .. }
@@ -1991,17 +2555,29 @@ pub fn editor_handle_acp_event(mut ed: Editor, move ev: AcpWorkerEvent) -> bool 
         | .FsWriteReq { session_id, .. }
         | .TerminalOutputChunk { session_id, .. }
         | .SessionError { session_id, .. }
-        | .SessionClosed { session_id, .. } => ed.inline_prompt.session_id == .Some(session_id)
+        | .SessionClosed { session_id, .. } => session_id
     }
+    let is_inline = ed.inline_prompt.session_id == .Some(ev_sid)
 
     match move ev {
+        .Ready { session_id, init, session } => {
+            if editor_find_acp_session_idx(ed, session_id) is .Some(si) {
+                ed.acp_sessions[si].remote_session_id = session.remote_session_id
+                ed.acp_sessions[si].config_options = session.config_options
+                if !init.agent_name.is_empty() {
+                    ed.acp_sessions[si].agent_name = init.agent_name
+                }
+                ed.acp_sessions[si].status = .Idle
+                return true
+            }
+            return false
+        }
         .FsReadReq { session_id, rpc_id, path, line, limit } => {
             editor_handle_acp_fs_read(mut ed, session_id, rpc_id, path, line, limit)
             return false
         }
-        .FsWriteReq { session_id, rpc_id, .. } => {
+        .FsWriteReq { session_id, rpc_id, path, content } => {
             if is_inline {
-                // Inline lane is strictly read-only on disk; editor applies the diff itself.
                 ed.acp_outbox.push(AcpWorkerCmd.FsWriteResp {
                     session_id,
                     rpc_id,
@@ -2010,7 +2586,8 @@ pub fn editor_handle_acp_event(mut ed: Editor, move ev: AcpWorkerEvent) -> bool 
                 })
                 return false
             }
-            return false
+            editor_handle_acp_fs_write(mut ed, session_id, rpc_id, path, content)
+            return true
         }
         .PermissionReq { session_id, req } => {
             if is_inline {
@@ -2021,39 +2598,97 @@ pub fn editor_handle_acp_event(mut ed: Editor, move ev: AcpWorkerEvent) -> bool 
                 })
                 return false
             }
+            if editor_find_acp_session_idx(ed, session_id) is .Some(si) {
+                ed.acp_sessions[si].pending_perm = .Some(req)
+                ed.acp_sessions[si].status = .WaitingPermission
+                return true
+            }
             return false
         }
-        .Update { update, .. } => {
+        .Update { session_id, update } => {
             if is_inline {
                 if update is AcpUpdate.AgentMessageChunk { text } {
                     ed.inline_prompt.streamed_text.push(text)
                     return true
                 }
+                return false
+            }
+            if editor_find_acp_session_idx(ed, session_id) is .Some(si) {
+                acp_session_apply_update(mut ed.acp_sessions[si], move update, std.perf.now_ns())
+                if !ed.acp_sessions[si].items.is_empty() && ed.acp_sessions[si].auto_follow {
+                    ed.acp_sessions[si].selected_item = ed.acp_sessions[si].items.len() - 1u64
+                }
+                return true
             }
             return false
         }
-        .TurnDone { .. } => {
+        .ConfigOptionsUpdated { session_id, options } => {
+            if editor_find_acp_session_idx(ed, session_id) is .Some(si) {
+                ed.acp_sessions[si].config_options = options
+                return true
+            }
+            return false
+        }
+        .TerminalOutputChunk { session_id, terminal_id, tail, .. } => {
+            if editor_find_acp_session_idx(ed, session_id) is .Some(si) {
+                acp_session_update_terminal_tail(mut ed.acp_sessions[si], terminal_id, tail)
+                return true
+            }
+            return false
+        }
+        .TurnDone { session_id, .. } => {
             if is_inline {
                 editor_finish_inline_turn(mut ed, true, "")
                 return true
             }
+            if editor_find_acp_session_idx(ed, session_id) is .Some(si) {
+                ed.acp_sessions[si].pending_perm = .None
+                ed.acp_sessions[si].status = .Idle
+                return true
+            }
             return false
         }
-        .TurnError { message, .. } | .SessionError { message, .. } => {
+        .TurnError { session_id, message } => {
             if is_inline {
                 editor_finish_inline_turn(mut ed, false, message)
                 return true
             }
-            return false
-        }
-        .SessionClosed { reason, .. } => {
-            if is_inline && ed.inline_prompt.running {
-                editor_finish_inline_turn(mut ed, false, reason)
+            if editor_find_acp_session_idx(ed, session_id) is .Some(si) {
+                ed.acp_sessions[si].pending_perm = .None
+                ed.acp_sessions[si].status = .Idle
+                ed.acp_sessions[si].items.push(AcpStreamItem.SystemNote { text: message, is_error: true })
                 return true
             }
             return false
         }
-        _ => false
+        .SessionError { session_id, message } => {
+            if is_inline {
+                editor_finish_inline_turn(mut ed, false, message)
+                return true
+            }
+            if editor_find_acp_session_idx(ed, session_id) is .Some(si) {
+                ed.acp_sessions[si].pending_perm = .None
+                ed.acp_sessions[si].status = .Error { message: message.clone() }
+                ed.acp_sessions[si].items.push(AcpStreamItem.SystemNote { text: message, is_error: true })
+                return true
+            }
+            return false
+        }
+        .SessionClosed { session_id, reason } => {
+            if is_inline && ed.inline_prompt.running {
+                editor_finish_inline_turn(mut ed, false, reason)
+                return true
+            }
+            if editor_find_acp_session_idx(ed, session_id) is .Some(si) {
+                ed.acp_sessions[si].pending_perm = .None
+                ed.acp_sessions[si].status = .Closed
+                if reason != "closed" && !reason.is_empty() {
+                    ed.acp_sessions[si].items.push(AcpStreamItem.SystemNote { text: reason, is_error: true })
+                }
+                return true
+            }
+            return false
+        }
     }
 }
 
@@ -2211,6 +2846,74 @@ pub fn editor_apply_ui_msg(mut ed: Editor, msg: Msg) needs { std.sys.Env, std.sy
         }
         .AiInlineCancel => {
             editor_inline_cancel(mut ed)
+        }
+        .AgentToggle => {
+            editor_open_or_toggle_agent(mut ed, .None)
+        }
+        .AgentNewSession { session_id } => {
+            editor_agent_new_session(mut ed, session_id)
+        }
+        .AgentClose { session_id } => {
+            editor_agent_close(mut ed, session_id)
+        }
+        .AgentFocusComposer { session_id } => {
+            if editor_find_acp_session_idx(ed, session_id) is .Some(si) {
+                ed.acp_sessions[si].composer_focused = true
+            }
+        }
+        .AgentSendOrStop { session_id } => {
+            if editor_find_acp_session_idx(ed, session_id) is .Some(si) {
+                let running = ed.acp_sessions[si].status == AcpSessionStatus.Running
+                    || ed.acp_sessions[si].status == AcpSessionStatus.WaitingPermission
+                if running {
+                    editor_agent_cancel_turn(mut ed, session_id)
+                } else {
+                    editor_agent_send_prompt(mut ed, session_id)
+                }
+            }
+        }
+        .AgentToggleItem { session_id, idx } => {
+            editor_agent_toggle_item(mut ed, session_id, idx)
+        }
+        .AgentPermissionChoice { session_id, kind } => {
+            editor_agent_respond_permission(mut ed, session_id, kind)
+        }
+        .AgentCycleConfigOption { session_id, opt_idx } => {
+            editor_agent_cycle_config_option(mut ed, session_id, opt_idx)
+        }
+        .AgentOpenEditedFile { session_id, file_idx } => {
+            editor_agent_open_edited_file(mut ed, session_id, file_idx)
+        }
+        .AgentKeepAllEdits { session_id } => {
+            editor_agent_keep_all_edits(mut ed, session_id)
+        }
+        .AgentRevertAllEdits { session_id } => {
+            editor_agent_revert_all_edits(mut ed, session_id)
+        }
+        .AgentJumpNextHunk => {
+            if editor_first_non_agent_split_idx(ed) is .Some(target_sp) {
+                ed.active_split = target_sp
+            }
+            editor_ai_jump_hunk(mut ed, true)
+        }
+        .AgentPickMention { session_id, idx } => {
+            editor_agent_pick_mention(mut ed, session_id, idx)
+        }
+        .AgentPickSlash { session_id, idx } => {
+            editor_agent_pick_slash(mut ed, session_id, idx)
+        }
+        .AgentRemoveContextRef { session_id, idx } => {
+            if editor_find_acp_session_idx(ed, session_id) is .Some(si) {
+                if idx < ed.acp_sessions[si].context_refs.len() {
+                    let next: Vec<str> = []
+                    for ri in 0u64..ed.acp_sessions[si].context_refs.len() {
+                        if ri != idx {
+                            next.push(ed.acp_sessions[si].context_refs[ri].clone())
+                        }
+                    }
+                    ed.acp_sessions[si].context_refs = next
+                }
+            }
         }
         .ToggleSidebar => {
             ed.tree.visible = !ed.tree.visible

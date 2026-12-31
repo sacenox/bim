@@ -31,6 +31,7 @@ pub enum PointerZone {
     SplitImage { pub idx: u64 },
     SplitVideo { pub idx: u64 },
     SplitPreview { pub idx: u64 },
+    SplitAgent { pub idx: u64 },
 }
 
 @derive(Copy, Eq, Show)
@@ -194,6 +195,9 @@ pub fn hit_test_zone(ed: Editor, m: Metrics, x: f32, y: f32) -> PointerZone {
                 .MarkdownPreview { .. } => {
                     return .SplitPreview { idx: i }
                 }
+                .Agent { .. } => {
+                    return .SplitAgent { idx: i }
+                }
             }
         }
     }
@@ -203,6 +207,7 @@ pub fn hit_test_zone(ed: Editor, m: Metrics, x: f32, y: f32) -> PointerZone {
             .Image { .. } => .SplitImage { idx: 0u64 }
             .Video { .. } => .SplitVideo { idx: 0u64 }
             .MarkdownPreview { .. } => .SplitPreview { idx: 0u64 }
+            .Agent { .. } => .SplitAgent { idx: 0u64 }
         }
     } else {
         .StatusBar
@@ -250,7 +255,7 @@ pub fn pointer_cursor_for(ed: Editor, m: Metrics, ms: MouseState) -> ui.PointerC
                 .Default
             }
         }
-        .Overlay | .SplitImage { .. } | .SplitPreview { .. } => .Default
+        .Overlay | .SplitImage { .. } | .SplitPreview { .. } | .SplitAgent { .. } => .Default
     }
 }
 
@@ -258,7 +263,7 @@ priv fn split_buffer_idx(ed: Editor, split_idx: u64) -> Option<u64> {
     if split_idx >= ed.splits.len() { return .None }
     match ed.splits[split_idx].content {
         .Text { buffer_id } => editor_find_buffer_idx(ed, buffer_id)
-        .Image { .. } | .Video { .. } | .MarkdownPreview { .. } => .None
+        .Image { .. } | .Video { .. } | .MarkdownPreview { .. } | .Agent { .. } => .None
     }
 }
 
@@ -513,6 +518,20 @@ pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.But
                 ed.visual_return_insert = false
                 ed.pending = .None
                 ed.count_buf = 0u64
+            }
+            return .Handled
+        }
+        .SplitAgent { idx } => {
+            ms.drag = .None
+            if ed.mode == Mode.Command || ed.mode == Mode.Search { return .Handled }
+            if button == ui.Button.Left {
+                ed.active_split = idx
+                ed.focus = .Editor
+                ed.mode = .Normal
+                ed.visual_return_insert = false
+                ed.pending = .None
+                ed.count_buf = 0u64
+                return .ForwardToScene
             }
             return .Handled
         }
@@ -785,7 +804,7 @@ pub fn mouse_move(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f32
     let hover_changed = ms.hover_divider != next_hover
     ms.hover_divider = next_hover
     match zone {
-        .Overlay | .StatusBar | .Sidebar => (.ForwardToScene, hover_changed)
+        .Overlay | .StatusBar | .Sidebar | .SplitAgent { .. } => (.ForwardToScene, hover_changed)
         _ => (.Handled, hover_changed)
     }
 }
@@ -808,7 +827,7 @@ pub fn mouse_up(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.Butto
         .TextChar { .. } | .TextWord { .. } | .TextLine { .. } | .VideoScrub { .. } | .VideoVolume { .. } => .Handled
         .None => {
             match hit_test_zone(ed, m, x, y) {
-                .Overlay | .StatusBar | .Sidebar => .ForwardToScene
+                .Overlay | .StatusBar | .Sidebar | .SplitAgent { .. } => .ForwardToScene
                 _ => .Handled
             }
         }
@@ -982,6 +1001,26 @@ pub fn mouse_wheel(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f3
                         return true
                     }
                     _ => ()
+                }
+            }
+            false
+        }
+        .SplitAgent { idx } => {
+            if idx < ed.splits.len() {
+                if ed.splits[idx].content is SplitContent.Agent { session_id } {
+                    if editor_find_acp_session_idx(ed, session_id) is .Some(si) {
+                        let n = ed.acp_sessions[si].items.len()
+                        if n == 0u64 { return false }
+                        let delta: i64 = if dy > 0.0 { 1 } else { -1 }
+                        let cur = ed.acp_sessions[si].scroll_items.to_i64()
+                        let next_i = cur + delta
+                        let max_s = if n > 4u64 { n - 4u64 } else { 0u64 }
+                        let clamped = if next_i < 0 { 0u64 } else if next_i.to_u64() > max_s { max_s } else { next_i.to_u64() }
+                        let changed = clamped != ed.acp_sessions[si].scroll_items || ed.acp_sessions[si].auto_follow
+                        ed.acp_sessions[si].scroll_items = clamped
+                        ed.acp_sessions[si].auto_follow = clamped >= max_s
+                        return changed
+                    }
                 }
             }
             false

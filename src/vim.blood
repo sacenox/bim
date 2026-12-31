@@ -742,6 +742,8 @@ priv fn handle_leader_key(mut ed: Editor, ch: u32) needs { std.sys.Env, std.sys.
         editor_open_markdown_preview(mut ed)
     } else if ch == 'a' {
         editor_inline_start_complete(mut ed)
+    } else if ch == 'A' {
+        editor_open_or_toggle_agent(mut ed, .None)
     } else if ch == ',' {
         ed.focus = .Config
     }
@@ -777,7 +779,7 @@ priv fn handle_window_key(mut ed: Editor, key: ui.KeyIn) needs { std.sys.Fs } {
     }
 }
 
-pub fn exec_ex_command(mut ed: Editor, raw_cmd: str) needs { std.sys.Fs } {
+pub fn exec_ex_command(mut ed: Editor, raw_cmd: str) needs { std.sys.Env, std.sys.Fs } {
     let trimmed = raw_cmd.trim()
     if trimmed.is_empty() { return }
     let opt_ln: Option<u64> = try std.num.parse_u64(trimmed)
@@ -831,6 +833,24 @@ pub fn exec_ex_command(mut ed: Editor, raw_cmd: str) needs { std.sys.Fs } {
         editor_vsplit(mut ed, if arg.is_empty() { .None } else { .Some(arg) })
     } else if base == "config" || base == "settings" {
         ed.focus = .Config
+    } else if base == "agent" || base == "acp" {
+        if arg == "close" {
+            if editor_find_agent_split_idx(ed) is .Some(sp_i) {
+                if ed.splits[sp_i].content is SplitContent.Agent { session_id } {
+                    editor_agent_close(mut ed, session_id)
+                }
+            }
+        } else if arg == "new" {
+            if editor_find_agent_split_idx(ed) is .Some(sp_i) {
+                if ed.splits[sp_i].content is SplitContent.Agent { session_id } {
+                    editor_agent_new_session(mut ed, session_id)
+                }
+            } else {
+                editor_open_or_toggle_agent(mut ed, .None)
+            }
+        } else {
+            editor_open_or_toggle_agent(mut ed, .None)
+        }
     } else if base == "noh" || base == "nohlsearch" {
         ed.search_highlight = false
     } else {
@@ -1343,13 +1363,24 @@ priv fn handle_inline_prompt_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) n
     }
 }
 
-priv fn handle_visual_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs } {
+priv fn handle_visual_key(mut ed: Editor, bi: u64, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Env, std.sys.Fs } {
     let sp = ed.active_split
     if ed.pending == PendingOp.Leader {
         ed.pending = .None
         if key is ui.KeyIn.Char { ch } {
             if ch == 'a' {
                 editor_inline_open_prompt(mut ed)
+            } else if ch == 'A' {
+                let cur = ed.splits[sp].cursor
+                let (l0, l1) = match ed.mode {
+                    .Visual { anchor } => if anchor.line <= cur.line { (anchor.line, cur.line) } else { (cur.line, anchor.line) }
+                    .VisualLine { anchor_line } => if anchor_line <= cur.line { (anchor_line, cur.line) } else { (cur.line, anchor_line) }
+                    _ => (cur.line, cur.line)
+                }
+                let rel = buffer_display_name(ed.buffers[bi], ed.cwd)
+                let ctx_ref = "@${rel}:L${l0 + 1u64}-L${l1 + 1u64}"
+                exit_visual_mode(mut ed)
+                editor_open_or_toggle_agent(mut ed, .Some(ctx_ref))
             }
         }
         return
@@ -2099,6 +2130,234 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
     }
 }
 
+priv fn handle_agent_split_key(
+    mut ed: Editor,
+    sid: AcpSessionId,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+    commit_text: Option<str>,
+) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(si) = editor_find_acp_session_idx(ed, sid) else { return }
+    if ed.pending == PendingOp.Window {
+        ed.pending = .None
+        handle_window_key(mut ed, key)
+        return
+    }
+    if ed.pending == PendingOp.Leader {
+        ed.pending = .None
+        if key is ui.KeyIn.Char { ch } {
+            handle_leader_key(mut ed, ch)
+        }
+        return
+    }
+    if (mods.ctrl || mods.cmd) && key_is_char(key, 'w') {
+        ed.pending = .Window
+        return
+    }
+    if (mods.ctrl || mods.cmd) && !mods.shift && key_is_char(key, 'c') {
+        let running = ed.acp_sessions[si].status == AcpSessionStatus.Running
+            || ed.acp_sessions[si].status == AcpSessionStatus.WaitingPermission
+        if running {
+            editor_agent_cancel_turn(mut ed, sid)
+        } else {
+            ed.acp_sessions[si].composer_focused = false
+        }
+        return
+    }
+
+    if ed.acp_sessions[si].composer_focused {
+        if commit_text is .Some(txt) {
+            if !txt.is_empty() {
+                ed.acp_sessions[si].composer_text.push(txt)
+            }
+            return
+        }
+        if is_paste_shortcut(key, mods) {
+            if editor_paste_payload(ed, true) is .Some(payload) {
+                ed.acp_sessions[si].composer_text.push(payload.text)
+            }
+            return
+        }
+        if key == ui.KeyIn.Escape {
+            ed.acp_sessions[si].composer_focused = false
+            return
+        }
+        let has_mention = acp_composer_active_mention(ed.acp_sessions[si].composer_text)
+        let has_slash = acp_composer_active_slash(ed.acp_sessions[si].composer_text)
+        if key == ui.KeyIn.Tab {
+            if has_mention.is_some() {
+                let sel = ed.acp_sessions[si].mention_selected
+                editor_agent_pick_mention(mut ed, sid, sel)
+            } else if has_slash.is_some() {
+                let sel = ed.acp_sessions[si].slash_selected
+                editor_agent_pick_slash(mut ed, sid, sel)
+            } else {
+                ed.acp_sessions[si].composer_text.push("  ")
+            }
+            return
+        }
+        if key == ui.KeyIn.Down {
+            if has_mention is .Some((_, mq)) {
+                let n = acp_mention_candidates(ed, mq).len()
+                if n > 0u64 && ed.acp_sessions[si].mention_selected + 1u64 < n {
+                    ed.acp_sessions[si].mention_selected += 1u64
+                }
+            } else if has_slash is .Some(sq) {
+                let n = acp_slash_candidates(ed.acp_sessions[si], sq).len()
+                if n > 0u64 && ed.acp_sessions[si].slash_selected + 1u64 < n {
+                    ed.acp_sessions[si].slash_selected += 1u64
+                }
+            }
+            return
+        }
+        if key == ui.KeyIn.Up {
+            if has_mention.is_some() && ed.acp_sessions[si].mention_selected > 0u64 {
+                ed.acp_sessions[si].mention_selected -= 1u64
+            } else if has_slash.is_some() && ed.acp_sessions[si].slash_selected > 0u64 {
+                ed.acp_sessions[si].slash_selected -= 1u64
+            }
+            return
+        }
+        if key == ui.KeyIn.Enter {
+            if mods.shift {
+                ed.acp_sessions[si].composer_text.push("\n")
+            } else if !mods.ctrl && !mods.cmd && has_mention.is_some() {
+                let sel = ed.acp_sessions[si].mention_selected
+                editor_agent_pick_mention(mut ed, sid, sel)
+            } else if !mods.ctrl && !mods.cmd && has_slash.is_some() {
+                let sel = ed.acp_sessions[si].slash_selected
+                editor_agent_pick_slash(mut ed, sid, sel)
+            } else {
+                editor_agent_send_prompt(mut ed, sid)
+            }
+            return
+        }
+        if mods.ctrl || mods.cmd { return }
+        match key {
+            .Backspace => {
+                ed.acp_sessions[si].composer_text = pop_last_char(ed.acp_sessions[si].composer_text)
+                ed.acp_sessions[si].mention_selected = 0u64
+                ed.acp_sessions[si].slash_selected = 0u64
+            }
+            .Space => {
+                ed.acp_sessions[si].composer_text.push(" ")
+                ed.acp_sessions[si].mention_selected = 0u64
+                ed.acp_sessions[si].slash_selected = 0u64
+            }
+            .Char { ch } => {
+                if ch >= 32u32 {
+                    ed.acp_sessions[si].composer_text.push(encode_char(ch))
+                    ed.acp_sessions[si].mention_selected = 0u64
+                    ed.acp_sessions[si].slash_selected = 0u64
+                }
+            }
+            _ => ()
+        }
+        return
+    }
+
+    // Agent split Normal/Browse mode
+    if !mods.ctrl && !mods.cmd && !mods.opt && key_matches_leader(key, ed.config.leader_key) {
+        ed.pending = .Leader
+        return
+    }
+    if mods.ctrl || mods.cmd { return }
+    match key {
+        .Down => {
+            let n = ed.acp_sessions[si].items.len()
+            if n > 0u64 && ed.acp_sessions[si].selected_item + 1u64 < n {
+                ed.acp_sessions[si].selected_item += 1u64
+                ed.acp_sessions[si].auto_follow = ed.acp_sessions[si].selected_item + 1u64 >= n
+            }
+        }
+        .Up => {
+            if ed.acp_sessions[si].selected_item > 0u64 {
+                ed.acp_sessions[si].selected_item -= 1u64
+                ed.acp_sessions[si].auto_follow = false
+                if ed.acp_sessions[si].selected_item < ed.acp_sessions[si].scroll_items {
+                    ed.acp_sessions[si].scroll_items = ed.acp_sessions[si].selected_item
+                }
+            }
+        }
+        .Enter => {
+            let n = ed.acp_sessions[si].items.len()
+            if n > 0u64 && ed.acp_sessions[si].selected_item < n {
+                let idx = ed.acp_sessions[si].selected_item
+                editor_agent_toggle_item(mut ed, sid, idx)
+            } else {
+                ed.acp_sessions[si].composer_focused = true
+            }
+        }
+        .Char { ch } => {
+            if ed.acp_sessions[si].pending_perm.is_some() {
+                if ch == 'a' {
+                    editor_agent_respond_permission(mut ed, sid, 0u8)
+                    return
+                }
+                if ch == 'A' {
+                    editor_agent_respond_permission(mut ed, sid, 1u8)
+                    return
+                }
+                if ch == 'r' {
+                    editor_agent_respond_permission(mut ed, sid, 2u8)
+                    return
+                }
+                if ch == 'R' {
+                    editor_agent_respond_permission(mut ed, sid, 3u8)
+                    return
+                }
+            }
+            if !ed.acp_sessions[si].edited_files.is_empty() {
+                if ch == 'K' {
+                    editor_agent_keep_all_edits(mut ed, sid)
+                    return
+                }
+                if ch == 'X' {
+                    editor_agent_revert_all_edits(mut ed, sid)
+                    return
+                }
+            }
+            if ch == ':' {
+                ed.mode = .Command
+                ed.cmdline = ""
+            } else if ch == 'i' || ch == 'a' {
+                ed.acp_sessions[si].composer_focused = true
+            } else if ch == 'j' {
+                let n = ed.acp_sessions[si].items.len()
+                if n > 0u64 && ed.acp_sessions[si].selected_item + 1u64 < n {
+                    ed.acp_sessions[si].selected_item += 1u64
+                    ed.acp_sessions[si].auto_follow = ed.acp_sessions[si].selected_item + 1u64 >= n
+                }
+            } else if ch == 'k' {
+                if ed.acp_sessions[si].selected_item > 0u64 {
+                    ed.acp_sessions[si].selected_item -= 1u64
+                    ed.acp_sessions[si].auto_follow = false
+                    if ed.acp_sessions[si].selected_item < ed.acp_sessions[si].scroll_items {
+                        ed.acp_sessions[si].scroll_items = ed.acp_sessions[si].selected_item
+                    }
+                }
+            } else if ch == 'o' {
+                let n = ed.acp_sessions[si].items.len()
+                if n > 0u64 && ed.acp_sessions[si].selected_item < n {
+                    let idx = ed.acp_sessions[si].selected_item
+                    editor_agent_toggle_item(mut ed, sid, idx)
+                }
+            } else if ch == 'G' {
+                let n = ed.acp_sessions[si].items.len()
+                if n > 0u64 { ed.acp_sessions[si].selected_item = n - 1u64 }
+                ed.acp_sessions[si].auto_follow = true
+            } else if ch == 'g' {
+                ed.acp_sessions[si].selected_item = 0u64
+                ed.acp_sessions[si].scroll_items = 0u64
+                ed.acp_sessions[si].auto_follow = false
+            } else if ch == 'q' {
+                editor_agent_close(mut ed, sid)
+            }
+        }
+        _ => ()
+    }
+}
+
 pub fn handle_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods, commit_text: Option<str>) needs { std.sys.Env, std.sys.Fs } {
     match ed.focus {
         .Config => {
@@ -2232,7 +2491,11 @@ pub fn handle_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods, commit_text: Opt
             }
         }
         .Normal => {
-            handle_normal_key(mut ed, key, mods)
+            if editor_active_agent_session_id(ed) is .Some(sid) {
+                handle_agent_split_key(mut ed, sid, key, mods, commit_text)
+            } else {
+                handle_normal_key(mut ed, key, mods)
+            }
         }
     }
 }

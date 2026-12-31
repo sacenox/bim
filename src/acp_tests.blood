@@ -441,3 +441,141 @@ test "visual leader-a inline prompt submits, streams into diff hunks, and suppor
         assert(buffer_to_text(ed.buffers[bi]) == "fn a() {}\nlet x = 1\nlet y = 2\n")
     }
 }
+
+test "agent split visual attach, streaming updates, permission, fs write rollup, keep and revert" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ed = editor_new("/work", default_config())
+        let bi = 0u64
+        let bid = ed.buffers[bi].id
+        let orig = "pub fn foo() -> u64 {\n    1u64\n}\n"
+        ed.buffers[bi] = buffer_from_text(bid, .Some("/work/foo.blood"), orig)
+
+        // Visual select lines 0..2 and press <leader>A -> opens Agent split on right with @foo.blood:L1-L3!
+        ed.splits[0u64].cursor = Pos { line: 0u64, col: 0u64 }
+        handle_key(mut ed, .Char { ch: 'V' }, ui.Mods {}, .None)
+        handle_key(mut ed, .Char { ch: 'j' }, ui.Mods {}, .None)
+        handle_key(mut ed, .Char { ch: 'j' }, ui.Mods {}, .None)
+        handle_key(mut ed, .Space, ui.Mods {}, .None)
+        handle_key(mut ed, .Char { ch: 'A' }, ui.Mods {}, .None)
+
+        assert(ed.splits.len() == 2u64)
+        assert(ed.active_split == 1u64)
+        let sid = editor_active_agent_session_id(ed) ?? AcpSessionId { raw: 0u64 }
+        assert(sid.raw > 0u64)
+        assert(ed.acp_sessions.len() == 1u64)
+        assert(ed.acp_sessions[0u64].context_refs == ["@foo.blood:L1-L3"])
+
+        // Simulate Ready with configOptions
+        let _ = editor_handle_acp_event(mut ed, AcpWorkerEvent.Ready {
+            session_id: sid,
+            init: AcpInitResult {
+                protocol_version: 1u64,
+                agent_name: "Antigravity",
+                agent_version: "1.6.6",
+                supports_load_session: true,
+                supports_image: false,
+                supports_embedded_context: true,
+                auth_methods: [],
+            },
+            session: AcpSessionNewResult {
+                remote_session_id: "r-1",
+                config_options: [
+                    AcpConfigOption {
+                        id: "mode",
+                        name: "Mode",
+                        category: "mode",
+                        current_value: "default",
+                        options: [
+                            AcpConfigChoice { value: "default", name: "Default", description: "" },
+                            AcpConfigChoice { value: "plan", name: "Plan", description: "" },
+                        ],
+                    },
+                ],
+                current_mode: "default",
+            },
+        })
+        assert(ed.acp_sessions[0u64].status == AcpSessionStatus.Idle)
+
+        // Cycle Mode config option -> emits SetConfigOption
+        ed.acp_outbox.clear()
+        editor_apply_ui_msg(mut ed, .AgentCycleConfigOption { session_id: sid, opt_idx: 0u64 })
+        assert(ed.acp_sessions[0u64].config_options[0u64].current_value == "plan")
+        assert(ed.acp_outbox.len() == 1u64)
+
+        // Composer @mention completion and send prompt
+        ed.acp_sessions[0u64].composer_text = "Return 42 in @foo"
+        handle_key(mut ed, .Tab, ui.Mods {}, .None)
+        assert(ed.acp_sessions[0u64].composer_text.contains("@foo.blood "))
+        ed.acp_outbox.clear()
+        handle_key(mut ed, .Enter, ui.Mods {}, .None)
+        assert(ed.acp_sessions[0u64].status == AcpSessionStatus.Running)
+        assert(ed.acp_sessions[0u64].items.len() == 1u64)
+        assert(ed.acp_outbox.len() == 1u64)
+
+        // Stream thought, tool call, plan, permission request
+        let _ = editor_handle_acp_event(mut ed, AcpWorkerEvent.Update {
+            session_id: sid,
+            update: .AgentThoughtChunk { text: "checking foo.blood" },
+        })
+        let _ = editor_handle_acp_event(mut ed, AcpWorkerEvent.Update {
+            session_id: sid,
+            update: .Plan { entries: [
+                AcpPlanEntry { content: "Update return value", priority: "high", status: .InProgress },
+            ] },
+        })
+        let _ = editor_handle_acp_event(mut ed, AcpWorkerEvent.PermissionReq {
+            session_id: sid,
+            req: AcpPermissionReq {
+                rpc_id: .Int { v: 77 },
+                tool_call_id: "tc-1",
+                title: "Edit foo.blood",
+                kind: .Edit,
+                detail: "/work/foo.blood",
+                options: [
+                    AcpPermissionOption { option_id: "allow_once", name: "Allow once", kind: "allow_once" },
+                    AcpPermissionOption { option_id: "reject_once", name: "Reject", kind: "reject_once" },
+                ],
+            },
+        })
+        assert(ed.acp_sessions[0u64].status == AcpSessionStatus.WaitingPermission)
+
+        // Esc out of composer -> press 'a' to allow once!
+        ed.acp_outbox.clear()
+        handle_key(mut ed, .Escape, ui.Mods {}, .None)
+        handle_key(mut ed, .Char { ch: 'a' }, ui.Mods {}, .None)
+        assert(ed.acp_sessions[0u64].pending_perm.is_none())
+        assert(ed.acp_sessions[0u64].status == AcpSessionStatus.Running)
+        assert(ed.acp_outbox.len() == 1u64)
+
+        // Agent writes /work/foo.blood via fs/write_text_file -> updates buffer + inline diff hunks + edited_files!
+        let _ = editor_handle_acp_event(mut ed, AcpWorkerEvent.FsWriteReq {
+            session_id: sid,
+            rpc_id: .Int { v: 78 },
+            path: "/work/foo.blood",
+            content: "pub fn foo() -> u64 {\n    42u64\n}\n",
+        })
+        let _ = editor_handle_acp_event(mut ed, AcpWorkerEvent.TurnDone {
+            session_id: sid,
+            stop_reason: "end_turn",
+        })
+        assert(ed.acp_sessions[0u64].status == AcpSessionStatus.Idle)
+        assert(ed.acp_sessions[0u64].edited_files.len() == 1u64)
+        assert(ed.acp_sessions[0u64].edited_files[0u64].added == 1u64)
+        assert(ed.acp_sessions[0u64].edited_files[0u64].deleted == 1u64)
+        assert(buffer_to_text(ed.buffers[bi]) == "pub fn foo() -> u64 {\n    42u64\n}\n")
+        assert(ed.ai_reviews.len() == 1u64)
+
+        // Press 'X' (Revert all) -> restores original buffer text and clears edited_files & ai_reviews!
+        handle_key(mut ed, .Char { ch: 'X' }, ui.Mods {}, .None)
+        assert(buffer_to_text(ed.buffers[bi]) == orig)
+        assert(ed.acp_sessions[0u64].edited_files.is_empty())
+        assert(ed.ai_reviews.is_empty())
+
+        // Close Agent split via 'q' -> closes split and queues CloseSession!
+        ed.acp_outbox.clear()
+        handle_key(mut ed, .Char { ch: 'q' }, ui.Mods {}, .None)
+        assert(ed.splits.len() == 1u64)
+        assert(ed.acp_sessions.is_empty())
+        assert(ed.acp_outbox.len() == 1u64)
+    }
+}
