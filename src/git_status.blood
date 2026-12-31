@@ -34,9 +34,17 @@ pub fn git_cache_invalidate_head(mut cache: GitCache) {
 }
 
 pub fn git_cache_ensure_repo(mut cache: GitCache, dir: str) needs { std.sys.Fs } {
-    if cache.repo_checked && cache.root_dir == dir && cache.repo is .Some(_) {
-        if read_disk_stamp(cache.head_path) is .Some(_) {
-            return
+    if cache.repo_checked && cache.root_dir == dir {
+        if cache.repo is .Some(_) {
+            if read_disk_stamp(cache.head_path) is .Some(_) {
+                return
+            }
+        } else {
+            let local_git = std.path.join(dir, ".git")
+            let has_local_git = std.sys.Fs.exists(local_git) catch { std.sys.IoError { .. } => false }
+            if !has_local_git {
+                return
+            }
         }
     }
     cache.root_dir = dir.clone()
@@ -53,6 +61,12 @@ pub fn git_cache_ensure_repo(mut cache: GitCache, dir: str) needs { std.sys.Fs }
         cache.index_path = std.path.join(repo.git_dir, "index")
         cache.resolved_root = resolved
         cache.repo = .Some(repo)
+    }
+}
+
+pub fn git_cache_recheck_repo(mut cache: GitCache) {
+    if cache.repo is .None {
+        cache.repo_checked = false
     }
 }
 

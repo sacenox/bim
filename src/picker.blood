@@ -3,6 +3,7 @@ namespace bim
 pub const PICKER_MAX_FILES: u64 = 200u64
 pub const PICKER_MAX_GREP: u64 = 150u64
 pub const PICKER_COLLECT_CAP: u64 = 10000u64
+pub const PICKER_MAX_VISITED: u64 = 65536u64
 pub const PICKER_GREP_FILE_MAX_BYTES: u64 = 524288u64
 
 @derive(Copy, Eq)
@@ -71,21 +72,83 @@ pub fn picker_files_equal(a: [PickerFile], b: [PickerFile]) -> bool {
     true
 }
 
-pub fn picker_collect_files(root: str, respect_gitignore: bool) -> Vec<PickerFile> needs { std.sys.Fs } {
+priv fn picker_should_skip_rel(rel: str, skip_heavy_dirs: bool) -> bool {
+    if rel.starts_with(".git/") || rel.contains("/.git/") || rel.starts_with("node_modules/") || rel.contains("/node_modules/") {
+        return true
+    }
+    if !skip_heavy_dirs { return false }
+    rel.starts_with(".cache/") || rel.contains("/.cache/")
+        || rel.starts_with(".local/") || rel.contains("/.local/")
+        || rel.starts_with(".blood/") || rel.contains("/.blood/")
+        || rel.starts_with(".cargo/") || rel.contains("/.cargo/")
+        || rel.starts_with(".meh/") || rel.contains("/.meh/")
+        || rel.starts_with(".npm/") || rel.contains("/.npm/")
+        || rel.starts_with(".gradle/") || rel.contains("/.gradle/")
+        || rel.starts_with(".android/") || rel.contains("/.android/")
+        || rel.starts_with(".mozilla/") || rel.contains("/.mozilla/")
+        || rel.starts_with(".steam/") || rel.contains("/.steam/")
+        || rel.starts_with(".nv/") || rel.contains("/.nv/")
+        || rel.starts_with(".venv/") || rel.contains("/.venv/")
+        || rel.starts_with("__pycache__/") || rel.contains("/__pycache__/")
+        || rel.starts_with("target/") || rel.contains("/target/")
+}
+
+@derive(Copy, Eq)
+pub struct PickerCollectOpts {
+    pub respect_gitignore: bool = true,
+    pub skip_heavy_dirs: bool = false,
+}
+
+pub fn picker_collect_files(
+    root: str,
+    opts_in: PickerCollectOpts,
+    latest_gen: std.sync.Atomic<u64>,
+    my_gen: u64,
+) -> Vec<PickerFile> needs { std.sys.Fs } {
+    let respect_gitignore = opts_in.respect_gitignore
+    let skip_heavy_dirs = opts_in.skip_heavy_dirs
     let opts = walk.Options.from_strs([root.clone()])
     opts.hidden = true
     opts.no_ignore = !respect_gitignore
     opts.gitignore = if respect_gitignore { walk.GitIgnorePolicy.Always } else { walk.GitIgnorePolicy.Never }
-    opts.max_depth = .Some(64u64)
+    opts.max_depth = .Some(if skip_heavy_dirs { 12u64 } else { 64u64 })
     opts.enter_git = false
-    opts.excludes = [walk.Glob.parse(".git"), walk.Glob.parse("node_modules")]
+    if skip_heavy_dirs {
+        opts.excludes = [
+            walk.Glob.parse(".git"),
+            walk.Glob.parse("node_modules"),
+            walk.Glob.parse(".cache"),
+            walk.Glob.parse(".local"),
+            walk.Glob.parse(".blood"),
+            walk.Glob.parse(".cargo"),
+            walk.Glob.parse(".meh"),
+            walk.Glob.parse(".npm"),
+            walk.Glob.parse(".gradle"),
+            walk.Glob.parse(".android"),
+            walk.Glob.parse(".mozilla"),
+            walk.Glob.parse(".steam"),
+            walk.Glob.parse(".nv"),
+            walk.Glob.parse(".venv"),
+            walk.Glob.parse("__pycache__"),
+            walk.Glob.parse("target"),
+        ]
+    } else {
+        opts.excludes = [walk.Glob.parse(".git"), walk.Glob.parse("node_modules")]
+    }
     let w = walk.Walk.new(move opts)
     let files: Vec<PickerFile> = []
+    let visited = 0u64
     loop {
+        if (visited & 63u64) == 0u64 {
+            if latest_gen.load(std.sync.Ordering.Acquire) != my_gen {
+                return []
+            }
+        }
         let .Some(e) = w.next() else { break }
+        visited += 1u64
         if e.kind == std.sys.FileKind.File {
             let e_rel = e.rel.to_str_lossy()
-            if !e_rel.starts_with(".git/") && !e_rel.contains("/.git/") && !e_rel.contains("node_modules/") {
+            if !picker_should_skip_rel(e_rel, skip_heavy_dirs) {
                 let e_path = e.path.to_str_lossy()
                 let rel = if !e_rel.is_empty() && !e_rel.starts_with("..") {
                     if e_rel.starts_with("./") {
@@ -109,7 +172,7 @@ pub fn picker_collect_files(root: str, respect_gitignore: bool) -> Vec<PickerFil
                 })
             }
         }
-        if files.len() >= PICKER_COLLECT_CAP { break }
+        if files.len() >= PICKER_COLLECT_CAP || visited >= PICKER_MAX_VISITED { break }
     }
     files
 }

@@ -41,6 +41,7 @@ pub struct TreeState {
     pub prompt_input: str = "",
     pub clip_op: TreeClipOp = .None,
     pub clip_path: str = "",
+    pub dir_mtimes: Map<str, i64> = Map.new(),
 }
 
 pub fn tree_new(root: str, respect_gitignore: bool) -> TreeState {
@@ -243,6 +244,42 @@ priv fn prune_missing_expanded(mut t: TreeState) needs { std.sys.Fs } {
     }
 }
 
+priv fn read_dir_mtime_ns(dir: str) -> Option<i64> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(dir) {
+        .Ok(st) => if st.kind == std.sys.FileKind.Dir { .Some(st.modified.ns) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+priv fn tree_record_dir_mtimes(mut t: TreeState) needs { std.sys.Fs } {
+    t.dir_mtimes = Map.new()
+    if read_dir_mtime_ns(t.root) is .Some(ns) {
+        t.dir_mtimes.insert(t.root.clone(), ns)
+    }
+    let items = t.expanded.items_view()
+    for i in 0u64..items.len() {
+        let p = items[i].clone()
+        if read_dir_mtime_ns(p) is .Some(ns) {
+            t.dir_mtimes.insert(p, ns)
+        }
+    }
+}
+
+pub fn tree_dirs_changed_on_disk(t: TreeState) -> bool needs { std.sys.Fs } {
+    if t.dir_mtimes.is_empty() { return true }
+    let root_now = read_dir_mtime_ns(t.root)
+    if t.dir_mtimes.lookup(t.root) != root_now { return true }
+    let items = t.expanded.items_view()
+    if t.dir_mtimes.len() != items.len() + 1u64 { return true }
+    for i in 0u64..items.len() {
+        let p = items[i].clone()
+        if t.dir_mtimes.lookup(p) != read_dir_mtime_ns(p) {
+            return true
+        }
+    }
+    false
+}
+
 pub fn tree_refresh(mut t: TreeState) needs { std.sys.Fs } {
     let prev_path = if t.selected < t.entries.len() {
         t.entries[t.selected].path.clone()
@@ -256,6 +293,7 @@ pub fn tree_refresh(mut t: TreeState) needs { std.sys.Fs } {
     let out: Vec<TreeEntry> = []
     tree_walk_dir(t, t.root.clone(), base_rel, 0u64, base_ignored, mut ig_ctx, mut out)
     t.entries = out
+    tree_record_dir_mtimes(mut t)
     if t.entries.is_empty() {
         t.selected = 0u64
         t.scroll = 0u64

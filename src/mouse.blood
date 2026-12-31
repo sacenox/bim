@@ -768,9 +768,10 @@ pub fn mouse_move(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f32
                         let a0 = start_left_w + dw
                         let a = if a0 < floor_wt { floor_wt } else if a0 > max_left { max_left } else { a0 }
                         let b = total_wt - a
+                        let changed = a != ed.splits[idx].weight || b != ed.splits[idx + 1u64].weight
                         ed.splits[idx].weight = a
                         ed.splits[idx + 1u64].weight = b
-                        return (.Handled, true)
+                        return (.Handled, changed)
                     }
                     return (.Handled, false)
                 }
@@ -948,7 +949,14 @@ pub fn mouse_wheel(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f3
         whole
     } else {
         ms.scroll_accum_y = 0.0
-        if dy > 0.0 { MOUSE_SCROLL_VER } else { -MOUSE_SCROLL_VER }
+        let mag = abs_f32(dy)
+        let notches: i64 = if mag >= 180.0 {
+            let n_raw = ((mag + 60.0) / 120.0).to_i64()
+            if n_raw > 16 { 16 } else if n_raw < 1 { 1 } else { n_raw }
+        } else {
+            1
+        }
+        if dy > 0.0 { MOUSE_SCROLL_VER * notches } else { -MOUSE_SCROLL_VER * notches }
     }
     if step == 0 { return false }
     if ed.focus == Focus.Picker {

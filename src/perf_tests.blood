@@ -1,0 +1,250 @@
+namespace bim
+
+test "unwatchable workspace root and subtree watch budget guardrails" {
+    provide { std.sys.Host } {
+        let home = Option.Some("/home/alice")
+        assert(is_unwatchable_workspace_root("/home/alice", home))
+        assert(is_unwatchable_workspace_root("/home/alice/", home))
+        assert(is_unwatchable_workspace_root("/", home))
+        assert(is_unwatchable_workspace_root("/home", home))
+        assert(is_unwatchable_workspace_root("/tmp", home))
+        assert(is_unwatchable_workspace_root("/usr", home))
+        assert(is_unwatchable_workspace_root("/var", home))
+        assert(!is_unwatchable_workspace_root("/home/alice/repos/bim", home))
+        assert(!is_unwatchable_workspace_root("/home/alice/Documents/notes", home))
+
+        let tmp = std.r#test.TempDir.with_prefix("bim_watch_budget_") catch { _ => { assert(false); return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        for i in 0u64..8u64 {
+            let sub = std.path.join(root, "dir_${i}")
+            std.sys.Fs.make_dir_all(sub) catch { _ => assert(false) }
+        }
+        assert(dir_subtree_within_watch_budget(root, false, 16u64))
+        assert(!dir_subtree_within_watch_budget(root, false, 4u64))
+    }
+}
+
+test "tree dir mtime check skips unnecessary refreshes and detects changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bim_tree_mtime_") catch { _ => { assert(false); return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "a.txt"), "a") catch { _ => assert(false) }
+
+        let tr = tree_new(root, false)
+        assert(tree_dirs_changed_on_disk(tr))
+        tree_refresh(mut tr)
+        assert(!tree_dirs_changed_on_disk(tr))
+
+        std.sys.write_text(std.path.join(root, "b.txt"), "b") catch { _ => assert(false) }
+        let sub = std.path.join(root, "nested")
+        std.sys.Fs.make_dir_all(sub) catch { _ => assert(false) }
+        let _ = tr.expanded.insert(sub)
+        assert(tree_dirs_changed_on_disk(tr))
+        tree_refresh(mut tr)
+        assert(!tree_dirs_changed_on_disk(tr))
+    }
+}
+
+test "picker file collection supports cancellation and heavy cache dir skipping" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bim_pk_heavy_") catch { _ => { assert(false); return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        std.sys.Fs.make_dir_all(std.path.join(root, ".cache/big")) catch { _ => assert(false) }
+        std.sys.Fs.make_dir_all(std.path.join(root, ".cargo/registry")) catch { _ => assert(false) }
+        std.sys.Fs.make_dir_all(std.path.join(root, ".config/bim")) catch { _ => assert(false) }
+        std.sys.write_text(std.path.join(root, ".cache/big/junk.txt"), "x") catch { _ => assert(false) }
+        std.sys.write_text(std.path.join(root, ".cargo/registry/crate.rs"), "x") catch { _ => assert(false) }
+        std.sys.write_text(std.path.join(root, ".bashrc"), "export PATH=$$PATH") catch { _ => assert(false) }
+        std.sys.write_text(std.path.join(root, ".config/bim/config.toml"), "theme = \"blood\"") catch { _ => assert(false) }
+        std.sys.write_text(std.path.join(root, "notes.md"), "# Notes") catch { _ => assert(false) }
+
+        let gen = std.sync.Atomic.new(1u64)
+        let opts = PickerCollectOpts { respect_gitignore: false, skip_heavy_dirs: true }
+        let files = picker_collect_files(root, opts, gen, 1u64)
+        let saw_junk = false
+        let saw_crate = false
+        let saw_bashrc = false
+        let saw_cfg = false
+        let saw_notes = false
+        for i in 0u64..files.len() {
+            if files[i].rel.contains(".cache") { saw_junk = true }
+            if files[i].rel.contains(".cargo") { saw_crate = true }
+            if files[i].rel == ".bashrc" { saw_bashrc = true }
+            if files[i].rel == ".config/bim/config.toml" { saw_cfg = true }
+            if files[i].rel == "notes.md" { saw_notes = true }
+        }
+        assert(!saw_junk)
+        assert(!saw_crate)
+        assert(saw_bashrc)
+        assert(saw_cfg)
+        assert(saw_notes)
+
+        // Cancelled generation returns empty immediately.
+        gen.store(2u64, std.sync.Ordering.Release)
+        let cancelled = picker_collect_files(root, opts, gen, 1u64)
+        assert(cancelled.is_empty())
+    }
+}
+
+test "host event coalescing merges move, resize, and scroll bursts cleanly" {
+    let q: Vec<ui.engine.HostEvent> = []
+    push_coalesced_host_event(mut q, ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: 16000, b: 12000, t_ns: 1u64 })
+    push_coalesced_host_event(mut q, ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: 17600, b: 12800, t_ns: 2u64 })
+    assert(q.len() == 1u64)
+    assert(q[0u64].a == 17600 && q[0u64].b == 12800)
+
+    push_coalesced_host_event(mut q, ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 100, b: 200, t_ns: 3u64 })
+    push_coalesced_host_event(mut q, ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 150, b: 250, t_ns: 4u64 })
+    assert(q.len() == 2u64)
+    assert(q[1u64].a == 150 && q[1u64].b == 250)
+
+    push_coalesced_host_event(mut q, ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: 0, b: -1920, t_ns: 5u64 })
+    push_coalesced_host_event(mut q, ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: 0, b: -1920, t_ns: 6u64 })
+    push_coalesced_host_event(mut q, ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: 0, b: -1920, t_ns: 7u64 })
+    assert(q.len() == 3u64)
+    assert(q[2u64].b == -5760 && q[2u64].t_ns == 7u64)
+
+    // Different scroll modifiers stay separate.
+    push_coalesced_host_event(mut q, ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 1u32, a: 0, b: -1920, t_ns: 8u64 })
+    assert(q.len() == 4u64)
+}
+
+test "coalesced discrete mouse wheel scales scroll notches and divider clamp reports unchanged" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ed = editor_new("/work", default_config())
+        ed.tree.visible = false
+        let sb = std.bytes.Bytes.new()
+        for i in 0u64..100u64 {
+            sb.push_str("line_${i}\n")
+        }
+        ed.buffers[0u64] = buffer_from_text(BufferId { raw: 1u64 }, .None, bytes_to_str_lossless(move sb))
+        let m = Metrics { vp_w: 1000.0, vp_h: 400.0, cell_w: 10.0, cell_h: 20.0, chrome_h: 18.0 }
+        update_split_geometry(mut ed, m)
+        let ms = MouseState {}
+
+        // 3 coalesced Linux notches (3 * 120 = 360.0) scroll 9 rows in one call.
+        assert(mouse_wheel(mut ed, m, mut ms, 300.0, 100.0, 360.0, false))
+        assert(ed.splits[0u64].scroll.line == 9u64)
+
+        // Divider drag past clamp stops reporting changed.
+        editor_vsplit(mut ed, .None)
+        update_split_geometry(mut ed, m)
+        let bounds = split_x_bounds(ed, m)
+        let div_x = bounds[1u64].0 - 0.5
+        let _ = mouse_down(mut ed, m, mut ms, ui.Button.Left, ui.Mods {}, div_x, 100.0, 1u64)
+        let (_, ch1) = mouse_move(mut ed, m, mut ms, 5.0, 100.0)
+        assert(ch1)
+        let (_, ch2) = mouse_move(mut ed, m, mut ms, 1.0, 100.0)
+        assert(!ch2)
+    }
+}
+
+test "deep file upward scroll uses local checkpoints and viewport overscan" {
+    provide { std.sys.MemFs } {
+        let src = std.bytes.Bytes.with_capacity(6000u64 * 48u64)
+        for i in 0u64..6000u64 {
+            src.push_str("pub fn f_${i}(x: u64) -> u64 { x + ${i}u64 }\n")
+        }
+        let ed = editor_new("/work", default_config())
+        ed.buffers[0u64] = buffer_from_text(BufferId { raw: 1u64 }, .Some("/work/deep.blood"), bytes_to_str_lossless(move src))
+        ed.splits[0u64].last_cols = 80u64
+        ed.splits[0u64].last_rows = 30u64
+        ed.splits[0u64].scroll = ScrollAnchor { line: 5500u64, subrow: 0u64 }
+        editor_ensure_wraps(mut ed)
+        editor_ensure_highlights(mut ed)
+        assert(ed.hl_cache.len() == 1u64)
+        assert(!ed.hl_cache[0u64].local_cps.is_empty())
+
+        // Scrolling UP inside overscan window does ZERO lexing.
+        ed.splits[0u64].scroll = ScrollAnchor { line: 5490u64, subrow: 0u64 }
+        editor_ensure_wraps(mut ed)
+        editor_ensure_highlights(mut ed)
+        assert(ed.hl_cache[0u64].last_lexed_lines == 0u64)
+
+        // Scrolling UP past overscan window uses local_cps instead of full 256-line lookback!
+        ed.splits[0u64].scroll = ScrollAnchor { line: 5440u64, subrow: 0u64 }
+        editor_ensure_wraps(mut ed)
+        editor_ensure_highlights(mut ed)
+        assert(ed.hl_cache[0u64].last_lexed_lines < 96u64)
+    }
+}
+
+test "wrap cache slides incrementally on scroll up and down matching full build" {
+    provide { std.sys.MemFs } {
+        let src = std.bytes.Bytes.new()
+        for i in 0u64..120u64 {
+            src.push_str("alpha beta gamma delta epsilon zeta line_${i}\n")
+        }
+        let ed = editor_new("/work", default_config())
+        ed.buffers[0u64] = buffer_from_text(BufferId { raw: 1u64 }, .None, bytes_to_str_lossless(move src))
+        ed.splits[0u64].last_cols = 20u64
+        ed.splits[0u64].last_rows = 12u64
+        ed.splits[0u64].scroll = ScrollAnchor { line: 20u64, subrow: 0u64 }
+        editor_ensure_wraps(mut ed)
+
+        // Slide down by 3 visual rows.
+        ed.splits[0u64].scroll = step_scroll_anchor(mut ed.buffers[0u64], ed.splits[0u64].scroll, 3, 20u64, true)
+        editor_ensure_wraps(mut ed)
+        let expected_down = build_viewport_rows(mut ed.buffers[0u64], ed.splits[0u64].scroll, 14u64, 20u64, true)
+        assert(ed.wrap_cache[0u64].rows.len() == expected_down.len())
+        for i in 0u64..expected_down.len() {
+            assert(ed.wrap_cache[0u64].rows[i] == expected_down[i])
+        }
+
+        // Slide up by 4 visual rows.
+        ed.splits[0u64].scroll = step_scroll_anchor(mut ed.buffers[0u64], ed.splits[0u64].scroll, -4, 20u64, true)
+        editor_ensure_wraps(mut ed)
+        let expected_up = build_viewport_rows(mut ed.buffers[0u64], ed.splits[0u64].scroll, 14u64, 20u64, true)
+        assert(ed.wrap_cache[0u64].rows.len() == expected_up.len())
+        for i in 0u64..expected_up.len() {
+            assert(ed.wrap_cache[0u64].rows[i] == expected_up[i])
+        }
+    }
+}
+
+test "markdown preview caches wide resize layout and reuses word measurements on narrow resize" {
+    provide { std.sys.MemFs } {
+        let ed = editor_new("/work", default_config())
+        ed.tree.visible = false
+        ed.buffers[0u64] = buffer_from_text(
+            BufferId { raw: 1u64 },
+            .Some("/work/doc.md"),
+            "# Heading\n\nThis paragraph has **bold** words and `code` spans that wrap when narrow.\n\n- Bullet one with repeated words\n- Bullet two with repeated words\n",
+        )
+        ed.splits[0u64].content = .MarkdownPreview { source_buffer_id: BufferId { raw: 1u64 } }
+
+        let m = Metrics { vp_w: 1000.0, vp_h: 600.0, cell_w: 9.0, cell_h: 22.0, chrome_h: 20.0 }
+        update_split_geometry(mut ed, m)
+
+        let calls = std.sync.Atomic.new(0u64)
+        editor_ensure_md_previews_with(mut ed, m) { s, font =>
+            let _ = calls.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            fallback_measure_text(s, font)
+        }
+        let first_calls = calls.load(std.sync.Ordering.Relaxed)
+        assert(first_calls > 0u64)
+
+        // Wide resize (> 784px): content_w stays 720px -> ZERO re-layout / ZERO measure calls!
+        m.vp_w = 1320.0
+        update_split_geometry(mut ed, m)
+        editor_ensure_md_previews_with(mut ed, m) { s, font =>
+            let _ = calls.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            fallback_measure_text(s, font)
+        }
+        assert(calls.load(std.sync.Ordering.Relaxed) == first_calls)
+
+        // Narrow resize (< 784px): re-wraps, but hits width_cache -> ZERO new measure calls!
+        m.vp_w = 520.0
+        update_split_geometry(mut ed, m)
+        editor_ensure_md_previews_with(mut ed, m) { s, font =>
+            let _ = calls.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            fallback_measure_text(s, font)
+        }
+        assert(calls.load(std.sync.Ordering.Relaxed) == first_calls)
+        assert(ed.md_cache[0u64].content_w_px < 720u64)
+    }
+}

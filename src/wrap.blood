@@ -193,10 +193,16 @@ pub fn step_scroll_anchor(mut b: Buffer, anchor: ScrollAnchor, delta: i64, max_c
         let rem = delta.to_u64()
         let line = cur.line
         let sub = cur.subrow
+        let preload_hi = if line + rem < n { line + rem } else { n - 1u64 }
+        buffer_ensure_lines(mut b, line, preload_hi)
         let rows: Vec<VisualRow> = []
         while rem > 0u64 {
             rows.clear()
-            wrap_buffer_line_into(mut b, line, max_cols, soft_wrap, mut scratch, mut rows)
+            if buffer_line_bytes_cached(b, line) is .Some(bytes) {
+                wrap_line_bytes_into(line, bytes, max_cols, soft_wrap, mut rows)
+            } else {
+                wrap_buffer_line_into(mut b, line, max_cols, soft_wrap, mut scratch, mut rows)
+            }
             let last_sub = if rows.len() > 0u64 { rows.len() - 1u64 } else { 0u64 }
             let avail = if last_sub > sub { last_sub - sub } else { 0u64 }
             if rem <= avail {
@@ -214,6 +220,8 @@ pub fn step_scroll_anchor(mut b: Buffer, anchor: ScrollAnchor, delta: i64, max_c
     let rem = (-delta).to_u64()
     let line = cur.line
     let sub = cur.subrow
+    let preload_lo = if line > rem { line - rem } else { 0u64 }
+    buffer_ensure_lines(mut b, preload_lo, line)
     let rows: Vec<VisualRow> = []
     while rem > 0u64 {
         if rem <= sub {
@@ -225,7 +233,11 @@ pub fn step_scroll_anchor(mut b: Buffer, anchor: ScrollAnchor, delta: i64, max_c
         rem -= sub + 1u64
         line -= 1u64
         rows.clear()
-        wrap_buffer_line_into(mut b, line, max_cols, soft_wrap, mut scratch, mut rows)
+        if buffer_line_bytes_cached(b, line) is .Some(bytes) {
+            wrap_line_bytes_into(line, bytes, max_cols, soft_wrap, mut rows)
+        } else {
+            wrap_buffer_line_into(mut b, line, max_cols, soft_wrap, mut scratch, mut rows)
+        }
         sub = if rows.len() > 0u64 { rows.len() - 1u64 } else { 0u64 }
     }
     ScrollAnchor { line, subrow: sub }
@@ -275,8 +287,18 @@ pub fn ensure_cursor_scroll_anchor(
     let n = buffer_line_count(b)
     if n == 0u64 { return ScrollAnchor {} }
     let rows_h = if vis_rows < 1u64 { 1u64 } else { vis_rows }
-    let top = clamp_scroll_anchor(mut b, scroll, max_cols, soft_wrap)
     let cur_line = if cursor.line >= n { n - 1u64 } else { cursor.line }
+    if !soft_wrap {
+        let top_line = if scroll.line >= n { n - 1u64 } else { scroll.line }
+        if cur_line < top_line {
+            return ScrollAnchor { line: cur_line, subrow: 0u64 }
+        }
+        if cur_line >= top_line + rows_h {
+            return ScrollAnchor { line: cur_line - (rows_h - 1u64), subrow: 0u64 }
+        }
+        return ScrollAnchor { line: top_line, subrow: 0u64 }
+    }
+    let top = clamp_scroll_anchor(mut b, scroll, max_cols, soft_wrap)
     let scratch = std.bytes.Bytes.new()
     let cur_rows: Vec<VisualRow> = []
     wrap_buffer_line_into(mut b, cur_line, max_cols, soft_wrap, mut scratch, mut cur_rows)
@@ -288,12 +310,17 @@ pub fn ensure_cursor_scroll_anchor(
     if cur_line >= top.line + rows_h {
         return step_scroll_anchor(mut b, cur_anchor, -(rows_h - 1u64).to_i64(), max_cols, soft_wrap)
     }
+    buffer_ensure_lines(mut b, top.line, cur_line)
     let dist = 0u64
     let l = top.line
     let tmp: Vec<VisualRow> = []
-    while l < cur_line && dist < rows_h {
+    while l < cur_line && dist < rows_h + 8u64 {
         tmp.clear()
-        wrap_buffer_line_into(mut b, l, max_cols, soft_wrap, mut scratch, mut tmp)
+        if buffer_line_bytes_cached(b, l) is .Some(bytes) {
+            wrap_line_bytes_into(l, bytes, max_cols, soft_wrap, mut tmp)
+        } else {
+            wrap_buffer_line_into(mut b, l, max_cols, soft_wrap, mut scratch, mut tmp)
+        }
         let cnt = tmp.len()
         if l == top.line {
             dist += if cnt > top.subrow { cnt - top.subrow } else { 0u64 }
@@ -309,6 +336,9 @@ pub fn ensure_cursor_scroll_anchor(
     }
     if dist < rows_h {
         return top
+    }
+    if l == cur_line && dist < rows_h + 8u64 {
+        return step_scroll_anchor(mut b, top, (dist - rows_h + 1u64).to_i64(), max_cols, soft_wrap)
     }
     step_scroll_anchor(mut b, cur_anchor, -(rows_h - 1u64).to_i64(), max_cols, soft_wrap)
 }
