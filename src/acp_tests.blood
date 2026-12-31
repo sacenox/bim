@@ -1,0 +1,320 @@
+namespace bim
+
+test "acp protocol encodes and parses core json-rpc messages" {
+    let init_json = acp_encode_initialize_request(1u64)
+    let init_val = std.json.Value.parse(init_json) catch { _ => std.json.Value.Null }
+    assert(acp_json_str(init_val, "jsonrpc") == "2.0")
+    assert(acp_json_str(init_val, "method") == "initialize")
+    assert(acp_json_u64(init_val, "id") == .Some(1u64))
+
+    let prompt_json = acp_encode_session_prompt_request(3u64, "sess-1", "Hello ACP")
+    let prompt_val = std.json.Value.parse(prompt_json) catch { _ => std.json.Value.Null }
+    assert(acp_json_str(prompt_val, "method") == "session/prompt")
+
+    let cancel_json = acp_encode_session_cancel_notification("sess-1")
+    let cancel_val = std.json.Value.parse(cancel_json) catch { _ => std.json.Value.Null }
+    assert(acp_json_str(cancel_val, "method") == "session/cancel")
+    assert(acp_json_rpc_id(cancel_val).is_none())
+
+    let perm_ok = acp_encode_permission_selected_response(.Str { v: "req-9" }, "allow_once")
+    let perm_val = std.json.Value.parse(perm_ok) catch { _ => std.json.Value.Null }
+    assert(acp_json_rpc_id(perm_val) == .Some(.Str { v: "req-9" }))
+
+    // Parse session/new with agy-style configOptions
+    let sess_line = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s-42\",\"configOptions\":[{\"id\":\"mode\",\"name\":\"Mode\",\"category\":\"mode\",\"currentValue\":\"default\",\"options\":[{\"value\":\"default\",\"name\":\"Default\"},{\"value\":\"plan\",\"name\":\"Plan\"}]},{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"currentValue\":\"neon\",\"options\":[{\"value\":\"neon\",\"name\":\"Neon\"}]}]}}"
+    let parsed_sess = acp_parse_inbound_line(sess_line)
+    let ok_sess = match move parsed_sess {
+        .ResponseOk { result, .. } => {
+            let sr = acp_parse_session_new_result(result)
+            sr.remote_session_id == "s-42"
+                && sr.config_options.len() == 2u64
+                && sr.config_options[0u64].id == "mode"
+                && sr.config_options[1u64].current_value == "neon"
+        }
+        _ => false
+    }
+    assert(ok_sess)
+
+    // Parse session/update: thought, message, tool_call with diff, plan, commands, usage
+    let thought_in = acp_parse_inbound_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s-42\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"thinking...\"}}}}")
+    let got_thought = match move thought_in {
+        .SessionUpdate { update: .AgentThoughtChunk { text }, .. } => text == "thinking..."
+        _ => false
+    }
+    assert(got_thought)
+
+    let tool_in = acp_parse_inbound_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s-42\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-1\",\"title\":\"Edit config\",\"kind\":\"edit\",\"status\":\"completed\",\"content\":[{\"type\":\"diff\",\"path\":\"src/config.blood\",\"oldText\":\"a\",\"newText\":\"b\"}]}}}")
+    let got_tool = match move tool_in {
+        .SessionUpdate { update: .ToolCallUpdate { update }, .. } => {
+            update.tool_call_id == "tc-1"
+                && update.kind == AcpToolKind.Edit
+                && update.status == AcpToolStatus.Completed
+                && update.diffs.len() == 1u64
+                && update.diffs[0u64].new_text == "b"
+        }
+        _ => false
+    }
+    assert(got_tool)
+
+    let plan_in = acp_parse_inbound_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s-42\",\"update\":{\"sessionUpdate\":\"plan\",\"entries\":[{\"content\":\"Step 1\",\"priority\":\"high\",\"status\":\"completed\"},{\"content\":\"Step 2\",\"priority\":\"medium\",\"status\":\"in_progress\"}]}}}")
+    let got_plan = match move plan_in {
+        .SessionUpdate { update: .Plan { entries }, .. } => {
+            entries.len() == 2u64
+                && entries[0u64].status == AcpPlanStatus.Completed
+                && entries[1u64].status == AcpPlanStatus.InProgress
+        }
+        _ => false
+    }
+    assert(got_plan)
+
+    let usage_in = acp_parse_inbound_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s-42\",\"update\":{\"sessionUpdate\":\"usage_update\",\"used\":24000,\"size\":200000}}}")
+    let got_usage = match move usage_in {
+        .SessionUpdate { update: .Usage { usage }, .. } => usage.used == 24000u64 && usage.size == 200000u64
+        _ => false
+    }
+    assert(got_usage)
+}
+
+test "acp line slicing handles 1-based line and limit" {
+    let txt = "line1\nline2\nline3\nline4\n"
+    assert(acp_slice_text_lines(txt, .None, .None) == txt)
+    assert(acp_slice_text_lines(txt, .Some(2u64), .Some(2u64)) == "line2\nline3\n")
+    assert(acp_slice_text_lines(txt, .Some(4u64), .Some(5u64)) == "line4\n")
+    assert(acp_slice_text_lines(txt, .Some(9u64), .Some(2u64)) == "")
+}
+
+test "acp worker end-to-end with mock stdio server exercises protocol, fs, perm, terminal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let mock_py = "import sys, json\n"
+        mock_py.push("def send(o): sys.stdout.write(json.dumps(o)+'\\n'); sys.stdout.flush()\n")
+        mock_py.push("def recv():\n")
+        mock_py.push("  l = sys.stdin.readline()\n")
+        mock_py.push("  return json.loads(l) if l else None\n")
+        mock_py.push("while True:\n")
+        mock_py.push("  m = recv()\n")
+        mock_py.push("  if not m: break\n")
+        mock_py.push("  meth = m.get('method')\n")
+        mock_py.push("  if meth == 'initialize':\n")
+        mock_py.push("    send({'jsonrpc':'2.0','id':m['id'],'result':{'protocolVersion':1,'agentInfo':{'name':'MockACP','version':'1.0'},'agentCapabilities':{'loadSession':True}}})\n")
+        mock_py.push("  elif meth == 'session/new':\n")
+        mock_py.push("    send({'jsonrpc':'2.0','id':m['id'],'result':{'sessionId':'mock-s1','configOptions':[{'id':'mode','name':'Mode','category':'mode','currentValue':'code','options':[{'value':'code','name':'Code'},{'value':'plan','name':'Plan'}]}]}})\n")
+        mock_py.push("  elif meth == 'session/prompt':\n")
+        mock_py.push("    pid = m['id']\n")
+        mock_py.push("    send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'mock-s1','update':{'sessionUpdate':'agent_thought_chunk','content':{'type':'text','text':'analyzing'}}}})\n")
+        mock_py.push("    send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'mock-s1','update':{'sessionUpdate':'plan','entries':[{'content':'Read buffer','status':'completed'},{'content':'Run check','status':'in_progress'}]}}})\n")
+        mock_py.push("    send({'jsonrpc':'2.0','id':101,'method':'fs/read_text_file','params':{'sessionId':'mock-s1','path':'/work/unsaved.txt','line':1,'limit':2}})\n")
+        mock_py.push("    r1 = recv()\n")
+        mock_py.push("    got_txt = r1['result']['content']\n")
+        mock_py.push("    send({'jsonrpc':'2.0','id':102,'method':'session/request_permission','params':{'sessionId':'mock-s1','toolCall':{'toolCallId':'tc-exec','title':'Run echo','kind':'execute','rawInput':{'command':'echo acp_ok'}},'options':[{'optionId':'allow_once','name':'Allow once','kind':'allow_once'},{'optionId':'reject_once','name':'Reject','kind':'reject_once'}]}})\n")
+        mock_py.push("    r2 = recv()\n")
+        mock_py.push("    assert r2['result']['outcome']['optionId'] == 'allow_once'\n")
+        mock_py.push("    send({'jsonrpc':'2.0','id':103,'method':'terminal/create','params':{'sessionId':'mock-s1','command':'echo acp_term_ok'}})\n")
+        mock_py.push("    r3 = recv()\n")
+        mock_py.push("    tid = r3['result']['terminalId']\n")
+        mock_py.push("    send({'jsonrpc':'2.0','id':104,'method':'terminal/wait_for_exit','params':{'sessionId':'mock-s1','terminalId':tid}})\n")
+        mock_py.push("    r4 = recv()\n")
+        mock_py.push("    assert r4['result']['exitCode'] == 0\n")
+        mock_py.push("    send({'jsonrpc':'2.0','id':105,'method':'terminal/output','params':{'sessionId':'mock-s1','terminalId':tid}})\n")
+        mock_py.push("    r5 = recv()\n")
+        mock_py.push("    term_out = r5['result']['output'].strip()\n")
+        mock_py.push("    send({'jsonrpc':'2.0','id':106,'method':'terminal/release','params':{'sessionId':'mock-s1','terminalId':tid}})\n")
+        mock_py.push("    recv()\n")
+        mock_py.push("    send({'jsonrpc':'2.0','id':107,'method':'fs/write_text_file','params':{'sessionId':'mock-s1','path':'/work/unsaved.txt','content':got_txt + '+edited'}})\n")
+        mock_py.push("    recv()\n")
+        mock_py.push("    send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'mock-s1','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'DONE:' + term_out}}}})\n")
+        mock_py.push("    send({'jsonrpc':'2.0','id':pid,'result':{'stopReason':'end_turn'}})\n")
+
+        let cmd_ch = std.sync.Channel.unbounded<AcpWorkerCmd>()
+        let ev_ch = std.sync.Channel.unbounded<AcpWorkerEvent>()
+        defer std.sync.Channel.release(move cmd_ch)
+        defer std.sync.Channel.release(move ev_ch)
+
+        let sid = AcpSessionId { raw: 1u64 }
+        let got_ready = false
+        let got_thought = false
+        let got_plan = false
+        let got_fs_read = false
+        let got_fs_write = false
+        let got_perm = false
+        let written_content = ""
+        let assistant_msg = ""
+        let got_done = false
+
+        scope {
+            let worker = fork { run_acp_worker(cmd_ch, ev_ch) }
+
+            let _ = cmd_ch.try_send(AcpWorkerCmd.StartSession {
+                session_id: sid,
+                command: "python3",
+                args: ["-u", "-c", mock_py],
+                merged_env: .None,
+                cwd: ".",
+                permission_mode: .Ask,
+                initial_prompt: .Some("Test turn"),
+            })
+
+            let deadline = std.perf.now_ns() + 10_000_000_000u64
+            while !got_done && std.perf.now_ns() < deadline {
+                match ev_ch.try_recv() {
+                    .Ok(ev) => {
+                        match move ev {
+                            .Ready { init, session, .. } => {
+                                assert(init.agent_name == "MockACP")
+                                assert(session.remote_session_id == "mock-s1")
+                                got_ready = true
+                            }
+                            .Update { update, .. } => {
+                                match move update {
+                                    .AgentThoughtChunk { text } => {
+                                        if text == "analyzing" { got_thought = true }
+                                    }
+                                    .AgentMessageChunk { text } => {
+                                        assistant_msg.push(text)
+                                    }
+                                    .Plan { entries } => {
+                                        if entries.len() == 2u64 { got_plan = true }
+                                    }
+                                    _ => ()
+                                }
+                            }
+                            .FsReadReq { rpc_id, path, .. } => {
+                                assert(path == "/work/unsaved.txt")
+                                got_fs_read = true
+                                let _ = cmd_ch.try_send(AcpWorkerCmd.FsReadResp {
+                                    session_id: sid,
+                                    rpc_id,
+                                    ok: true,
+                                    content: "unsaved_buf",
+                                    error: "",
+                                })
+                            }
+                            .PermissionReq { req, .. } => {
+                                assert(req.title == "Run echo")
+                                got_perm = true
+                                let _ = cmd_ch.try_send(AcpWorkerCmd.PermissionResp {
+                                    session_id: sid,
+                                    rpc_id: req.rpc_id,
+                                    option_id: .Some("allow_once"),
+                                })
+                            }
+                            .FsWriteReq { rpc_id, content, .. } => {
+                                got_fs_write = true
+                                written_content = content
+                                let _ = cmd_ch.try_send(AcpWorkerCmd.FsWriteResp {
+                                    session_id: sid,
+                                    rpc_id,
+                                    ok: true,
+                                    error: "",
+                                })
+                            }
+                            .TurnDone { stop_reason, .. } => {
+                                assert(stop_reason == "end_turn")
+                                got_done = true
+                            }
+                            .SessionError { message, .. } => {
+                                assert(message == "unexpected_error_never_reached")
+                                break
+                            }
+                            _ => ()
+                        }
+                    }
+                    .Err(_) => {
+                        std.sys.Clock.sleep(std.time.millis(5))
+                    }
+                }
+            }
+
+            let _ = cmd_ch.try_send(AcpWorkerCmd.CloseSession { session_id: sid })
+            std.sync.Channel.close(cmd_ch)
+            std.sync.Channel.close(ev_ch)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+
+        assert(got_ready)
+        assert(got_thought)
+        assert(got_plan)
+        assert(got_fs_read)
+        assert(got_perm)
+        assert(got_fs_write)
+        assert(written_content == "unsaved_buf+edited")
+        assert(assistant_msg == "DONE:acp_term_ok")
+        assert(got_done)
+    }
+}
+
+test "acp worker auto-read allows read permissions and cancel aborts pending permission" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let mock_py = "import sys, json\n"
+        mock_py.push("def send(o): sys.stdout.write(json.dumps(o)+'\\n'); sys.stdout.flush()\n")
+        mock_py.push("def recv():\n")
+        mock_py.push("  l = sys.stdin.readline()\n")
+        mock_py.push("  return json.loads(l) if l else None\n")
+        mock_py.push("while True:\n")
+        mock_py.push("  m = recv()\n")
+        mock_py.push("  if not m: break\n")
+        mock_py.push("  meth = m.get('method')\n")
+        mock_py.push("  if meth == 'initialize':\n")
+        mock_py.push("    send({'jsonrpc':'2.0','id':m['id'],'result':{'protocolVersion':1,'agentInfo':{'name':'MockCancel','version':'1.0'}}})\n")
+        mock_py.push("  elif meth == 'session/new':\n")
+        mock_py.push("    send({'jsonrpc':'2.0','id':m['id'],'result':{'sessionId':'s-cancel'}})\n")
+        mock_py.push("  elif meth == 'session/prompt':\n")
+        mock_py.push("    pid = m['id']\n")
+        mock_py.push("    send({'jsonrpc':'2.0','id':201,'method':'session/request_permission','params':{'sessionId':'s-cancel','toolCall':{'toolCallId':'tc-r','title':'Read file','kind':'read'},'options':[{'optionId':'allow_once','name':'Allow','kind':'allow_once'}]}})\n")
+        mock_py.push("    r1 = recv()\n")
+        mock_py.push("    assert r1['result']['outcome']['optionId'] == 'allow_once'\n")
+        mock_py.push("    send({'jsonrpc':'2.0','id':202,'method':'session/request_permission','params':{'sessionId':'s-cancel','toolCall':{'toolCallId':'tc-x','title':'Run rm','kind':'execute'},'options':[{'optionId':'allow_once','name':'Allow','kind':'allow_once'}]}})\n")
+        mock_py.push("    r2 = recv()\n")
+        mock_py.push("    assert r2['result']['outcome']['outcome'] == 'cancelled'\n")
+        mock_py.push("    r3 = recv()\n")
+        mock_py.push("    assert r3['method'] == 'session/cancel'\n")
+        mock_py.push("    send({'jsonrpc':'2.0','id':pid,'result':{'stopReason':'cancelled'}})\n")
+
+        let cmd_ch = std.sync.Channel.unbounded<AcpWorkerCmd>()
+        let ev_ch = std.sync.Channel.unbounded<AcpWorkerEvent>()
+        defer std.sync.Channel.release(move cmd_ch)
+        defer std.sync.Channel.release(move ev_ch)
+
+        let sid = AcpSessionId { raw: 2u64 }
+        let saw_exec_perm = false
+        let stop_reason_got = ""
+
+        scope {
+            let worker = fork { run_acp_worker(cmd_ch, ev_ch) }
+            let _ = cmd_ch.try_send(AcpWorkerCmd.StartSession {
+                session_id: sid,
+                command: "python3",
+                args: ["-u", "-c", mock_py],
+                merged_env: .None,
+                cwd: ".",
+                permission_mode: .AutoRead,
+                initial_prompt: .Some("Trigger cancel"),
+            })
+            let deadline = std.perf.now_ns() + 8_000_000_000u64
+            while stop_reason_got.is_empty() && std.perf.now_ns() < deadline {
+                match ev_ch.try_recv() {
+                    .Ok(ev) => {
+                        match move ev {
+                            .PermissionReq { req, .. } => {
+                                // Only execute permission should reach UI; read was auto-allowed!
+                                assert(req.kind == AcpToolKind.Execute)
+                                saw_exec_perm = true
+                                let _ = cmd_ch.try_send(AcpWorkerCmd.CancelTurn { session_id: sid })
+                            }
+                            .TurnDone { stop_reason, .. } => {
+                                stop_reason_got = stop_reason
+                            }
+                            _ => ()
+                        }
+                    }
+                    .Err(_) => std.sys.Clock.sleep(std.time.millis(5))
+                }
+            }
+            let _ = cmd_ch.try_send(AcpWorkerCmd.CloseSession { session_id: sid })
+            std.sync.Channel.close(cmd_ch)
+            std.sync.Channel.close(ev_ch)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+        assert(saw_exec_perm)
+        assert(stop_reason_got == "cancelled")
+    }
+}
