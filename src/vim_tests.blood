@@ -51,7 +51,9 @@ test "vim leader vsplit and ex commands" {
         assert(ed.splits.len() == 1u64)
 
         exec_ex_command(mut ed, "config")
-        assert(ed.focus == Focus.Config)
+        assert(ed.focus == Focus.Editor)
+        assert(ed.splits.len() == 2u64)
+        assert(editor_active_is_settings(ed))
         handle_key(mut ed, ui.KeyIn.Char { ch: 'l' }, ui.Mods {}, .None)
         assert(ed.config.theme == ThemeId.SmuiDark)
         assert(ed.theme.id == ThemeId.SmuiDark)
@@ -102,6 +104,8 @@ test "vim leader vsplit and ex commands" {
         assert(ed.tree.respect_gitignore)
         handle_key(mut ed, ui.KeyIn.Escape, ui.Mods {}, .None)
         assert(ed.focus == Focus.Editor)
+        assert(ed.splits.len() == 1u64)
+        assert(!editor_active_is_settings(ed))
 
         send_ch(mut ed, '*')
         assert(ed.search_highlight)
