@@ -92,14 +92,20 @@ priv fn on_bim_live(mut app: AppView, move msg: Msg, move cmds: ui.Cmds<Msg>) ->
     cmds
 }
 
-priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, bool, bool, Option<u64>) needs { std.sys.Env, std.sys.Fs } {
+priv struct CliOpts {
+    pub dir_override: Option<str> = .None,
+    pub files: Vec<str> = [],
+    pub open_config: bool = false,
+    pub open_config_acp: bool = false,
+    pub open_agent: bool = false,
+    pub start_line: Option<u64> = .None,
+    pub theme_override: Option<ThemeId> = .None,
+    pub ui_demo: str = "",
+}
+
+priv fn parse_cli_targets() -> CliOpts needs { std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
-    let dir_override: Option<str> = .None
-    let files: Vec<str> = []
-    let open_config = false
-    let open_config_acp = false
-    let open_agent = false
-    let start_line: Option<u64> = .None
+    let opts = CliOpts {}
     let i = 0u64
     while i < args.len() {
         let a = args[i].clone()
@@ -107,19 +113,29 @@ priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, bool, bool, Option<
             i += 2u64
             continue
         }
+        if a == "--theme" && i + 1u64 < args.len() {
+            opts.theme_override = .Some(theme_id_from_name(args[i + 1u64]))
+            i += 2u64
+            continue
+        }
+        if a == "--ui-demo" && i + 1u64 < args.len() {
+            opts.ui_demo = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
         if a == "--config" {
-            open_config = true
+            opts.open_config = true
             i += 1u64
             continue
         }
         if a == "--config-acp" {
-            open_config = true
-            open_config_acp = true
+            opts.open_config = true
+            opts.open_config_acp = true
             i += 1u64
             continue
         }
         if a == "--agent" {
-            open_agent = true
+            opts.open_agent = true
             i += 1u64
             continue
         }
@@ -131,7 +147,7 @@ priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, bool, bool, Option<
             let parsed_ln: Option<u64> = try std.num.parse_u64(a[1u64..a.len()])
             if parsed_ln is .Some(ln) {
                 if ln > 0u64 {
-                    start_line = .Some(ln)
+                    opts.start_line = .Some(ln)
                     i += 1u64
                     continue
                 }
@@ -141,16 +157,185 @@ priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, bool, bool, Option<
         if st_r is .Ok(st) {
             if st.kind == std.sys.FileKind.Dir {
                 let res = std.sys.Fs.resolve(a) catch { std.sys.IoError { .. } => a.clone() }
-                dir_override = .Some(res)
+                opts.dir_override = .Some(res)
             } else {
-                files.push(a)
+                opts.files.push(a)
             }
         } else {
-            files.push(a)
+            opts.files.push(a)
         }
         i += 1u64
     }
-    (dir_override, files, open_config, open_config_acp, open_agent, start_line)
+    opts
+}
+
+priv fn apply_ui_demo_state(mut ed: Editor, mode: str) needs { std.sys.Fs } {
+    if mode.is_empty() { return }
+    if mode == "settings-acp-probed" {
+        editor_open_settings(mut ed, .Some(.Acp))
+        ed.acp_probe_status.insert(
+            "agy",
+            AcpProbeState.Ok {
+                summary: "Antigravity 1.6.6 · ACP v1 · load_session · embedded_ctx · stdio",
+            },
+        )
+        return
+    }
+    if mode == "inline-prompt" {
+        if editor_active_buffer_idx(ed) is .Some(bi) {
+            ed.splits[0u64].cursor = Pos { line: 17u64, col: 0u64 }
+            ed.mode = .VisualLine { anchor_line: 11u64 }
+            editor_inline_open_prompt(mut ed)
+            ed.inline_prompt.input = "Add validation for env entries so empty keys are skipped cleanly"
+            let _ = bi
+        }
+        return
+    }
+    if mode == "agent-populated" || mode == "agent-permission" {
+        let sid = AcpSessionId { raw: ed.next_acp_session_id }
+        ed.next_acp_session_id += 1u64
+        let is_perm = mode == "agent-permission"
+        let items: Vec<AcpStreamItem> = [
+            .UserMsg {
+                text: "Audit the sidebar header clipping and add env editing support in the ACP config form.",
+                refs: ["@src/config.blood:L18-L42"],
+            },
+            .Thought {
+                text: "Checking how sidebar header reserves space for the gitignore tag and how AcpAgentConfig serializes env arrays.",
+                expanded: false,
+                start_ns: 0u64,
+                elapsed_ms: 1400u64,
+            },
+            .ToolCall {
+                id: "tc-1",
+                title: "src/config.blood",
+                kind: .Edit,
+                status: .Completed,
+                expanded: true,
+                content_text: "",
+                diffs: [
+                    AcpToolDiff {
+                        path: "src/config.blood",
+                        old_text: "pub fn default_acp_agents() -> Vec<AcpAgentConfig> {\n    [\n        AcpAgentConfig {\n            id: \"agy\",\n            env: [],\n        },\n    ]\n}",
+                        new_text: "pub fn default_acp_agents() -> Vec<AcpAgentConfig> {\n    [\n        AcpAgentConfig {\n            id: \"agy\",\n            env: [\"BIM_ACP=1\"],\n        },\n    ]\n}",
+                    },
+                ],
+                terminal_id: .None,
+                terminal_tail: "",
+                added_lines: 1u64,
+                deleted_lines: 1u64,
+                locations: ["src/config.blood"],
+            },
+            .ToolCall {
+                id: "tc-2",
+                title: "blood test -k config",
+                kind: .Execute,
+                status: .Completed,
+                expanded: !is_perm,
+                content_text: "",
+                diffs: [],
+                terminal_id: .Some("term-1"),
+                terminal_tail: "ok: check\nok listed=0 picked=12 executed=12 passed=12 failed=0",
+                added_lines: 0u64,
+                deleted_lines: 0u64,
+                locations: [],
+            },
+            .AssistantMsg {
+                text: "Updated `src/config.blood` and verified the sidebar header reserves room for the **all** badge.\n\n```blood\nlet root_disp = fit_text_ellipsis_view(mut v, name, font, avail_w)\n```\n- Ellipsizes long worktree directory names cleanly\n- Preserves `env` key-value pairs across TOML roundtrips",
+            },
+        ]
+        let plan: Vec<AcpPlanEntry> = if is_perm {
+            []
+        } else {
+            [
+                AcpPlanEntry { content: "Reserve right badge width in sidebar header", priority: "high", status: .Completed },
+                AcpPlanEntry { content: "Add Env row to ACP Agents settings pane", priority: "high", status: .Completed },
+                AcpPlanEntry { content: "Run headless visual verification", priority: "medium", status: .InProgress },
+            ]
+        }
+        let perm: Option<AcpPermissionReq> = if is_perm {
+            .Some(AcpPermissionReq {
+                rpc_id: .Int { v: 9 },
+                tool_call_id: "tc-3",
+                title: "Run blood build --release",
+                kind: .Execute,
+                detail: "blood build --release bim.main -o ./bim",
+                options: [
+                    AcpPermissionOption { option_id: "allow_once", name: "Allow once", kind: "allow_once" },
+                    AcpPermissionOption { option_id: "allow_always", name: "Always", kind: "allow_always" },
+                    AcpPermissionOption { option_id: "reject_once", name: "Reject", kind: "reject_once" },
+                    AcpPermissionOption { option_id: "reject_always", name: "Reject always", kind: "reject_always" },
+                ],
+            })
+        } else {
+            .None
+        }
+        ed.acp_sessions.push(AcpSession {
+            id: sid,
+            agent_id: "agy",
+            agent_name: "Antigravity",
+            agent_cmd_preview: "agy acp",
+            remote_session_id: "demo-1",
+            status: if is_perm { .WaitingPermission } else { .Running },
+            items,
+            selected_item: 4u64,
+            auto_follow: true,
+            plan,
+            pending_perm: perm,
+            config_options: [
+                AcpConfigOption {
+                    id: "mode",
+                    name: "Mode",
+                    category: "mode",
+                    current_value: "code",
+                    options: [
+                        AcpConfigChoice { value: "code", name: "Code", description: "" },
+                        AcpConfigChoice { value: "plan", name: "Plan", description: "" },
+                    ],
+                },
+                AcpConfigOption {
+                    id: "model",
+                    name: "Model",
+                    category: "model",
+                    current_value: "neon",
+                    options: [
+                        AcpConfigChoice { value: "neon", name: "Neon", description: "" },
+                    ],
+                },
+            ],
+            usage: .Some(AcpUsageInfo { used: 24_300u64, size: 200_000u64 }),
+            composer_focused: !is_perm,
+            composer_text: if is_perm { "" } else { "Also check light theme contrast on @src/theme.blood" },
+        })
+        let split_id = SplitId { raw: ed.next_split_id }
+        ed.next_split_id += 1u64
+        ed.splits.push(Split {
+            id: split_id,
+            content: .Agent { session_id: sid },
+            weight: 0.72,
+        })
+        ed.active_split = ed.splits.len() - 1u64
+        ed.focus = .Editor
+
+        if is_perm {
+            if editor_find_buffer_idx(ed, ed.buffers[0u64].id) is .Some(bi) {
+                store_finish_indexing(mut ed.buffers[bi].store)
+                let orig = buffer_to_text(ed.buffers[bi])
+                let next_txt = orig.replace("pub const FONT_SIZE_MAX: u64 = 32u64", "pub const FONT_SIZE_MAX: u64 = 36u64\npub const FONT_SIZE_DEFAULT: u64 = 15u64")
+                if next_txt != orig {
+                    buffer_replace_all_text(mut ed.buffers[bi], next_txt, Pos { line: 2u64, col: 0u64 })
+                    ed.splits[0u64].cursor = Pos { line: 2u64, col: 0u64 }
+                    editor_set_ai_review(mut ed, ed.buffers[bi].id, AiReviewMeta {
+                        baseline_text: orig,
+                        agent_label: "agy acp",
+                        source_prompt: "Bump max font size to 36",
+                        source_range: .Some((2u64, 2u64)),
+                        is_visual_edit: true,
+                    })
+                }
+            }
+        }
+    }
 }
 
 priv fn window_title_base(ed: Editor) -> str {
@@ -173,7 +358,7 @@ priv fn window_title_base(ed: Editor) -> str {
                             .Some(si) => "ACP · ${ed.acp_sessions[si].agent_name}"
                             .None => "ACP"
                         }
-                        .None => "bim"
+                        .None => if editor_active_is_settings(ed) { "Settings" } else { "bim" }
                     }
                 }
             }
@@ -263,6 +448,10 @@ priv fn sync_pointer_cursor(
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, ui.WindowHost, std.tasks.PoolTasks, video.Native } {
         let cfg = load_config()
+        let cli = parse_cli_targets()
+        if cli.theme_override is .Some(th_ov) {
+            cfg.theme = th_ov
+        }
         let init_theme = if theme_for_config(cfg.theme, cfg.accent).is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
         let init_w: f32 = 1280.0
         let init_h: f32 = 800.0
@@ -271,11 +460,15 @@ pub fn main() -> u8 {
         let _ = sh.set_min_size(640.0, 420.0)
 
         let cwd0 = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
-        let (dir_override, cli_files, open_config, open_config_acp, open_agent, start_line) = parse_cli_targets()
-        let cwd = match dir_override {
+        let cwd = match cli.dir_override {
             .Some(d) => d
             .None => cwd0
         }
+        let cli_files = cli.files.clone()
+        let open_config = cli.open_config
+        let open_config_acp = cli.open_config_acp
+        let open_agent = cli.open_agent
+        let start_line = cli.start_line
 
         let metrics = apply_fonts(mut sh, cfg, cwd)
         metrics.vp_w = init_w
@@ -326,10 +519,10 @@ pub fn main() -> u8 {
             editor_open_or_toggle_agent(mut ed, .None)
         }
         if open_config {
-            ed.focus = .Config
-            if open_config_acp {
-                ed.config_tab = .Acp
-            }
+            editor_open_settings(mut ed, if open_config_acp { .Some(.Acp) } else { .Some(.General) })
+        }
+        if !cli.ui_demo.is_empty() {
+            apply_ui_demo_state(mut ed, cli.ui_demo)
         }
 
         update_split_geometry(mut ed, metrics)
@@ -589,7 +782,7 @@ pub fn main() -> u8 {
                             }
                             .Commit { text, .. } => {
                                 if !text.is_empty() {
-                                    if app.ed.focus == Focus.Editor && (app.ed.mode == Mode.Insert || editor_active_agent_session_id(app.ed).is_some()) {
+                                    if app.ed.focus == Focus.Editor && (app.ed.mode == Mode.Insert || editor_active_agent_session_id(app.ed).is_some() || editor_active_is_settings(app.ed)) {
                                         handle_key(mut app.ed, ui.KeyIn.Space, ui.Mods {}, .Some(text.clone()))
                                         dirty = true
                                     } else if app.ed.focus == Focus.InlinePrompt && !app.ed.inline_prompt.running {

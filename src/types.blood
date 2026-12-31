@@ -179,6 +179,7 @@ pub enum AcpConfigRow {
     Name,
     Command,
     Args,
+    Env,
     DefaultAgent,
     InlineAgent,
     Permissions,
@@ -190,6 +191,7 @@ pub enum AcpEditField {
     Name,
     Command,
     Args,
+    Env,
 }
 
 @derive(Copy, Eq, Show)
@@ -297,7 +299,6 @@ pub enum Focus {
     Editor,
     Tree,
     Picker,
-    Config,
     InlinePrompt,
 }
 
@@ -395,6 +396,7 @@ pub enum Msg {
     ClickTree { pub idx: u64 },
     ClickPickerItem { pub idx: u64 },
     ClickConfigOpen,
+    CloseSettings,
     CloseOverlay,
     ConfigSelect { pub row: ConfigRow },
     ConfigAdjust { pub row: ConfigRow, pub delta: i64 },

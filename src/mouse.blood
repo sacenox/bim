@@ -32,6 +32,7 @@ pub enum PointerZone {
     SplitVideo { pub idx: u64 },
     SplitPreview { pub idx: u64 },
     SplitAgent { pub idx: u64 },
+    SplitSettings { pub idx: u64 },
 }
 
 @derive(Copy, Eq, Show)
@@ -154,7 +155,7 @@ priv fn abs_f32(v: f32) -> f32 {
 }
 
 pub fn hit_test_zone(ed: Editor, m: Metrics, x: f32, y: f32) -> PointerZone {
-    if ed.focus == Focus.Picker || ed.focus == Focus.Config || ed.focus == Focus.InlinePrompt {
+    if ed.focus == Focus.Picker || ed.focus == Focus.InlinePrompt {
         return .Overlay
     }
     let body_h = workspace_body_h(ed, m)
@@ -198,6 +199,9 @@ pub fn hit_test_zone(ed: Editor, m: Metrics, x: f32, y: f32) -> PointerZone {
                 .Agent { .. } => {
                     return .SplitAgent { idx: i }
                 }
+                .Settings => {
+                    return .SplitSettings { idx: i }
+                }
             }
         }
     }
@@ -208,6 +212,7 @@ pub fn hit_test_zone(ed: Editor, m: Metrics, x: f32, y: f32) -> PointerZone {
             .Video { .. } => .SplitVideo { idx: 0u64 }
             .MarkdownPreview { .. } => .SplitPreview { idx: 0u64 }
             .Agent { .. } => .SplitAgent { idx: 0u64 }
+            .Settings => .SplitSettings { idx: 0u64 }
         }
     } else {
         .StatusBar
@@ -235,7 +240,14 @@ pub fn pointer_cursor_for(ed: Editor, m: Metrics, ms: MouseState) -> ui.PointerC
     }
     match hit_test_zone(ed, m, ms.x, ms.y) {
         .Divider { .. } => .ResizeEW
-        .SplitText { in_gutter, .. } => if in_gutter { .Default } else { .Text }
+        .SplitText { idx, in_gutter } => {
+            if split_buffer_idx(ed, idx) is .Some(bi) {
+                if point_in_inline_hunk_bar(ed, m, idx, bi, ms.x, ms.y) {
+                    return .Pointer
+                }
+            }
+            if in_gutter { .Default } else { .Text }
+        }
         .Sidebar => .Pointer
         .StatusBar => {
             let body_h = workspace_body_h(ed, m)
@@ -255,7 +267,7 @@ pub fn pointer_cursor_for(ed: Editor, m: Metrics, ms: MouseState) -> ui.PointerC
                 .Default
             }
         }
-        .Overlay | .SplitImage { .. } | .SplitPreview { .. } | .SplitAgent { .. } => .Default
+        .Overlay | .SplitImage { .. } | .SplitPreview { .. } | .SplitAgent { .. } | .SplitSettings { .. } => .Default
     }
 }
 
@@ -263,7 +275,7 @@ priv fn split_buffer_idx(ed: Editor, split_idx: u64) -> Option<u64> {
     if split_idx >= ed.splits.len() { return .None }
     match ed.splits[split_idx].content {
         .Text { buffer_id } => editor_find_buffer_idx(ed, buffer_id)
-        .Image { .. } | .Video { .. } | .MarkdownPreview { .. } | .Agent { .. } => .None
+        .Image { .. } | .Video { .. } | .MarkdownPreview { .. } | .Agent { .. } | .Settings => .None
     }
 }
 
@@ -521,7 +533,7 @@ pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.But
             }
             return .Handled
         }
-        .SplitAgent { idx } => {
+        .SplitAgent { idx } | .SplitSettings { idx } => {
             ms.drag = .None
             if ed.mode == Mode.Command || ed.mode == Mode.Search { return .Handled }
             if button == ui.Button.Left {
@@ -804,7 +816,15 @@ pub fn mouse_move(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f32
     let hover_changed = ms.hover_divider != next_hover
     ms.hover_divider = next_hover
     match zone {
-        .Overlay | .StatusBar | .Sidebar | .SplitAgent { .. } => (.ForwardToScene, hover_changed)
+        .Overlay | .StatusBar | .Sidebar | .SplitAgent { .. } | .SplitSettings { .. } => (.ForwardToScene, hover_changed)
+        .SplitText { idx, .. } => {
+            if split_buffer_idx(ed, idx) is .Some(bi) {
+                if point_in_inline_hunk_bar(ed, m, idx, bi, x, y) {
+                    return (.ForwardToScene, hover_changed)
+                }
+            }
+            (.Handled, hover_changed)
+        }
         _ => (.Handled, hover_changed)
     }
 }
@@ -827,7 +847,15 @@ pub fn mouse_up(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.Butto
         .TextChar { .. } | .TextWord { .. } | .TextLine { .. } | .VideoScrub { .. } | .VideoVolume { .. } => .Handled
         .None => {
             match hit_test_zone(ed, m, x, y) {
-                .Overlay | .StatusBar | .Sidebar | .SplitAgent { .. } => .ForwardToScene
+                .Overlay | .StatusBar | .Sidebar | .SplitAgent { .. } | .SplitSettings { .. } => .ForwardToScene
+                .SplitText { idx, .. } => {
+                    if split_buffer_idx(ed, idx) is .Some(bi) {
+                        if point_in_inline_hunk_bar(ed, m, idx, bi, x, y) {
+                            return .ForwardToScene
+                        }
+                    }
+                    .Handled
+                }
                 _ => .Handled
             }
         }
@@ -927,8 +955,9 @@ pub fn mouse_wheel(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f3
     ms.x = x
     ms.y = y
     if dy == 0.0 { return false }
-    if ed.focus != Focus.Picker && ed.focus != Focus.Config {
-        if hit_test_zone(ed, m, x, y) is PointerZone.SplitPreview { idx } {
+    if ed.focus != Focus.Picker && ed.focus != Focus.InlinePrompt {
+        let z = hit_test_zone(ed, m, x, y)
+        if z is PointerZone.SplitPreview { idx } {
             let delta = if precise {
                 dy
             } else {
@@ -936,6 +965,33 @@ pub fn mouse_wheel(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f3
                 if dy > 0.0 { lh * 3.0 } else { 0.0 - lh * 3.0 }
             }
             return scroll_preview_split(mut ed, idx, delta)
+        }
+        if z is PointerZone.SplitSettings { idx } {
+            if ed.config_mode is ConfigMode.PickFont { .. } {
+                if ed.font_picker.items.is_empty() { return false }
+                let dir: i64 = if dy > 0.0 { 1 } else { -1 }
+                let next_i = ed.font_picker.selected.to_i64() + dir
+                let max_idx = ed.font_picker.items.len() - 1u64
+                let next = if next_i < 0 { 0u64 } else if next_i.to_u64() > max_idx { max_idx } else { next_i.to_u64() }
+                let changed = next != ed.font_picker.selected
+                ed.font_picker.selected = next
+                font_picker_ensure_visible(mut ed.font_picker)
+                return changed
+            }
+            let delta = if precise {
+                dy
+            } else {
+                if dy > 0.0 { 48.0 } else { -48.0 }
+            }
+            return scroll_settings_split(mut ed, idx, delta)
+        }
+        if z is PointerZone.SplitAgent { idx } {
+            let delta = if precise {
+                dy
+            } else {
+                if dy > 0.0 { 48.0 } else { -48.0 }
+            }
+            return scroll_agent_split(mut ed, idx, delta)
         }
     }
     let step: i64 = if precise {
@@ -960,20 +1016,6 @@ pub fn mouse_wheel(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f3
         let changed = next != ed.picker.selected
         ed.picker.selected = next
         return changed
-    }
-    if ed.focus == Focus.Config {
-        if ed.config_mode is ConfigMode.PickFont { .. } {
-            if ed.font_picker.items.is_empty() { return false }
-            let dir: i64 = if step > 0 { 1 } else { -1 }
-            let next_i = ed.font_picker.selected.to_i64() + dir
-            let max_idx = ed.font_picker.items.len() - 1u64
-            let next = if next_i < 0 { 0u64 } else if next_i.to_u64() > max_idx { max_idx } else { next_i.to_u64() }
-            let changed = next != ed.font_picker.selected
-            ed.font_picker.selected = next
-            font_picker_ensure_visible(mut ed.font_picker)
-            return changed
-        }
-        return false
     }
     match hit_test_zone(ed, m, x, y) {
         .Sidebar => scroll_sidebar(mut ed, step)
@@ -1001,26 +1043,6 @@ pub fn mouse_wheel(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f3
                         return true
                     }
                     _ => ()
-                }
-            }
-            false
-        }
-        .SplitAgent { idx } => {
-            if idx < ed.splits.len() {
-                if ed.splits[idx].content is SplitContent.Agent { session_id } {
-                    if editor_find_acp_session_idx(ed, session_id) is .Some(si) {
-                        let n = ed.acp_sessions[si].items.len()
-                        if n == 0u64 { return false }
-                        let delta: i64 = if dy > 0.0 { 1 } else { -1 }
-                        let cur = ed.acp_sessions[si].scroll_items.to_i64()
-                        let next_i = cur + delta
-                        let max_s = if n > 4u64 { n - 4u64 } else { 0u64 }
-                        let clamped = if next_i < 0 { 0u64 } else if next_i.to_u64() > max_s { max_s } else { next_i.to_u64() }
-                        let changed = clamped != ed.acp_sessions[si].scroll_items || ed.acp_sessions[si].auto_follow
-                        ed.acp_sessions[si].scroll_items = clamped
-                        ed.acp_sessions[si].auto_follow = clamped >= max_s
-                        return changed
-                    }
                 }
             }
             false

@@ -64,6 +64,9 @@ pub struct AcpSession {
     pub items: Vec<AcpStreamItem> = [],
     pub selected_item: u64 = 0u64,
     pub scroll_items: u64 = 0u64,
+    pub scroll_y: f32 = 0.0,
+    pub stream_content_h: f32 = 0.0,
+    pub stream_view_h: f32 = 400.0,
     pub auto_follow: bool = true,
     pub plan: Vec<AcpPlanEntry> = [],
     pub pending_perm: Option<AcpPermissionReq> = .None,
@@ -341,7 +344,6 @@ pub fn acp_composer_active_slash(input: str) -> Option<str> {
 pub fn acp_mention_candidates(ed: Editor, query: str) -> Vec<str> {
     let out: Vec<str> = []
     let lo_q = lower_ascii(query)
-    // Prefer picker file list if cached, else open buffers + tree files.
     if !ed.picker.all_files.is_empty() {
         for i in 0u64..ed.picker.all_files.len() {
             let rel = ed.picker.all_files[i].rel.clone()
@@ -386,53 +388,6 @@ pub fn acp_slash_candidates(sess: AcpSession, query: str) -> Vec<AcpSlashCommand
     out
 }
 
-priv fn acp_wrap_simple(text: str, max_chars: u64) -> Vec<str> {
-    let limit = if max_chars < 16u64 { 16u64 } else { max_chars }
-    let out: Vec<str> = []
-    let raw_lines = split_inline_lines(text)
-    for li in 0u64..raw_lines.len() {
-        let line = raw_lines[li].clone()
-        if line.is_empty() {
-            out.push("")
-            continue
-        }
-        let cur = line
-        while char_count(cur) > limit {
-            let cut = limit
-            let probe = slice_chars(cur, 0u64, limit)
-            let bytes: [u8] = probe
-            let found_sp: Option<u64> = .None
-            let bi = bytes.len()
-            while bi > 0u64 {
-                bi -= 1u64
-                if bytes[bi] == ' ' {
-                    found_sp = .Some(char_of_byte_bytes(bytes, bi))
-                    break
-                }
-            }
-            if found_sp is .Some(sp_c) {
-                if sp_c > 8u64 {
-                    cut = sp_c
-                }
-            }
-            out.push(slice_chars(cur, 0u64, cut))
-            let total_c = char_count(cur)
-            let next_start = if cut < total_c && char_at(cur, cut) == .Some(' ') { cut + 1u64 } else { cut }
-            cur = slice_chars(cur, next_start, total_c)
-        }
-        out.push(cur)
-    }
-    out
-}
-
-priv fn acp_truncate_str(s: str, max_chars: u64) -> str {
-    let c = char_count(s)
-    if c <= max_chars || max_chars < 4u64 { return s.clone() }
-    let head = slice_chars(s, 0u64, max_chars - 1u64)
-    head.push("...")
-    head
-}
-
 priv fn acp_config_current_label(opt: AcpConfigOption) -> str {
     for i in 0u64..opt.options.len() {
         if opt.options[i].value == opt.current_value {
@@ -440,6 +395,443 @@ priv fn acp_config_current_label(opt: AcpConfigOption) -> str {
         }
     }
     opt.current_value.clone()
+}
+
+priv fn acp_est_wrapped_lines(text: str, avail_w: f32, char_w: f32) -> u64 {
+    let cols = if avail_w > char_w * 8.0 { (avail_w / char_w).to_u64() } else { 16u64 }
+    let raw = split_inline_lines(text)
+    if raw.is_empty() { return 1u64 }
+    let total = 0u64
+    for i in 0u64..raw.len() {
+        let c = char_count(raw[i])
+        if c == 0u64 {
+            total += 1u64
+        } else {
+            total += (c + cols - 1u64) / cols
+        }
+    }
+    if total < 1u64 { 1u64 } else { total }
+}
+
+priv fn acp_extract_tool_diff_preview(diffs: [AcpToolDiff]) -> Vec<(bool, str)> {
+    // Returns up to 10 (is_added, line_text) rows from actual diff hunks!
+    let out: Vec<(bool, str)> = []
+    if diffs.is_empty() { return out }
+    let d0 = diffs[0u64].clone()
+    let hunks = compute_ai_diff_hunks(d0.old_text, d0.new_text)
+    let new_lines = split_inline_lines(d0.new_text)
+    for hi in 0u64..hunks.len() {
+        let h = hunks[hi].clone()
+        for di in 0u64..h.old_lines.len() {
+            if out.len() >= 10u64 { return out }
+            out.push((false, h.old_lines[di].clone()))
+        }
+        let end_n = h.new_start_line + h.new_line_count
+        let clamped_end = if end_n <= new_lines.len() { end_n } else { new_lines.len() }
+        if h.new_start_line < clamped_end {
+            for ni in h.new_start_line..clamped_end {
+                if out.len() >= 10u64 { return out }
+                out.push((true, new_lines[ni].clone()))
+            }
+        }
+    }
+    out
+}
+
+pub fn acp_estimate_stream_layout(sess: AcpSession, pane_w: f32, pane_h: f32, chrome_pt: f32) -> (f32, f32) {
+    let lh_prose = (chrome_pt - 0.5) * 1.56
+    let lh_code = (chrome_pt - 1.5) * 1.52
+    let cw_prose = (chrome_pt - 0.5) * 0.58
+    let inner_w = if pane_w > 40.0 { pane_w - 28.0 } else { 120.0 }
+
+    // Estimate docked strip + composer heights
+    let fixed_h: f32 = 39.0 // header + 1px sep
+    if sess.pending_perm is .Some(perm) {
+        let det_l = if perm.detail.is_empty() { 0u64 } else {
+            let l = acp_est_wrapped_lines(perm.detail, inner_w - 16.0, cw_prose)
+            if l > 3u64 { 3u64 } else { l }
+        }
+        let btn_rows: f32 = if pane_w >= 540.0 { 1.0 } else { 2.0 }
+        fixed_h += 54.0 + det_l.to_f32() * lh_code + btn_rows * 32.0
+    } else if !sess.plan.is_empty() {
+        let pmax = if sess.plan.len() > 6u64 { 6u64 } else { sess.plan.len() }
+        let plan_lines: f32 = 0.0
+        for pi in 0u64..pmax {
+            let pl = acp_est_wrapped_lines(sess.plan[pi].content, inner_w - 24.0, cw_prose)
+            let pl_c = if pl > 2u64 { 2u64 } else { pl }
+            plan_lines += pl_c.to_f32() * lh_prose + 5.0
+        }
+        fixed_h += 44.0 + plan_lines
+    } else if sess.status == AcpSessionStatus.Idle && !sess.edited_files.is_empty() {
+        let fmax = if sess.edited_files.len() > 5u64 { 5u64 } else { sess.edited_files.len() }
+        fixed_h += 76.0 + fmax.to_f32() * 26.0
+    }
+
+    // Composer height (including @mention / /slash popup if open!)
+    let comp_lines = if sess.composer_text.is_empty() {
+        1u64
+    } else {
+        let l = acp_est_wrapped_lines(sess.composer_text, inner_w - 24.0, cw_prose)
+        if l > 6u64 { 6u64 } else { l }
+    }
+    let refs_h: f32 = if sess.context_refs.is_empty() { 0.0 } else { 28.0 }
+    let pop_h: f32 = if sess.composer_focused
+        && (acp_composer_active_mention(sess.composer_text).is_some()
+            || acp_composer_active_slash(sess.composer_text).is_some())
+    {
+        38.0
+    } else {
+        0.0
+    }
+    fixed_h += 70.0 + refs_h + pop_h + comp_lines.to_f32() * lh_code
+
+    let view_h = if pane_h > fixed_h + 60.0 { pane_h - fixed_h } else { 60.0 }
+
+    // Content height (generous padding so newest message is never clipped at bottom!)
+    let content_h: f32 = 34.0
+    for idx in 0u64..sess.items.len() {
+        if idx > 0u64 { content_h += 10.0 }
+        match sess.items[idx].clone() {
+            .UserMsg { text, refs } => {
+                let rh: f32 = if refs.is_empty() { 0.0 } else { 26.0 }
+                let l = acp_est_wrapped_lines(text, inner_w - 22.0, cw_prose)
+                content_h += 18.0 + rh + l.to_f32() * lh_prose
+            }
+            .Thought { text, expanded, .. } => {
+                content_h += 24.0
+                if expanded {
+                    let l = acp_est_wrapped_lines(text, inner_w - 20.0, cw_prose)
+                    let clamped = if l > 16u64 { 16u64 } else { l }
+                    content_h += 10.0 + clamped.to_f32() * lh_prose
+                }
+            }
+            .AssistantMsg { text } => {
+                let raw_lines = split_inline_lines(text)
+                let in_code = false
+                for li in 0u64..raw_lines.len() {
+                    let tr = raw_lines[li].trim()
+                    if tr.starts_with("```") {
+                        if !in_code {
+                            in_code = true
+                            content_h += 42.0 // header + borders + padding
+                        } else {
+                            in_code = false
+                        }
+                    } else if in_code {
+                        content_h += lh_code + 2.0
+                    } else if tr.is_empty() {
+                        content_h += 6.0
+                    } else {
+                        let l = acp_est_wrapped_lines(tr, inner_w - 8.0, cw_prose)
+                        content_h += l.to_f32() * (lh_prose + 3.0)
+                    }
+                }
+                content_h += 10.0
+            }
+            .ToolCall { expanded, content_text, diffs, terminal_tail, .. } => {
+                content_h += 34.0
+                if expanded {
+                    if !diffs.is_empty() {
+                        let rows = acp_extract_tool_diff_preview(diffs.view_of())
+                        content_h += 18.0 + rows.len().to_f32() * (lh_code + 4.0)
+                    } else if !terminal_tail.is_empty() {
+                        let tl = split_inline_lines(terminal_tail)
+                        let shown = if tl.len() > 8u64 { 8u64 } else { tl.len() }
+                        content_h += 18.0 + shown.to_f32() * (lh_code + 2.0)
+                    } else if !content_text.is_empty() {
+                        let cl = split_inline_lines(content_text)
+                        let shown = if cl.len() > 6u64 { 6u64 } else { cl.len() }
+                        content_h += 18.0 + shown.to_f32() * (lh_code + 2.0)
+                    }
+                }
+            }
+            .SystemNote { text, .. } => {
+                let l = acp_est_wrapped_lines(text, inner_w, cw_prose)
+                content_h += l.to_f32() * lh_prose + 4.0
+            }
+        }
+    }
+    (content_h, view_h)
+}
+
+pub fn acp_max_scroll_y(sess: AcpSession) -> f32 {
+    if sess.stream_content_h > sess.stream_view_h {
+        sess.stream_content_h - sess.stream_view_h
+    } else {
+        0.0
+    }
+}
+
+pub fn acp_sync_session_metrics(mut sess: AcpSession, pane_w: f32, pane_h: f32, chrome_pt: f32) {
+    let (ch, vh) = acp_estimate_stream_layout(sess, pane_w, pane_h, chrome_pt)
+    sess.stream_content_h = ch
+    sess.stream_view_h = vh
+    let max_y = acp_max_scroll_y(sess)
+    if sess.auto_follow {
+        sess.scroll_y = max_y
+    } else if sess.scroll_y < 0.0 {
+        sess.scroll_y = 0.0
+    } else if sess.scroll_y > max_y {
+        sess.scroll_y = max_y
+    }
+}
+
+pub fn scroll_agent_split(mut ed: Editor, split_idx: u64, delta_y: f32) -> bool {
+    if split_idx >= ed.splits.len() { return false }
+    let SplitContent.Agent { session_id } = ed.splits[split_idx].content else { return false }
+    let .Some(si) = editor_find_acp_session_idx(ed, session_id) else { return false }
+    let pane_w = ed.splits[split_idx].last_pane_w
+    let pane_h = ed.splits[split_idx].preview_view_h
+    acp_sync_session_metrics(mut ed.acp_sessions[si], pane_w, pane_h, ed.config.chrome_font_size.to_f32())
+    let max_y = acp_max_scroll_y(ed.acp_sessions[si])
+    if max_y <= 0.5 { return false }
+    let base_y = if ed.acp_sessions[si].auto_follow { max_y } else { ed.acp_sessions[si].scroll_y }
+    let next_raw = base_y + delta_y
+    let clamped = if next_raw < 0.0 { 0.0 } else if next_raw > max_y { max_y } else { next_raw }
+    let next_follow = clamped >= max_y - 2.0
+    let changed = clamped != ed.acp_sessions[si].scroll_y || next_follow != ed.acp_sessions[si].auto_follow
+    ed.acp_sessions[si].scroll_y = clamped
+    ed.acp_sessions[si].auto_follow = next_follow
+    changed
+}
+
+@derive(Copy, Eq)
+priv enum InlineSegKind {
+    Plain,
+    Bold,
+    Code,
+}
+
+priv struct InlineSeg {
+    pub kind: InlineSegKind,
+    pub text: str,
+}
+
+priv fn parse_inline_md_segs(line: str) -> Vec<InlineSeg> {
+    let out: Vec<InlineSeg> = []
+    let bytes: [u8] = line
+    let n = bytes.len()
+    let i = 0u64
+    let plain_start = 0u64
+    while i < n {
+        if bytes[i] == '`' {
+            let end_bt: Option<u64> = .None
+            let j = i + 1u64
+            while j < n {
+                if bytes[j] == '`' {
+                    end_bt = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            if end_bt is .Some(eb) {
+                if eb > i + 1u64 {
+                    if i > plain_start {
+                        let s = ""
+                        s.push(line[plain_start..i])
+                        out.push(InlineSeg { kind: .Plain, text: s })
+                    }
+                    let c = ""
+                    c.push(line[(i + 1u64)..eb])
+                    out.push(InlineSeg { kind: .Code, text: c })
+                    i = eb + 1u64
+                    plain_start = i
+                    continue
+                }
+            }
+        }
+        if i + 1u64 < n && bytes[i] == '*' && bytes[i + 1u64] == '*' {
+            let end_b: Option<u64> = .None
+            let j = i + 2u64
+            while j + 1u64 < n {
+                if bytes[j] == '*' && bytes[j + 1u64] == '*' {
+                    end_b = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            if end_b is .Some(eb) {
+                if eb > i + 2u64 {
+                    if i > plain_start {
+                        let s = ""
+                        s.push(line[plain_start..i])
+                        out.push(InlineSeg { kind: .Plain, text: s })
+                    }
+                    let btxt = ""
+                    btxt.push(line[(i + 2u64)..eb])
+                    out.push(InlineSeg { kind: .Bold, text: btxt })
+                    i = eb + 2u64
+                    plain_start = i
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    if plain_start < n {
+        let tail = ""
+        tail.push(line[plain_start..n])
+        out.push(InlineSeg { kind: .Plain, text: tail })
+    }
+    out
+}
+
+priv fn draw_styled_prose_line(
+    key: str,
+    line: str,
+    plain_st: ui.StyleId,
+    bold_st: ui.StyleId,
+    code_st: ui.StyleId,
+    code_pill_st: ui.StyleId,
+    mut v: ui.View<Msg>,
+) {
+    if !line.contains("`") && !line.contains("**") {
+        v.text(key, line, plain_st)
+        return
+    }
+    let segs = parse_inline_md_segs(line)
+    if segs.len() <= 1u64 {
+        if segs.is_empty() {
+            v.text(key, line, plain_st)
+        } else {
+            let st = match segs[0u64].kind {
+                .Plain => plain_st
+                .Bold => bold_st
+                .Code => code_st
+            }
+            v.text(key, segs[0u64].text, st)
+        }
+        return
+    }
+    v.row(key, ui.Box { h: .Hug, align: .Center, gap: 0.0 }) { mut v =>
+        for si in 0u64..segs.len() {
+            match segs[si].kind {
+                .Plain => { v.text("p_${si}", segs[si].text, plain_st) }
+                .Bold => { v.text("b_${si}", segs[si].text, bold_st) }
+                .Code => {
+                    v.row("c_${si}", ui.Box { w: .Hug, h: .Hug, align: .Center, style: code_pill_st }) { mut v =>
+                        v.text("ct_${si}", segs[si].text, code_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_highlighted_code_block(
+    key: str,
+    lang: str,
+    lines: [str],
+    t: Theme,
+    code_pt: f32,
+    inner_w: f32,
+    mut v: ui.View<Msg>,
+) {
+    let r = t.radius
+    let code_font = ui.Font.sized(code_pt, FACE_CODE)
+    let box_st = v.style(ui.Style {
+        bg: .Some(t.bg),
+        border: .Some(t.line),
+        border_w: 1.0,
+        radius: r,
+        clip_children: true,
+    })
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        pad: ui.Insets.xy(10.0, 3.0),
+    })
+    let sep_st = v.style(ui.Style { bg: .Some(t.line) })
+    let body_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 7.0), clip_children: true })
+    let lang_st = v.style(ui.Style { color: .Some(t.faint), font: ui.Font.sized(code_pt - 1.0, FACE_CODE) })
+    let plain_st = v.style(ui.Style { color: .Some(t.fg), font: code_font })
+
+    let hl_all = if !lang.is_empty() {
+        highlight_code_block_lines(lang, lines)
+    } else {
+        []
+    }
+    let max_lines = if lines.len() > 18u64 { 18u64 } else { lines.len() }
+    let line_max_w = if inner_w > 28.0 { inner_w - 28.0 } else { 100.0 }
+
+    v.col(key, ui.Box { h: .Hug, style: box_st }) { mut v =>
+        if !lang.is_empty() {
+            v.row("cb_h", ui.Box { h: .Hug, align: .Center, style: hdr_st }) { mut v =>
+                v.text("cb_l", lang, lang_st)
+            }
+            v.rect("cb_s", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
+        }
+        v.col("cb_b", ui.Box { h: .Hug, gap: 2.0, style: body_st }) { mut v =>
+            for li in 0u64..max_lines {
+                let raw_l = lines[li].clone()
+                if raw_l.is_empty() {
+                    v.rect("cbl_${li}", ui.Box { h: .Fixed { pt: code_pt * 0.9 } })
+                    continue
+                }
+                let disp_l = fit_text_ellipsis_view(mut v, raw_l, code_font, line_max_w)
+                let clipped = disp_l != raw_l
+                if li < hl_all.len() && !hl_all[li].is_empty() {
+                    let spans = hl_all[li].clone()
+                    let vis_bytes = if clipped && disp_l.len() > 3u64 { disp_l.len() - 3u64 } else { disp_l.len() }
+                    let rlen = if vis_bytes <= raw_l.len() { vis_bytes } else { raw_l.len() }
+                    v.row("cbl_${li}", ui.Box { h: .Hug, align: .Center, gap: 0.0 }) { mut v =>
+                        let cur_b = 0u64
+                        for si in 0u64..spans.len() {
+                            let sp = spans[si]
+                            if sp.start >= rlen { break }
+                            let s0 = if sp.start <= rlen { sp.start } else { rlen }
+                            let s1 = if sp.end <= rlen { sp.end } else { rlen }
+                            if s0 > cur_b {
+                                let gap_s = ""
+                                gap_s.push(raw_l[cur_b..s0])
+                                v.text("cg_${si}", gap_s, plain_st)
+                            }
+                            if s1 > s0 {
+                                let tok_s = ""
+                                tok_s.push(raw_l[s0..s1])
+                                let tok_st = v.style(ui.Style {
+                                    color: .Some(syntax_color(t, sp.role)),
+                                    font: code_font,
+                                })
+                                v.text("ct_${si}", tok_s, tok_st)
+                                cur_b = s1
+                            }
+                        }
+                        if cur_b < rlen {
+                            let tail_s = ""
+                            tail_s.push(raw_l[cur_b..rlen])
+                            v.text("cz", tail_s, plain_st)
+                        }
+                        if clipped {
+                            v.text("ce", "…", lang_st)
+                        }
+                    }
+                } else {
+                    v.text("cbl_${li}", disp_l, plain_st)
+                }
+            }
+            if lines.len() > max_lines {
+                v.text("cb_more", "… ${lines.len() - max_lines} more lines", lang_st)
+            }
+        }
+    }
+}
+
+priv fn draw_perm_button(
+    key: str,
+    hotkey: str,
+    label: str,
+    session_id: AcpSessionId,
+    kind: u8,
+    btn_st: ui.StyleId,
+    key_st: ui.StyleId,
+    lbl_st: ui.StyleId,
+    mut v: ui.View<Msg>,
+) {
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0, style: btn_st }) { mut v =>
+        v.on_click(Msg.AgentPermissionChoice { session_id, kind })
+        v.text("${key}_k", hotkey, key_st)
+        v.text("${key}_l", label, lbl_st)
+    }
 }
 
 pub fn draw_agent_split(
@@ -451,9 +843,10 @@ pub fn draw_agent_split(
     pane_h: f32,
     mut v: ui.View<Msg>,
 ) {
-    let _ = pane_h
+    let _ = m
     let t = ed.theme
     let pt = ed.config.chrome_font_size.to_f32()
+    let r = t.radius
     let is_active = split_idx == ed.active_split && ed.focus == Focus.Editor
     let .Some(si) = editor_find_acp_session_idx(ed, session_id) else {
         let empty_st = v.style(ui.Style { bg: .Some(t.surface) })
@@ -464,71 +857,110 @@ pub fn draw_agent_split(
         return
     }
     let sess = ed.acp_sessions[si].clone()
-    let r = t.radius
-    let cw = if m.cell_w > 4.0 { m.cell_w } else { 8.0 }
-    let text_cols = if pane_w > 44.0 { ((pane_w - 44.0) / (cw * 0.92)).to_u64() } else { 28u64 }
+    let (est_content_h, est_view_h) = acp_estimate_stream_layout(sess, pane_w, pane_h, pt)
+    let max_scroll_y = if est_content_h > est_view_h { est_content_h - est_view_h } else { 0.0 }
+    let eff_scroll_y = if sess.auto_follow {
+        max_scroll_y
+    } else if sess.scroll_y < 0.0 {
+        0.0
+    } else if sess.scroll_y > max_scroll_y {
+        max_scroll_y
+    } else {
+        sess.scroll_y
+    }
+
+    let inner_w = if pane_w > 36.0 { pane_w - 28.0 } else { 100.0 }
+    let prose_pt = if pt > 11.0 { pt - 0.5 } else { 10.5 }
+    let code_pt = if pt > 12.0 { pt - 1.5 } else { 10.5 }
+    let small_pt = if pt > 12.5 { pt - 2.0 } else { 10.0 }
+    let prose_font = ui.Font.sized(prose_pt, FACE_CHROME)
+    let prose_bold_font = ui.Font.sized(prose_pt, FACE_CHROME_MED)
+    let head_font = ui.Font.sized(pt, FACE_CHROME_MED)
+    let code_font = ui.Font.sized(code_pt, FACE_CODE)
+    let small_code_font = ui.Font.sized(small_pt, FACE_CODE)
 
     let pane_st = v.style(ui.Style { bg: .Some(t.surface), clip_children: true })
-    let head_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(12.0, 0.0) })
+    let head_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(14.0, 0.0) })
     let sep_st = v.style(ui.Style { bg: .Some(t.line) })
     let acc_sep_st = v.style(ui.Style { bg: .Some(t.accent) })
-    let fg_code = v.style(ui.Style { color: .Some(t.fg), font: ui.Font.sized(pt - 2.0, FACE_CODE) })
-    let fg_prose = v.style(ui.Style { color: .Some(t.fg), font: ui.Font.sized(pt - 1.5, FACE_CHROME) })
-    let muted_code = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(pt - 2.0, FACE_CODE) })
-    let faint_code = v.style(ui.Style { color: .Some(t.faint), font: ui.Font.sized(pt - 2.5, FACE_CODE) })
-    let acc_code = v.style(ui.Style { color: .Some(t.accent), font: ui.Font.sized(pt - 2.5, FACE_CODE) })
-    let add_code = v.style(ui.Style { color: .Some(t.git_add), font: ui.Font.sized(pt - 2.5, FACE_CODE) })
-    let mod_code = v.style(ui.Style { color: .Some(t.git_mod), font: ui.Font.sized(pt - 2.5, FACE_CODE) })
-    let del_code = v.style(ui.Style { color: .Some(t.git_del), font: ui.Font.sized(pt - 2.5, FACE_CODE) })
-    let dng_code = v.style(ui.Style { color: .Some(t.danger), font: ui.Font.sized(pt - 2.5, FACE_CODE) })
-    let hdr_btn = v.style(ui.Style { hover_bg: .Some(t.raised), radius: r, pad: ui.Insets.xy(6.0, 2.0) })
+    let clip_st = v.style(ui.Style { clip_children: true })
+
+    let hdr_fg_st = v.style(ui.Style {
+        color: .Some(if is_active { t.fg } else { t.muted }),
+        font: ui.Font.sized(pt - 0.5, FACE_CHROME_MED),
+    })
+    let fg_code = v.style(ui.Style { color: .Some(t.fg), font: code_font })
+    let fg_prose = v.style(ui.Style { color: .Some(t.fg), font: prose_font })
+    let fg_bold = v.style(ui.Style { color: .Some(t.fg), font: prose_bold_font })
+    let fg_h = v.style(ui.Style { color: .Some(t.fg), font: head_font })
+    let muted_prose = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(pt - 1.0, FACE_CHROME) })
+    let muted_code = v.style(ui.Style { color: .Some(t.muted), font: code_font })
+    let faint_prose = v.style(ui.Style { color: .Some(t.faint), font: ui.Font.sized(pt - 1.5, FACE_CHROME) })
+    let faint_code = v.style(ui.Style { color: .Some(t.faint), font: small_code_font })
+    let acc_code = v.style(ui.Style { color: .Some(t.accent), font: small_code_font })
+    let add_code = v.style(ui.Style { color: .Some(t.git_add), font: small_code_font })
+    let mod_code = v.style(ui.Style { color: .Some(t.git_mod), font: small_code_font })
+    let del_code = v.style(ui.Style { color: .Some(t.git_del), font: small_code_font })
+    let dng_code = v.style(ui.Style { color: .Some(t.danger), font: small_code_font })
+    let dng_prose = v.style(ui.Style { color: .Some(t.danger), font: ui.Font.sized(pt - 1.5, FACE_CHROME) })
+    let syn_code_st = v.style(ui.Style { color: .Some(t.syn_code), font: ui.Font.sized(code_pt, FACE_CODE) })
+    let code_pill_st = v.style(ui.Style {
+        bg: .Some(t.raised),
+        radius: 3.0,
+        pad: ui.Insets.xy(4.0, 0.5),
+    })
+    let icon_btn = v.style(ui.Style { hover_bg: .Some(t.raised), radius: r })
+    let hdr_btn = v.style(ui.Style { hover_bg: .Some(t.raised), radius: r, pad: ui.Insets.xy(4.0, 2.0) })
 
     let (dot_color, status_text, status_st) = match sess.status {
         .Connecting => (t.git_mod, "connecting", mod_code)
-        .Idle => (t.git_add, "idle", faint_code)
+        .Idle => (t.git_add, "ready", faint_code)
         .Running => (t.accent, "running", acc_code)
-        .WaitingPermission => (t.git_mod, "needs approval", mod_code)
+        .WaitingPermission => (t.git_mod, "approval", mod_code)
         .Error { .. } => (t.danger, "error", dng_code)
         .Closed => (t.faint, "closed", faint_code)
     }
     let dot_st = v.style(ui.Style { bg: .Some(dot_color), radius: 3.0 })
 
     v.col_ix(split_idx, ui.Box { w: .Fixed { pt: pane_w }, h: .Fill, style: pane_st }) { mut v =>
-        // 1. Header
-        v.row("ag_head", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, justify: .SpaceBetween, style: head_st }) { mut v =>
-            v.row("ag_hl", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+        // 1. Header (38pt matching Settings pane, crisp SVG + / × icons, proper · separator)
+        v.row("ag_head", ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0, style: head_st }) { mut v =>
+            v.row("ag_hl", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 7.0, style: clip_st }) { mut v =>
                 v.rect("ag_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
-                let agent_lbl = if !sess.agent_id.is_empty() { "ACP · ${sess.agent_id}" } else { "ACP" }
-                v.text("ag_nm", agent_lbl, fg_code)
+                let aid = if !sess.agent_id.is_empty() { sess.agent_id.clone() } else { "acp" }
+                v.text("ag_nm", "ACP · ${aid}", hdr_fg_st)
+                v.text("ag_mid", "·", faint_code)
                 v.text("ag_st", status_text, status_st)
             }
             v.row("ag_hr", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 4.0 }) { mut v =>
-                v.row("ag_new", ui.Box { w: .Hug, h: .Hug, align: .Center, style: hdr_btn }) { mut v =>
+                v.row("ag_new", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: icon_btn }) { mut v =>
                     v.on_click(Msg.AgentNewSession { session_id })
-                    v.text("ag_nt", "+ new", muted_code)
+                    if !ed.icons.plus.is_none() {
+                        v.image("ag_ni", ui.Size { w: 13.0, h: 13.0 }, ed.icons.plus)
+                    }
                 }
-                v.row("ag_cls", ui.Box { w: .Hug, h: .Hug, align: .Center, style: hdr_btn }) { mut v =>
+                v.row("ag_cls", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: icon_btn }) { mut v =>
                     v.on_click(Msg.AgentClose { session_id })
-                    v.text("ag_ct", "x", muted_code)
+                    if !ed.icons.close.is_none() {
+                        v.image("ag_ci", ui.Size { w: 13.0, h: 13.0 }, ed.icons.close)
+                    }
                 }
             }
         }
         v.rect("ag_hsep", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
 
-        // 2. Scrollable Conversation Stream
+        // 2. Scrollable Conversation Stream (pixel-accurate clipping via v.list!)
         let user_box_st = v.style(ui.Style {
             bg: .Some(t.raised),
-            border: .Some(t.line),
-            border_w: 1.0,
             radius: r,
-            pad: ui.Insets.xy(9.0, 7.0),
+            pad: ui.Insets.xy(11.0, 8.0),
         })
         let ref_tag_st = v.style(ui.Style {
             bg: .Some(t.bg),
             border: .Some(t.line),
             border_w: 1.0,
             radius: 3.0,
-            pad: ui.Insets.xy(5.0, 1.0),
+            pad: ui.Insets.xy(6.0, 2.0),
         })
         let tool_box_st = v.style(ui.Style {
             bg: .Some(t.bg),
@@ -546,206 +978,251 @@ pub fn draw_agent_split(
         })
         let tool_body_st = v.style(ui.Style {
             bg: .Some(t.bg),
-            pad: ui.Insets.xy(8.0, 5.0),
-        })
-        let code_box_st = v.style(ui.Style {
-            bg: .Some(t.bg),
-            border: .Some(t.line),
-            border_w: 1.0,
-            radius: r,
             pad: ui.Insets.xy(8.0, 6.0),
+            clip_children: true,
         })
-        let diff_add_row = v.style(ui.Style { bg: .Some(t.diff_add_bg), pad: ui.Insets.xy(4.0, 1.0) })
-        let diff_del_row = v.style(ui.Style { bg: .Some(t.diff_del_bg), pad: ui.Insets.xy(4.0, 1.0) })
-        let stream_st = v.style(ui.Style { clip_children: true, pad: ui.Insets.xy(10.0, 9.0) })
+        let diff_add_row = v.style(ui.Style { bg: .Some(t.diff_add_bg), pad: ui.Insets.xy(6.0, 1.5), clip_children: true })
+        let diff_del_row = v.style(ui.Style { bg: .Some(t.diff_del_bg), pad: ui.Insets.xy(6.0, 1.5), clip_children: true })
+        let diff_txt_st = v.style(ui.Style { color: .Some(t.fg), font: small_code_font })
 
-        v.col("ag_stream", ui.Box { h: .Fill, gap: 7.0, style: stream_st }) { mut v =>
-            if sess.items.is_empty() {
-                let welcome = match sess.status {
-                    .Connecting => "Starting ${sess.agent_cmd_preview}..."
-                    .Error { message } => message
-                    _ => "Ask ${sess.agent_name} to read, edit, or run commands. Type @file to reference files."
-                }
-                let lines = acp_wrap_simple(welcome, text_cols)
-                for wi in 0u64..lines.len() {
-                    v.text("ag_w_${wi}", lines[wi], if sess.status is AcpSessionStatus.Error { .. } { dng_code } else { muted_code })
-                }
-            } else {
-                let total_items = sess.items.len()
-                let max_vis_items: u64 = 12u64
-                let start_idx = if sess.auto_follow {
-                    if total_items > max_vis_items { total_items - max_vis_items } else { 0u64 }
+        v.list("ag_stream", ui.Box { h: .Fill, style: clip_st }, ui.ListAt {
+            first: 0u64,
+            end: 1u64,
+            anchor: 0u64,
+            top: 0.0 - eff_scroll_y,
+            sticky: .None,
+            count: 1u64,
+        }) { mut v =>
+            v.col("ag_items", ui.Box {
+                w: .Fixed { pt: pane_w },
+                h: .Hug,
+                gap: 10.0,
+                pad: ui.Insets.xy(14.0, 12.0),
+            }) { mut v =>
+                if sess.items.is_empty() {
+                    let ag_title = if !sess.agent_name.is_empty() { sess.agent_name.clone() } else { "ACP Agent" }
+                    v.col("ag_empty", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { left: 2.0, top: 18.0, right: 2.0, bottom: 8.0 } }) { mut v =>
+                        v.text("ag_et", ag_title, fg_h)
+                        let sub = match sess.status {
+                            .Connecting => "Starting ${sess.agent_cmd_preview}…"
+                            .Error { message } => message
+                            _ => "Ask anything, @file to reference, or / for commands."
+                        }
+                        let sub_lines = wrap_text_width_view(mut v, sub, prose_font, inner_w)
+                        let sub_st = if sess.status is AcpSessionStatus.Error { .. } { dng_prose } else { muted_prose }
+                        for wi in 0u64..sub_lines.len() {
+                            v.text("ag_w_${wi}", sub_lines[wi], sub_st)
+                        }
+                    }
                 } else {
-                    if sess.scroll_items < total_items { sess.scroll_items } else { 0u64 }
-                }
-                let end_idx = if start_idx + max_vis_items < total_items { start_idx + max_vis_items } else { total_items }
-                for idx in start_idx..end_idx {
-                    let is_sel = is_active && !sess.composer_focused && idx == sess.selected_item
-                    match sess.items[idx].clone() {
-                        .UserMsg { text, refs } => {
-                            v.col_ix(idx, ui.Box { h: .Hug, gap: 4.0, style: user_box_st }) { mut v =>
-                                if !refs.is_empty() {
-                                    v.row("ur_row", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
-                                        let rmax = if refs.len() > 3u64 { 3u64 } else { refs.len() }
-                                        for ri in 0u64..rmax {
-                                            v.row_ix(ri, ui.Box { w: .Hug, h: .Hug, style: ref_tag_st }) { mut v =>
-                                                v.text("urt", acp_truncate_str(refs[ri], 32u64), muted_code)
+                    for idx in 0u64..sess.items.len() {
+                        let is_sel = is_active && !sess.composer_focused && idx == sess.selected_item
+                        match sess.items[idx].clone() {
+                            .UserMsg { text, refs } => {
+                                v.col_ix(idx, ui.Box { h: .Hug, gap: 5.0, style: user_box_st }) { mut v =>
+                                    if !refs.is_empty() {
+                                        v.row("ur_row", ui.Box { h: .Hug, gap: 5.0, style: clip_st }) { mut v =>
+                                            let rmax = if refs.len() > 3u64 { 3u64 } else { refs.len() }
+                                            for ri in 0u64..rmax {
+                                                v.row_ix(ri, ui.Box { w: .Hug, h: .Hug, style: ref_tag_st }) { mut v =>
+                                                    v.text("urt", fit_text_ellipsis_view(mut v, refs[ri], small_code_font, inner_w - 32.0), muted_code)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let lines = wrap_text_width_view(mut v, text, prose_font, inner_w - 22.0)
+                                    let lmax = if lines.len() > 14u64 { 14u64 } else { lines.len() }
+                                    for li in 0u64..lmax {
+                                        v.text("um_${li}", lines[li], fg_prose)
+                                    }
+                                }
+                            }
+                            .Thought { text, expanded, elapsed_ms, .. } => {
+                                let hdr = "Thought · ${acp_format_elapsed(elapsed_ms)}"
+                                v.col_ix(idx, ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+                                    v.row("th_h", ui.Box { h: .Hug, align: .Center, gap: 6.0, style: hdr_btn }) { mut v =>
+                                        v.on_click(Msg.AgentToggleItem { session_id, idx })
+                                        let chv = if expanded { ed.icons.chev_down_dim } else { ed.icons.chev_right_dim }
+                                        if !chv.is_none() {
+                                            v.image("th_c", ui.Size { w: 11.0, h: 11.0 }, chv)
+                                        }
+                                        v.text("th_t", hdr, if is_sel { acc_code } else { faint_prose })
+                                    }
+                                    if expanded {
+                                        let lines = wrap_text_width_view(mut v, text, ui.Font.sized(pt - 1.5, FACE_CHROME), inner_w - 20.0)
+                                        let lmax = if lines.len() > 16u64 { 16u64 } else { lines.len() }
+                                        v.col("th_b", ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets { left: 17.0, top: 2.0, right: 4.0, bottom: 2.0 } }) { mut v =>
+                                            for li in 0u64..lmax {
+                                                v.text("thl_${li}", lines[li], muted_prose)
                                             }
                                         }
                                     }
                                 }
-                                let lines = acp_wrap_simple(text, text_cols)
-                                let lmax = if lines.len() > 8u64 { 8u64 } else { lines.len() }
-                                for li in 0u64..lmax {
-                                    v.text("um_${li}", lines[li], fg_prose)
-                                }
                             }
-                        }
-                        .Thought { text, expanded, elapsed_ms, .. } => {
-                            let caret = if expanded { "v" } else { ">" }
-                            let hdr = "${caret} Thought · ${acp_format_elapsed(elapsed_ms)}"
-                            v.col_ix(idx, ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
-                                v.row("th_h", ui.Box { h: .Hug, align: .Center, style: hdr_btn }) { mut v =>
-                                    v.on_click(Msg.AgentToggleItem { session_id, idx })
-                                    v.text("th_t", hdr, if is_sel { acc_code } else { faint_code })
-                                }
-                                if expanded {
-                                    let lines = acp_wrap_simple(text, text_cols)
-                                    let lmax = if lines.len() > 10u64 { 10u64 } else { lines.len() }
-                                    v.col("th_b", ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets { left: 10.0, top: 2.0, right: 4.0, bottom: 2.0 } }) { mut v =>
-                                        for li in 0u64..lmax {
-                                            v.text("thl_${li}", lines[li], muted_code)
+                            .AssistantMsg { text } => {
+                                v.col_ix(idx, ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+                                    let raw_lines = split_inline_lines(text)
+                                    let in_code = false
+                                    let code_lang = ""
+                                    let code_buf: Vec<str> = []
+                                    for li in 0u64..raw_lines.len() {
+                                        let rl = raw_lines[li].clone()
+                                        let trimmed = rl.trim()
+                                        if trimmed.starts_with("```") {
+                                            if in_code {
+                                                in_code = false
+                                                if !code_buf.is_empty() {
+                                                    let cb = std.mem.replace(mut code_buf, [])
+                                                    let lg = std.mem.replace(mut code_lang, "")
+                                                    draw_highlighted_code_block("acb_${li}", lg, cb.view_of(), t, code_pt, inner_w, mut v)
+                                                }
+                                            } else {
+                                                in_code = true
+                                                code_lang = if trimmed.len() > 3u64 {
+                                                    let s = ""
+                                                    s.push(trimmed[3u64..trimmed.len()])
+                                                    s.trim()
+                                                } else {
+                                                    ""
+                                                }
+                                            }
+                                            continue
                                         }
-                                    }
-                                }
-                            }
-                        }
-                        .AssistantMsg { text } => {
-                            v.col_ix(idx, ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
-                                let raw_lines = split_inline_lines(text)
-                                let in_code = false
-                                let code_buf: Vec<str> = []
-                                let rendered = 0u64
-                                for li in 0u64..raw_lines.len() {
-                                    if rendered >= 24u64 { break }
-                                    let rl = raw_lines[li].clone()
-                                    if rl.trim().starts_with("```") {
                                         if in_code {
-                                            in_code = false
-                                            if !code_buf.is_empty() {
-                                                let cb = std.mem.replace(mut code_buf, [])
-                                                v.col("acb_${li}", ui.Box { h: .Hug, gap: 1.0, style: code_box_st }) { mut v =>
-                                                    let cmax = if cb.len() > 8u64 { 8u64 } else { cb.len() }
-                                                    for ci in 0u64..cmax {
-                                                        v.text("acl_${ci}", acp_truncate_str(cb[ci], text_cols), fg_code)
+                                            code_buf.push(rl)
+                                        } else if trimmed.is_empty() {
+                                            v.rect("asp_${li}", ui.Box { h: .Fixed { pt: 4.0 } })
+                                        } else if trimmed.starts_with("### ") || trimmed.starts_with("## ") || trimmed.starts_with("# ") {
+                                            let htext = if trimmed.starts_with("### ") {
+                                                let s = ""; s.push(trimmed[4u64..trimmed.len()]); s
+                                            } else if trimmed.starts_with("## ") {
+                                                let s = ""; s.push(trimmed[3u64..trimmed.len()]); s
+                                            } else {
+                                                let s = ""; s.push(trimmed[2u64..trimmed.len()]); s
+                                            }
+                                            let wrapped = wrap_text_width_view(mut v, htext, head_font, inner_w)
+                                            for wi in 0u64..wrapped.len() {
+                                                v.text("ah_${li}_${wi}", wrapped[wi], fg_h)
+                                            }
+                                        } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+                                            let btext = ""
+                                            btext.push(trimmed[2u64..trimmed.len()])
+                                            let wrapped = wrap_text_width_view(mut v, btext, prose_font, inner_w - 16.0)
+                                            for wi in 0u64..wrapped.len() {
+                                                v.row("ab_${li}_${wi}", ui.Box { h: .Hug, align: .Center, gap: 7.0, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                                                    if wi == 0u64 {
+                                                        v.text("abd", "•", faint_prose)
+                                                    } else {
+                                                        v.rect("absp", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 1.0 } })
                                                     }
+                                                    draw_styled_prose_line("abt_${li}_${wi}", wrapped[wi], fg_prose, fg_bold, syn_code_st, code_pill_st, mut v)
                                                 }
                                             }
                                         } else {
-                                            in_code = true
+                                            let line_budget = if rl.contains("`") {
+                                                if inner_w > 48.0 { inner_w - 44.0 } else { inner_w }
+                                            } else {
+                                                inner_w
+                                            }
+                                            let wrapped = wrap_text_width_view(mut v, rl, prose_font, line_budget)
+                                            for wi in 0u64..wrapped.len() {
+                                                draw_styled_prose_line("am_${li}_${wi}", wrapped[wi], fg_prose, fg_bold, syn_code_st, code_pill_st, mut v)
+                                            }
                                         }
-                                        continue
                                     }
-                                    if in_code {
-                                        code_buf.push(rl)
-                                    } else if rl.trim().is_empty() {
-                                        v.rect("asp_${li}", ui.Box { h: .Fixed { pt: 4.0 } })
-                                    } else {
-                                        let wrapped = acp_wrap_simple(rl, text_cols)
-                                        for wi in 0u64..wrapped.len() {
-                                            if rendered >= 24u64 { break }
-                                            v.text("am_${li}_${wi}", wrapped[wi], fg_prose)
-                                            rendered += 1u64
-                                        }
+                                    if in_code && !code_buf.is_empty() {
+                                        let cb = code_buf.clone()
+                                        draw_highlighted_code_block("acb_tail", code_lang, cb.view_of(), t, code_pt, inner_w, mut v)
                                     }
                                 }
-                                if in_code && !code_buf.is_empty() {
-                                    let cb = code_buf.clone()
-                                    v.col("acb_tail", ui.Box { h: .Hug, gap: 1.0, style: code_box_st }) { mut v =>
-                                        let cmax = if cb.len() > 8u64 { 8u64 } else { cb.len() }
-                                        for ci in 0u64..cmax {
-                                            v.text("act_${ci}", acp_truncate_str(cb[ci], text_cols), fg_code)
+                            }
+                            .ToolCall { title, kind, status, expanded, content_text, diffs, terminal_tail, added_lines, deleted_lines, .. } => {
+                                let kind_lbl = acp_tool_kind_label(kind)
+                                let has_counts = added_lines > 0u64 || deleted_lines > 0u64
+                                let badge_w: f32 = if has_counts {
+                                    v.measure_text("+${added_lines} -${deleted_lines}", small_code_font) + 18.0
+                                } else {
+                                    v.measure_text("running", small_code_font) + 14.0
+                                }
+                                let kind_w = v.measure_text(kind_lbl, small_code_font)
+                                let title_max_w = if inner_w > badge_w + kind_w + 46.0 {
+                                    inner_w - badge_w - kind_w - 46.0
+                                } else {
+                                    48.0
+                                }
+                                let title_disp = fit_text_ellipsis_view(mut v, title, code_font, title_max_w)
+                                let body_max_w = if inner_w > 28.0 { inner_w - 28.0 } else { 80.0 }
+                                v.col_ix(idx, ui.Box { h: .Hug, style: if is_sel { tool_sel_st } else { tool_box_st } }) { mut v =>
+                                    v.row("tc_h", ui.Box {
+                                        h: .Fixed { pt: 30.0 },
+                                        align: .Center,
+                                        justify: .SpaceBetween,
+                                        pad: ui.Insets.xy(9.0, 0.0),
+                                        gap: 8.0,
+                                    }) { mut v =>
+                                        v.on_click(Msg.AgentToggleItem { session_id, idx })
+                                        v.row("tc_hl", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0, style: clip_st }) { mut v =>
+                                            let chv = if expanded { ed.icons.chev_down_dim } else { ed.icons.chev_right_dim }
+                                            if !chv.is_none() {
+                                                v.image("tc_c", ui.Size { w: 10.0, h: 10.0 }, chv)
+                                            }
+                                            v.text("tc_k", kind_lbl, muted_code)
+                                            v.text("tc_t", title_disp, fg_code)
+                                        }
+                                        v.row("tc_hr", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                                            if has_counts {
+                                                v.text("tc_a", "+${added_lines}", add_code)
+                                                v.text("tc_d", "-${deleted_lines}", del_code)
+                                            } else {
+                                                match status {
+                                                    .Pending => v.text("tc_s", "pending", mod_code)
+                                                    .InProgress => v.text("tc_s", "running", acc_code)
+                                                    .Completed => v.text("tc_s", "done", faint_code)
+                                                    .Failed => v.text("tc_s", "failed", dng_code)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let has_body = !diffs.is_empty() || !terminal_tail.is_empty() || !content_text.is_empty()
+                                    if expanded && has_body {
+                                        v.rect("tc_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
+                                        v.col("tc_body", ui.Box { h: .Hug, gap: 2.0, style: tool_body_st }) { mut v =>
+                                            if !diffs.is_empty() {
+                                                let drows = acp_extract_tool_diff_preview(diffs.view_of())
+                                                for di in 0u64..drows.len() {
+                                                    let (is_add, dline) = drows[di].clone()
+                                                    let disp = fit_text_ellipsis_view(mut v, dline, small_code_font, body_max_w - 16.0)
+                                                    v.row("td_${di}", ui.Box { h: .Hug, align: .Center, gap: 6.0, style: if is_add { diff_add_row } else { diff_del_row } }) { mut v =>
+                                                        v.text("tds", if is_add { "+" } else { "-" }, if is_add { add_code } else { del_code })
+                                                        v.text("tdt", disp, diff_txt_st)
+                                                    }
+                                                }
+                                            } else if !terminal_tail.is_empty() {
+                                                let tl = split_inline_lines(terminal_tail)
+                                                let start_t = if tl.len() > 8u64 { tl.len() - 8u64 } else { 0u64 }
+                                                if start_t > 0u64 {
+                                                    v.text("tt_head", "… ${start_t} earlier lines", faint_code)
+                                                }
+                                                for ti in start_t..tl.len() {
+                                                    v.text("tt_${ti}", fit_text_ellipsis_view(mut v, tl[ti], small_code_font, body_max_w), muted_code)
+                                                }
+                                            } else if !content_text.is_empty() {
+                                                let cl = split_inline_lines(content_text)
+                                                let cm = if cl.len() > 6u64 { 6u64 } else { cl.len() }
+                                                for ci in 0u64..cm {
+                                                    v.text("tc_${ci}", fit_text_ellipsis_view(mut v, cl[ci], small_code_font, body_max_w), muted_code)
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        .ToolCall { title, kind, status, expanded, content_text, diffs, terminal_tail, added_lines, deleted_lines, .. } => {
-                            let kind_lbl = acp_tool_kind_label(kind)
-                            let title_disp = acp_truncate_str(title, if text_cols > 18u64 { text_cols - 18u64 } else { 18u64 })
-                            v.col_ix(idx, ui.Box { h: .Hug, style: if is_sel { tool_sel_st } else { tool_box_st } }) { mut v =>
-                                v.row("tc_h", ui.Box {
-                                    h: .Fixed { pt: 26.0 },
-                                    align: .Center,
-                                    justify: .SpaceBetween,
-                                    pad: ui.Insets.xy(8.0, 0.0),
-                                    gap: 6.0,
-                                }) { mut v =>
-                                    v.on_click(Msg.AgentToggleItem { session_id, idx })
-                                    v.row("tc_hl", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
-                                        v.text("tc_k", kind_lbl, muted_code)
-                                        v.text("tc_t", title_disp, fg_code)
+                            .SystemNote { text, is_error } => {
+                                let lines = wrap_text_width_view(mut v, text, prose_font, inner_w)
+                                v.col_ix(idx, ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                                    for li in 0u64..lines.len() {
+                                        v.text("sn_${li}", lines[li], if is_error { dng_prose } else { muted_prose })
                                     }
-                                    v.row("tc_hr", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 5.0 }) { mut v =>
-                                        if added_lines > 0u64 || deleted_lines > 0u64 {
-                                            v.text("tc_a", "+${added_lines}", add_code)
-                                            v.text("tc_d", "-${deleted_lines}", del_code)
-                                        } else {
-                                            match status {
-                                                .Pending => v.text("tc_s", "pending", mod_code)
-                                                .InProgress => v.text("tc_s", "running", acc_code)
-                                                .Completed => v.text("tc_s", "done", faint_code)
-                                                .Failed => v.text("tc_s", "failed", dng_code)
-                                            }
-                                        }
-                                    }
-                                }
-                                let has_body = !diffs.is_empty() || !terminal_tail.is_empty() || !content_text.is_empty()
-                                if expanded && has_body {
-                                    v.rect("tc_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
-                                    v.col("tc_body", ui.Box { h: .Hug, gap: 2.0, style: tool_body_st }) { mut v =>
-                                        if !diffs.is_empty() {
-                                            let d0 = diffs[0u64].clone()
-                                            let old_l = split_inline_lines(d0.old_text)
-                                            let new_l = split_inline_lines(d0.new_text)
-                                            let dm = if old_l.len() > 2u64 { 2u64 } else { old_l.len() }
-                                            for di in 0u64..dm {
-                                                if !old_l[di].is_empty() {
-                                                    v.row("td_${di}", ui.Box { h: .Hug, style: diff_del_row }) { mut v =>
-                                                        v.text("tdt", acp_truncate_str("- ${old_l[di]}", text_cols), del_code)
-                                                    }
-                                                }
-                                            }
-                                            let am = if new_l.len() > 3u64 { 3u64 } else { new_l.len() }
-                                            for ai in 0u64..am {
-                                                if !new_l[ai].is_empty() {
-                                                    v.row("ta_${ai}", ui.Box { h: .Hug, style: diff_add_row }) { mut v =>
-                                                        v.text("tat", acp_truncate_str("+ ${new_l[ai]}", text_cols), add_code)
-                                                    }
-                                                }
-                                            }
-                                        } else if !terminal_tail.is_empty() {
-                                            let tl = split_inline_lines(terminal_tail)
-                                            let tm = if tl.len() > 4u64 { 4u64 } else { tl.len() }
-                                            for ti in 0u64..tm {
-                                                v.text("tt_${ti}", acp_truncate_str(tl[ti], text_cols), muted_code)
-                                            }
-                                        } else if !content_text.is_empty() {
-                                            let cl = split_inline_lines(content_text)
-                                            let cm = if cl.len() > 3u64 { 3u64 } else { cl.len() }
-                                            for ci in 0u64..cm {
-                                                v.text("tc_${ci}", acp_truncate_str(cl[ci], text_cols), muted_code)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        .SystemNote { text, is_error } => {
-                            let lines = acp_wrap_simple(text, text_cols)
-                            v.col_ix(idx, ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
-                                for li in 0u64..lines.len() {
-                                    v.text("sn_${li}", lines[li], if is_error { dng_code } else { muted_code })
                                 }
                             }
                         }
@@ -755,27 +1232,26 @@ pub fn draw_agent_split(
         }
 
         // 3. Docked Strips (strictly hidden when empty!)
-        let dock_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(11.0, 7.0) })
-        let perm_bg_st = v.style(ui.Style {
-            bg: .Some(if t.is_light { t.raised } else { ui.Color.from_rgb(0x130d0eu32, 1.0) }),
-            pad: ui.Insets.xy(11.0, 8.0),
-        })
+        let dock_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(14.0, 9.0) })
+        let perm_bg_st = v.style(ui.Style { bg: .Some(t.raised), pad: ui.Insets.xy(14.0, 10.0) })
         let chip_prim = v.style(ui.Style {
             bg: .Some(t.bg),
             hover_bg: .Some(t.selection),
             border: .Some(t.accent),
             border_w: 1.0,
-            radius: 3.0,
-            pad: ui.Insets.xy(6.0, 2.0),
+            radius: r,
+            pad: ui.Insets.xy(8.0, 3.0),
         })
         let chip_norm = v.style(ui.Style {
             bg: .Some(t.bg),
             hover_bg: .Some(t.selection),
             border: .Some(t.line),
             border_w: 1.0,
-            radius: 3.0,
-            pad: ui.Insets.xy(6.0, 2.0),
+            radius: r,
+            pad: ui.Insets.xy(8.0, 3.0),
         })
+        let chip_lbl_fg = v.style(ui.Style { color: .Some(t.fg), font: ui.Font.sized(pt - 1.5, FACE_CHROME) })
+        let chip_lbl_dng = v.style(ui.Style { color: .Some(t.danger), font: ui.Font.sized(pt - 1.5, FACE_CHROME) })
 
         // 3a. Plan Checklist Strip
         if !sess.plan.is_empty() && sess.pending_perm.is_none() {
@@ -783,23 +1259,47 @@ pub fn draw_agent_split(
             for pi in 0u64..sess.plan.len() {
                 if sess.plan[pi].status == AcpPlanStatus.Completed { done_cnt += 1u64 }
             }
+            let cur_dot_st = v.style(ui.Style { bg: .Some(t.accent), radius: 3.0 })
+            let pend_dot_st = v.style(ui.Style { border: .Some(t.faint), border_w: 1.0, radius: 3.0 })
             v.rect("pl_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
-            v.col("pl_dock", ui.Box { h: .Hug, gap: 4.0, style: dock_st }) { mut v =>
+            v.col("pl_dock", ui.Box { h: .Hug, gap: 5.0, style: dock_st }) { mut v =>
                 v.row("pl_hdr", ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-                    v.text("pl_t", "Plan", fg_code)
-                    v.text("pl_c", "${done_cnt} / ${sess.plan.len()}", muted_code)
+                    v.text("pl_t", "Plan", fg_bold)
+                    v.text("pl_c", "${done_cnt}/${sess.plan.len()}", muted_code)
                 }
-                let pmax = if sess.plan.len() > 5u64 { 5u64 } else { sess.plan.len() }
+                let pmax = if sess.plan.len() > 6u64 { 6u64 } else { sess.plan.len() }
                 for pi in 0u64..pmax {
                     let pe = sess.plan[pi].clone()
-                    let (mark, m_st, txt_st) = match pe.status {
-                        .Completed => ("v", add_code, faint_code)
-                        .InProgress => ("*", acc_code, fg_code)
-                        .Pending => ("o", faint_code, muted_code)
+                    let txt_st = match pe.status {
+                        .Completed => faint_prose
+                        .InProgress => fg_prose
+                        .Pending => muted_prose
                     }
-                    v.row_ix(pi, ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
-                        v.text("pm", mark, m_st)
-                        v.text("pt", acp_truncate_str(pe.content, text_cols), txt_st)
+                    let plines = wrap_text_width_view(mut v, pe.content, prose_font, inner_w - 22.0)
+                    v.row_ix(pi, ui.Box { h: .Hug, align: .Start, gap: 8.0 }) { mut v =>
+                        v.row("pm_box", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center }) { mut v =>
+                            match pe.status {
+                                .Completed => {
+                                    if !ed.icons.check_add.is_none() {
+                                        v.image("pm_ck", ui.Size { w: 12.0, h: 12.0 }, ed.icons.check_add)
+                                    } else {
+                                        v.text("pm_ck", "✓", add_code)
+                                    }
+                                }
+                                .InProgress => {
+                                    v.rect("pm_ip", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: cur_dot_st })
+                                }
+                                .Pending => {
+                                    v.rect("pm_pd", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: pend_dot_st })
+                                }
+                            }
+                        }
+                        v.col("pt_col", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                            let lcap = if plines.len() > 2u64 { 2u64 } else { plines.len() }
+                            for li in 0u64..lcap {
+                                v.text("pt_${li}", plines[li], txt_st)
+                            }
+                        }
                     }
                 }
             }
@@ -811,40 +1311,51 @@ pub fn draw_agent_split(
                 bg: .Some(t.bg),
                 border: .Some(t.line),
                 border_w: 1.0,
-                radius: 3.0,
-                pad: ui.Insets.xy(8.0, 5.0),
+                radius: r,
+                pad: ui.Insets.xy(9.0, 6.0),
+                clip_children: true,
             })
+            let kind_lbl = acp_tool_kind_label(perm.kind)
+            let kind_w = v.measure_text(kind_lbl, small_code_font) + 12.0
+            let perm_title_w = if inner_w > kind_w + 16.0 { inner_w - kind_w - 16.0 } else { 100.0 }
             v.rect("perm_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: acc_sep_st })
-            v.col("perm_dock", ui.Box { h: .Hug, gap: 6.0, style: perm_bg_st }) { mut v =>
-                v.row("perm_h", ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-                    v.text("perm_t", acp_truncate_str("Approve ${perm.title}?", if text_cols > 12u64 { text_cols - 12u64 } else { 20u64 }), fg_code)
-                    v.text("perm_k", acp_tool_kind_label(perm.kind), acc_code)
+            v.col("perm_dock", ui.Box { h: .Hug, gap: 8.0, style: perm_bg_st }) { mut v =>
+                v.row("perm_h", ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.text("perm_t", fit_text_ellipsis_view(mut v, "Approve ${perm.title}?", prose_bold_font, perm_title_w), fg_bold)
+                    v.text("perm_k", kind_lbl, acc_code)
                 }
                 if !perm.detail.is_empty() {
-                    v.row("perm_cmd", ui.Box { h: .Hug, style: cmd_box_st }) { mut v =>
-                        v.text("perm_ct", acp_truncate_str(perm.detail, text_cols), fg_code)
+                    let det_lines = wrap_text_width_view(mut v, perm.detail, small_code_font, inner_w - 20.0)
+                    let dcap = if det_lines.len() > 3u64 { 3u64 } else { det_lines.len() }
+                    v.col("perm_cmd", ui.Box { h: .Hug, gap: 2.0, style: cmd_box_st }) { mut v =>
+                        for di in 0u64..dcap {
+                            v.text("perm_ct_${di}", det_lines[di], fg_code)
+                        }
                     }
                 }
-                v.row("perm_acts", ui.Box { h: .Hug, gap: 5.0 }) { mut v =>
-                    v.row("pa_0", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0, style: chip_prim }) { mut v =>
-                        v.on_click(Msg.AgentPermissionChoice { session_id, kind: 0u8 })
-                        v.text("pa0k", "a", acc_code)
-                        v.text("pa0l", "Allow once", fg_code)
+                let btn_lbl_font = ui.Font.sized(pt - 1.5, FACE_CHROME)
+                let one_row_need = v.measure_text("a Allow once", btn_lbl_font)
+                    + v.measure_text("A Always", btn_lbl_font)
+                    + v.measure_text("r Reject", btn_lbl_font)
+                    + v.measure_text("R Reject always", btn_lbl_font)
+                    + 96.0
+                if inner_w >= one_row_need {
+                    v.row("perm_acts", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                        draw_perm_button("pa_0", "a", "Allow once", session_id, 0u8, chip_prim, acc_code, chip_lbl_fg, mut v)
+                        draw_perm_button("pa_1", "A", "Always", session_id, 1u8, chip_norm, muted_code, chip_lbl_fg, mut v)
+                        draw_perm_button("pa_2", "r", "Reject", session_id, 2u8, chip_norm, muted_code, chip_lbl_dng, mut v)
+                        draw_perm_button("pa_3", "R", "Reject always", session_id, 3u8, chip_norm, muted_code, chip_lbl_dng, mut v)
                     }
-                    v.row("pa_1", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0, style: chip_norm }) { mut v =>
-                        v.on_click(Msg.AgentPermissionChoice { session_id, kind: 1u8 })
-                        v.text("pa1k", "A", muted_code)
-                        v.text("pa1l", "Always", fg_code)
-                    }
-                    v.row("pa_2", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0, style: chip_norm }) { mut v =>
-                        v.on_click(Msg.AgentPermissionChoice { session_id, kind: 2u8 })
-                        v.text("pa2k", "r", muted_code)
-                        v.text("pa2l", "Reject", dng_code)
-                    }
-                    v.row("pa_3", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0, style: chip_norm }) { mut v =>
-                        v.on_click(Msg.AgentPermissionChoice { session_id, kind: 3u8 })
-                        v.text("pa3k", "R", muted_code)
-                        v.text("pa3l", "Never", dng_code)
+                } else {
+                    v.col("perm_acts_2", ui.Box { h: .Hug, gap: 5.0 }) { mut v =>
+                        v.row("perm_a1", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                            draw_perm_button("pa_0", "a", "Allow once", session_id, 0u8, chip_prim, acc_code, chip_lbl_fg, mut v)
+                            draw_perm_button("pa_1", "A", "Always", session_id, 1u8, chip_norm, muted_code, chip_lbl_fg, mut v)
+                        }
+                        v.row("perm_a2", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                            draw_perm_button("pa_2", "r", "Reject", session_id, 2u8, chip_norm, muted_code, chip_lbl_dng, mut v)
+                            draw_perm_button("pa_3", "R", "Reject always", session_id, 3u8, chip_norm, muted_code, chip_lbl_dng, mut v)
+                        }
                     }
                 }
             }
@@ -858,11 +1369,11 @@ pub fn draw_agent_split(
                 tot_add += sess.edited_files[fi].added
                 tot_del += sess.edited_files[fi].deleted
             }
-            let file_row_st = v.style(ui.Style { hover_bg: .Some(t.raised), radius: 3.0, pad: ui.Insets.xy(6.0, 3.0) })
+            let file_row_st = v.style(ui.Style { hover_bg: .Some(t.raised), radius: r, pad: ui.Insets.xy(7.0, 4.0) })
             v.rect("ed_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
-            v.col("ed_dock", ui.Box { h: .Hug, gap: 5.0, style: dock_st }) { mut v =>
+            v.col("ed_dock", ui.Box { h: .Hug, gap: 6.0, style: dock_st }) { mut v =>
                 v.row("ed_hdr", ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-                    v.text("ed_t", "Edited files · ${sess.edited_files.len()}", fg_code)
+                    v.text("ed_t", "Edited files · ${sess.edited_files.len()}", fg_bold)
                     v.row("ed_tot", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
                         v.text("ed_ta", "+${tot_add}", add_code)
                         v.text("ed_td", "-${tot_del}", del_code)
@@ -871,73 +1382,87 @@ pub fn draw_agent_split(
                 let fmax = if sess.edited_files.len() > 5u64 { 5u64 } else { sess.edited_files.len() }
                 for fi in 0u64..fmax {
                     let ef = sess.edited_files[fi].clone()
-                    v.row_ix(fi, ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween, style: file_row_st }) { mut v =>
+                    let cnt_w = v.measure_text("+${ef.added} -${ef.deleted}", small_code_font) + 22.0
+                    let name_max_w = if inner_w > cnt_w + 16.0 { inner_w - cnt_w - 16.0 } else { 80.0 }
+                    v.row_ix(fi, ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0, style: file_row_st }) { mut v =>
                         v.on_click(Msg.AgentOpenEditedFile { session_id, file_idx: fi })
-                        v.text("ef_n", acp_truncate_str(ef.rel_path, if text_cols > 14u64 { text_cols - 14u64 } else { 18u64 }), fg_code)
-                        v.row("ef_c", ui.Box { w: .Hug, h: .Hug, gap: 5.0 }) { mut v =>
+                        v.text("ef_n", fit_text_ellipsis_view(mut v, ef.rel_path, code_font, name_max_w), fg_code)
+                        v.row("ef_c", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
                             v.text("ef_a", "+${ef.added}", add_code)
                             v.text("ef_d", "-${ef.deleted}", del_code)
                         }
                     }
                 }
-                v.row("ed_acts", ui.Box { h: .Hug, gap: 5.0 }) { mut v =>
-                    v.row("ea_k", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0, style: chip_prim }) { mut v =>
+                v.row("ed_acts", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                    v.row("ea_k", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0, style: chip_prim }) { mut v =>
                         v.on_click(Msg.AgentKeepAllEdits { session_id })
                         v.text("eakk", "K", acc_code)
-                        v.text("eakl", "Keep all", fg_code)
+                        v.text("eakl", "Keep all", chip_lbl_fg)
                     }
-                    v.row("ea_x", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0, style: chip_norm }) { mut v =>
+                    v.row("ea_x", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0, style: chip_norm }) { mut v =>
                         v.on_click(Msg.AgentRevertAllEdits { session_id })
                         v.text("eaxk", "X", muted_code)
-                        v.text("eaxl", "Revert all", dng_code)
+                        v.text("eaxl", "Revert all", chip_lbl_dng)
                     }
-                    v.row("ea_j", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0, style: chip_norm }) { mut v =>
-                        v.on_click(Msg.AgentJumpNextHunk)
-                        v.text("eajk", "]c", muted_code)
-                        v.text("eajl", "Next hunk", fg_code)
+                    if pane_w >= 310.0 {
+                        v.row("ea_j", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0, style: chip_norm }) { mut v =>
+                            v.on_click(Msg.AgentJumpNextHunk)
+                            v.text("eajk", "]c", muted_code)
+                            v.text("eajl", "Next hunk", chip_lbl_fg)
+                        }
                     }
                 }
             }
         }
 
-        // 4. Bottom Composer (+ @file / /command completion strip)
-        let comp_wrap_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(10.0, 8.0) })
+        // 4. Bottom Composer (+ @file / /command completion popup)
+        let comp_wrap_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(12.0, 10.0) })
+        let comp_focused = is_active && sess.composer_focused
         let comp_box_st = v.style(ui.Style {
             bg: .Some(t.surface),
-            border: .Some(if is_active && sess.composer_focused { t.accent } else { t.line }),
+            border: .Some(if comp_focused { t.accent } else { t.line }),
             border_w: 1.0,
             radius: r,
-            pad: ui.Insets.xy(8.0, 6.0),
+            pad: ui.Insets.xy(10.0, 8.0),
         })
-        let opt_btn_st = v.style(ui.Style { hover_bg: .Some(t.raised), radius: 3.0, pad: ui.Insets.xy(4.0, 2.0) })
+        let opt_btn_st = v.style(ui.Style { hover_bg: .Some(t.raised), radius: 3.0, pad: ui.Insets.xy(5.0, 2.0) })
         let is_running = sess.status == AcpSessionStatus.Running || sess.status == AcpSessionStatus.WaitingPermission
         let send_btn_st = v.style(ui.Style {
-            bg: .Some(if is_running { t.accent } else { t.bg }),
+            bg: .Some(if is_running { t.danger } else { t.bg }),
             hover_bg: .Some(if is_running { t.danger } else { t.selection }),
-            border: .Some(t.accent),
+            border: .Some(if is_running { t.danger } else { t.accent }),
             border_w: 1.0,
-            radius: 3.0,
-            pad: ui.Insets.xy(8.0, 2.0),
+            radius: r,
+            pad: ui.Insets.xy(9.0, 3.0),
         })
         let send_txt_st = v.style(ui.Style {
             color: .Some(if is_running { t.accent_fg } else { t.fg }),
-            font: ui.Font.sized(pt - 2.5, FACE_CODE),
+            font: ui.Font.sized(pt - 1.5, FACE_CHROME_MED),
         })
-        let pop_sel_st = v.style(ui.Style { bg: .Some(t.raised), radius: 2.0, pad: ui.Insets.xy(6.0, 3.0) })
-        let pop_norm_st = v.style(ui.Style { hover_bg: .Some(t.raised), radius: 2.0, pad: ui.Insets.xy(6.0, 3.0) })
+        let pop_box_st = v.style(ui.Style {
+            bg: .Some(t.surface),
+            border: .Some(t.line),
+            border_w: 1.0,
+            radius: r,
+            pad: ui.Insets.all(4.0),
+            clip_children: true,
+        })
+        let pop_sel_st = v.style(ui.Style { bg: .Some(t.raised), radius: 2.0, pad: ui.Insets.xy(7.0, 4.0) })
+        let pop_norm_st = v.style(ui.Style { hover_bg: .Some(t.raised), radius: 2.0, pad: ui.Insets.xy(7.0, 4.0) })
 
         v.rect("cp_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
-        v.col("cp_wrap", ui.Box { h: .Hug, gap: 6.0, style: comp_wrap_st }) { mut v =>
-            // @file mention popup
-            if is_active && sess.composer_focused {
+        v.col("cp_wrap", ui.Box { h: .Hug, gap: 7.0, style: comp_wrap_st }) { mut v =>
+            // @file or /slash completion popup cleanly bounded inside split
+            if comp_focused {
                 if acp_composer_active_mention(sess.composer_text) is .Some((_, mq)) {
                     let cands = acp_mention_candidates(ed, mq)
                     if !cands.is_empty() {
-                        v.col("cp_m_pop", ui.Box { h: .Hug, gap: 2.0, style: tool_box_st }) { mut v =>
+                        v.col("cp_m_pop", ui.Box { h: .Hug, gap: 2.0, style: pop_box_st }) { mut v =>
                             for ci in 0u64..cands.len() {
+                                let disp = fit_text_ellipsis_view(mut v, "@${cands[ci]}", code_font, inner_w - 22.0)
                                 v.row_ix(ci, ui.Box { h: .Hug, style: if ci == sess.mention_selected { pop_sel_st } else { pop_norm_st } }) { mut v =>
                                     v.on_click(Msg.AgentPickMention { session_id, idx: ci })
-                                    v.text("cpmt", "@${cands[ci]}", fg_code)
+                                    v.text("cpmt", disp, fg_code)
                                 }
                             }
                         }
@@ -945,12 +1470,15 @@ pub fn draw_agent_split(
                 } else if acp_composer_active_slash(sess.composer_text) is .Some(sq) {
                     let cands = acp_slash_candidates(sess, sq)
                     if !cands.is_empty() {
-                        v.col("cp_s_pop", ui.Box { h: .Hug, gap: 2.0, style: tool_box_st }) { mut v =>
+                        v.col("cp_s_pop", ui.Box { h: .Hug, gap: 2.0, style: pop_box_st }) { mut v =>
                             for ci in 0u64..cands.len() {
-                                v.row_ix(ci, ui.Box { h: .Hug, justify: .SpaceBetween, gap: 6.0, style: if ci == sess.slash_selected { pop_sel_st } else { pop_norm_st } }) { mut v =>
+                                let name_s = "/${cands[ci].name}"
+                                let nw = v.measure_text(name_s, small_code_font)
+                                let desc_w = if inner_w > nw + 38.0 { inner_w - nw - 38.0 } else { 40.0 }
+                                v.row_ix(ci, ui.Box { h: .Hug, justify: .SpaceBetween, gap: 8.0, style: if ci == sess.slash_selected { pop_sel_st } else { pop_norm_st } }) { mut v =>
                                     v.on_click(Msg.AgentPickSlash { session_id, idx: ci })
-                                    v.text("cpst", "/${cands[ci].name}", acc_code)
-                                    v.text("cpsd", acp_truncate_str(cands[ci].description, 24u64), faint_code)
+                                    v.text("cpst", name_s, acc_code)
+                                    v.text("cpsd", fit_text_ellipsis_view(mut v, cands[ci].description, small_code_font, desc_w), faint_code)
                                 }
                             }
                         }
@@ -958,68 +1486,94 @@ pub fn draw_agent_split(
                 }
             }
 
-            // Attached @file:L1-L2 refs
+            // Attached @file:L1-L2 refs with crisp SVG close icon
             if !sess.context_refs.is_empty() {
-                v.row("cp_refs", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+                v.row("cp_refs", ui.Box { h: .Hug, gap: 5.0, style: clip_st }) { mut v =>
                     let rmax = if sess.context_refs.len() > 3u64 { 3u64 } else { sess.context_refs.len() }
                     for ri in 0u64..rmax {
-                        v.row_ix(ri, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0, style: ref_tag_st }) { mut v =>
+                        v.row_ix(ri, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0, style: ref_tag_st }) { mut v =>
                             v.on_click(Msg.AgentRemoveContextRef { session_id, idx: ri })
-                            v.text("cprt", acp_truncate_str(sess.context_refs[ri], 28u64), muted_code)
-                            v.text("cprx", "x", faint_code)
+                            v.text("cprt", fit_text_ellipsis_view(mut v, sess.context_refs[ri], small_code_font, inner_w - 40.0), muted_code)
+                            if !ed.icons.close.is_none() {
+                                v.image("cprx", ui.Size { w: 10.0, h: 10.0 }, ed.icons.close)
+                            }
                         }
                     }
                 }
             }
 
-            v.col("cp_box", ui.Box { h: .Hug, gap: 6.0, style: comp_box_st }) { mut v =>
+            // Composer box with REAL 2px caret bar (zero literal `_`!)
+            let comp_text_w = if pane_w > 56.0 { pane_w - 52.0 } else { 80.0 }
+            v.col("cp_box", ui.Box { h: .Hug, gap: 8.0, style: comp_box_st }) { mut v =>
                 v.on_click(Msg.AgentFocusComposer { session_id })
                 if sess.composer_text.is_empty() {
                     let ph = if is_running {
-                        "Cancel turn with Ctrl+C..."
-                    } else if is_active && sess.composer_focused {
-                        "Ask follow-up, @file, or /command..._"
+                        "Ctrl+C to cancel turn…"
+                    } else if comp_focused {
+                        "Ask follow-up, @file, or /command…"
                     } else {
-                        "Press i to compose, j/k to browse..."
+                        "Press i to compose, j/k to browse…"
                     }
-                    v.text("cp_ph", ph, faint_code)
+                    let ph_disp = fit_text_ellipsis_view(mut v, ph, ui.Font.sized(pt - 1.5, FACE_CHROME), comp_text_w - 6.0)
+                    v.row("cp_ph_r", ui.Box { h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                        if comp_focused && !is_running {
+                            draw_text_caret(t, code_pt, "cp_caret", mut v)
+                        }
+                        v.text("cp_ph", ph_disp, faint_prose)
+                    }
                 } else {
-                    let disp = if is_active && sess.composer_focused {
-                        "${sess.composer_text}_"
-                    } else {
-                        sess.composer_text.clone()
-                    }
-                    let lines = acp_wrap_simple(disp, text_cols)
-                    let lmax = if lines.len() > 4u64 { 4u64 } else { lines.len() }
-                    for li in 0u64..lmax {
-                        v.text("cp_l_${li}", lines[li], fg_code)
+                    let lines = wrap_text_width_view(mut v, sess.composer_text, code_font, comp_text_w)
+                    let total_l = lines.len()
+                    let start_l = if total_l > 6u64 { total_l - 6u64 } else { 0u64 }
+                    v.col("cp_lines", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                        for li in start_l..total_l {
+                            if comp_focused && li + 1u64 == total_l {
+                                v.row("cp_l_${li}", ui.Box { h: .Hug, align: .Center, gap: 1.0 }) { mut v =>
+                                    if !lines[li].is_empty() {
+                                        v.text("cp_lt_${li}", lines[li], fg_code)
+                                    }
+                                    draw_text_caret(t, code_pt, "cp_caret", mut v)
+                                }
+                            } else {
+                                v.text("cp_l_${li}", lines[li], fg_code)
+                            }
+                        }
                     }
                 }
 
-                v.row("cp_bar", ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
-                    v.row("cp_opts", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                // Bottom toolbar (graceful truncation at narrow split widths)
+                let usage_str = match sess.usage {
+                    .Some(u) => if u.size > 0u64 { "${acp_humanize_count(u.used)}/${acp_humanize_count(u.size)}" } else { "" }
+                    .None => ""
+                }
+                let right_reserve: f32 = 64.0 + if !usage_str.is_empty() { v.measure_text(usage_str, small_code_font) + 12.0 } else { 0.0 }
+                let left_budget = if comp_text_w > right_reserve + 32.0 { comp_text_w - right_reserve } else { 40.0 }
+                v.row("cp_bar", ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.row("cp_opts", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0, style: clip_st }) { mut v =>
+                        let max_opts: u64 = if left_budget >= 210.0 { 2u64 } else { 1u64 }
+                        let per_opt_w = if max_opts == 2u64 { (left_budget - 12.0) * 0.5 } else { left_budget }
                         let shown = 0u64
                         for oi in 0u64..sess.config_options.len() {
-                            if shown >= 2u64 { break }
+                            if shown >= max_opts { break }
                             let opt = sess.config_options[oi].clone()
                             if opt.options.is_empty() { continue }
-                            let short_val = acp_truncate_str(acp_config_current_label(opt), 14u64)
+                            let val_lbl = acp_config_current_label(opt)
+                            let kw = v.measure_text(opt.name, small_code_font)
+                            let val_w = if per_opt_w > kw + 16.0 { per_opt_w - kw - 16.0 } else { 36.0 }
                             v.row_ix(oi, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0, style: opt_btn_st }) { mut v =>
                                 v.on_click(Msg.AgentCycleConfigOption { session_id, opt_idx: oi })
-                                v.text("cpok", opt.name, muted_code)
-                                v.text("cpov", short_val, fg_code)
+                                v.text("cpok", opt.name, faint_code)
+                                v.text("cpov", fit_text_ellipsis_view(mut v, val_lbl, small_code_font, val_w), fg_code)
                             }
                             shown += 1u64
                         }
                         if shown == 0u64 {
-                            v.text("cp_pm", "Perms ${acp_permission_mode_label(ed.config.acp_permission_mode)}", muted_code)
+                            v.text("cp_pm", "Perms · ${acp_permission_mode_label(ed.config.acp_permission_mode)}", faint_code)
                         }
                     }
-                    v.row("cp_r", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
-                        if sess.usage is .Some(u) {
-                            if u.size > 0u64 {
-                                v.text("cp_u", "${acp_humanize_count(u.used)}/${acp_humanize_count(u.size)}", faint_code)
-                            }
+                    v.row("cp_r", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        if !usage_str.is_empty() && pane_w >= 300.0 {
+                            v.text("cp_u", usage_str, faint_code)
                         }
                         v.row("cp_send", ui.Box { w: .Hug, h: .Hug, align: .Center, style: send_btn_st }) { mut v =>
                             v.on_click(Msg.AgentSendOrStop { session_id })
