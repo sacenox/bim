@@ -542,7 +542,7 @@ test "1gt, tree <leader>t, Ex edge cases, and transient UI cleanup across tab sw
         editor_switch_tab(mut ed, 0u64)
         assert(ed.focus == Focus.Editor)
 
-        ed.focus = .Config
+        editor_open_settings(mut ed, .None)
         ed.config_mode = .CaptureLeader
         editor_switch_tab(mut ed, 1u64)
         assert(ed.focus == Focus.Editor)

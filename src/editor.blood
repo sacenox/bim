@@ -34,6 +34,7 @@ pub struct Tab {
     pub splits: Vec<Split> = [],
     pub active_split: u64 = 0u64,
     pub cwd: Option<str> = .None,
+    pub prev_cwd: Option<str> = .None,
 }
 
 pub struct WrapCacheEntry {
@@ -247,18 +248,48 @@ priv fn editor_active_file_path(ed: Editor) -> Option<str> {
     }
 }
 
-priv fn editor_sync_tab_cwd(mut ed: Editor) needs { std.sys.Fs } {
-    let want_cwd = editor_tab_effective_cwd(ed, ed.active_tab)
-    if want_cwd != ed.cwd {
-        ed.cwd = want_cwd.clone()
-        ed.tree.root = want_cwd.clone()
-        ed.tree.expanded.clear()
+priv fn editor_apply_active_cwd(mut ed: Editor, canon: str, focus_tree: bool) needs { std.sys.Fs } {
+    let old_raw = std.sys.Fs.resolve(ed.cwd) catch { std.sys.IoError { .. } => ed.cwd.clone() }
+    let old_cwd = std.path.normalize(old_raw)
+    if canon != old_cwd {
+        ed.cwd = canon.clone()
+        ed.tree.root = canon.clone()
+        ed.tree.expanded = Set.new()
         ed.tree.selected = 0u64
         ed.tree.scroll = 0u64
-        ed.picker.files_cache = .Empty
+        ed.tree.git_status = Map.new()
+        ed.git_branch = .None
+        ed.git_cache = GitCache {}
         ed.picker.all_files.clear()
+        ed.picker.files_cache = .Empty
+        ed.picker.files_gen += 1u64
+        ed.picker.files_job = .Idle
+        ed.picker.grep_gen += 1u64
+        ed.picker.grep_job = .Idle
         tree_refresh(mut ed.tree)
         editor_request_git_refresh(mut ed, true)
+    } else {
+        if ed.tree.root != canon {
+            ed.tree.root = canon.clone()
+        }
+        tree_refresh(mut ed.tree)
+    }
+    if focus_tree {
+        ed.tree.visible = true
+        ed.focus = .Tree
+        ed.mode = .Normal
+        ed.cmdline = ""
+        editor_clear_cmd_comp(mut ed)
+        ed.pending = .None
+    }
+}
+
+priv fn editor_sync_tab_cwd(mut ed: Editor) needs { std.sys.Fs } {
+    let want_raw = editor_tab_effective_cwd(ed, ed.active_tab)
+    let want_canon_raw = std.sys.Fs.resolve(want_raw) catch { std.sys.IoError { .. } => want_raw.clone() }
+    let want_cwd = std.path.normalize(want_canon_raw)
+    if want_cwd != ed.cwd {
+        editor_apply_active_cwd(mut ed, want_cwd, false)
     }
     if ed.tree.visible {
         if editor_active_file_path(ed) is .Some(fp) {
@@ -267,26 +298,8 @@ priv fn editor_sync_tab_cwd(mut ed: Editor) needs { std.sys.Fs } {
     }
 }
 
-pub fn editor_set_tab_cwd(mut ed: Editor, raw_dir: str) needs { std.sys.Fs } {
-    if ed.active_tab >= ed.tabs.len() { return }
-    let trimmed = raw_dir.trim()
-    if trimmed.is_empty() {
-        ed.tabs[ed.active_tab].cwd = .None
-        editor_sync_tab_cwd(mut ed)
-        editor_set_status(mut ed, ed.cwd.clone(), false)
-        return
-    }
-    let resolved = editor_resolve_path(ed.cwd, trimmed)
-    let st_r = try std.sys.Fs.stat(resolved)
-    if st_r is .Ok(st) {
-        if st.kind == std.sys.FileKind.Dir {
-            ed.tabs[ed.active_tab].cwd = .Some(resolved.clone())
-            editor_sync_tab_cwd(mut ed)
-            editor_set_status(mut ed, resolved, false)
-            return
-        }
-    }
-    editor_set_status(mut ed, "Not a directory: ${trimmed}", true)
+pub fn editor_set_tab_cwd(mut ed: Editor, raw_dir: str) needs { std.sys.Env, std.sys.Fs } {
+    editor_tcd(mut ed, raw_dir)
 }
 
 priv fn editor_pause_inactive_videos(mut ed: Editor) {
@@ -302,6 +315,9 @@ priv fn editor_reset_transient_ui_for_tab_change(mut ed: Editor, keep_tree_focus
     ed.count_buf = 0u64
     ed.visual_return_insert = false
     ed.cmdline = ""
+    editor_clear_cmd_comp(mut ed)
+    ed.config_mode = .Browse
+    ed.acp_cfg_edit_buf = ""
     if ed.mode != Mode.Normal {
         ed.mode = .Normal
     }
@@ -314,10 +330,6 @@ priv fn editor_reset_transient_ui_for_tab_change(mut ed: Editor, keep_tree_focus
     }
     if ed.focus == Focus.Picker {
         editor_close_picker(mut ed)
-    } else if ed.focus == Focus.Config {
-        ed.focus = .Editor
-        ed.config_mode = .Browse
-        ed.acp_cfg_edit_buf = ""
     } else if !keep_tree_focus || ed.focus != Focus.Tree {
         ed.focus = .Editor
     }
@@ -657,6 +669,7 @@ priv fn tab_active_split_info(ed: Editor, tab_idx: u64) -> (str, Option<str>) {
             .Some(si) => ("ACP · ${ed.acp_sessions[si].agent_name}", .None)
             .None => ("ACP", .None)
         }
+        .Settings => ("Settings", .None)
     }
 }
 
@@ -777,6 +790,8 @@ pub fn editor_open_settings(mut ed: Editor, tab: Option<ConfigTab>) {
     ed.config_mode = .Browse
     ed.acp_cfg_edit_buf = ""
     ed.mode = .Normal
+    ed.cmdline = ""
+    editor_clear_cmd_comp(mut ed)
     ed.pending = .None
     ed.count_buf = 0u64
     ed.focus = .Editor
@@ -1195,38 +1210,14 @@ pub fn editor_change_cwd(mut ed: Editor, target_dir: str, focus_tree: bool) -> R
         ed.splits[ed.active_split].local_cwd = .None
         ed.splits[ed.active_split].prev_local_cwd = .None
     }
+    ed.base_cwd = canon.clone()
+    if ed.active_tab < ed.tabs.len() {
+        ed.tabs[ed.active_tab].cwd = .None
+    }
     if canon != old_cwd {
         ed.prev_cwd = .Some(old_cwd)
-        ed.cwd = canon.clone()
-        ed.tree.root = canon.clone()
-        ed.tree.expanded = Set.new()
-        ed.tree.selected = 0u64
-        ed.tree.scroll = 0u64
-        ed.tree.git_status = Map.new()
-        ed.git_branch = .None
-        ed.git_cache = GitCache {}
-        ed.picker.all_files.clear()
-        ed.picker.files_cache = .Empty
-        ed.picker.files_gen += 1u64
-        ed.picker.files_job = .Idle
-        ed.picker.grep_gen += 1u64
-        ed.picker.grep_job = .Idle
-        tree_refresh(mut ed.tree)
-        editor_request_git_refresh(mut ed, true)
-    } else {
-        if ed.tree.root != canon {
-            ed.tree.root = canon.clone()
-        }
-        tree_refresh(mut ed.tree)
     }
-    if focus_tree {
-        ed.tree.visible = true
-        ed.focus = .Tree
-        ed.mode = .Normal
-        ed.cmdline = ""
-        editor_clear_cmd_comp(mut ed)
-        ed.pending = .None
-    }
+    editor_apply_active_cwd(mut ed, canon, focus_tree)
     .Ok(canon)
 }
 
@@ -1266,9 +1257,33 @@ pub fn editor_cd(mut ed: Editor, raw_arg: str) needs { std.sys.Env, std.sys.Fs }
 }
 
 pub fn editor_tcd(mut ed: Editor, raw_arg: str) needs { std.sys.Env, std.sys.Fs } {
-    // Tab-scoped working directory hook: currently targets the active workspace root
-    // so tab-local semantics stay self-contained when multiple tabs are introduced.
-    editor_cd(mut ed, raw_arg)
+    if ed.active_tab >= ed.tabs.len() {
+        editor_cd(mut ed, raw_arg)
+        return
+    }
+    let prev_tab: Option<str> = match ed.tabs[ed.active_tab].prev_cwd.clone() {
+        .Some(p) => .Some(p)
+        .None => ed.prev_cwd.clone()
+    }
+    let target = match resolve_cd_target(editor_active_cwd(ed), prev_tab, raw_arg, "No previous tab directory") {
+        .Ok(c) => c
+        .Err(e) => {
+            editor_set_status(mut ed, e, true)
+            return
+        }
+    }
+    let old_raw = std.sys.Fs.resolve(ed.cwd) catch { std.sys.IoError { .. } => ed.cwd.clone() }
+    let old_cwd = std.path.normalize(old_raw)
+    if ed.active_split < ed.splits.len() {
+        ed.splits[ed.active_split].local_cwd = .None
+        ed.splits[ed.active_split].prev_local_cwd = .None
+    }
+    if target != old_cwd {
+        ed.tabs[ed.active_tab].prev_cwd = .Some(old_cwd)
+    }
+    ed.tabs[ed.active_tab].cwd = .Some(target.clone())
+    editor_apply_active_cwd(mut ed, target, false)
+    editor_set_status(mut ed, format_display_dir(target), false)
 }
 
 pub fn editor_lcd(mut ed: Editor, raw_arg: str) needs { std.sys.Env, std.sys.Fs } {
@@ -1712,7 +1727,11 @@ pub fn editor_close_split_or_buffer(mut ed: Editor, force: bool) needs { std.sys
             return
         }
         if ed.splits[ed.active_split].content == SplitContent.Settings {
-            editor_close_settings(mut ed)
+            if ed.splits.len() == 1u64 && ed.tabs.len() > 1u64 {
+                editor_close_tab(mut ed, ed.active_tab, force)
+            } else {
+                editor_close_settings(mut ed)
+            }
             return
         }
     }

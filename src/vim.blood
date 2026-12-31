@@ -998,6 +998,7 @@ priv fn parse_cmd_path_context(cmdline: str) -> Option<(str, str, bool)> {
     if base == "e" || base == "edit" || base == "vsp" || base == "vsplit"
         || base == "sp" || base == "split" || base == "w" || base == "W"
         || base == "wq" || base == "x"
+        || base == "tabnew" || base == "tabe" || base == "tabedit"
     {
         return .Some((cmd_prefix, arg_raw, false))
     }

@@ -1496,6 +1496,18 @@ priv fn draw_inline_prompt_card(
     }
 }
 
+priv fn right_align_num(n: u64, width: u64) -> str {
+    let s = "${n}"
+    if s.len() >= width { return s }
+    let pad = width - s.len()
+    let out = ""
+    for _ in 0u64..pad {
+        out.push(" ")
+    }
+    out.push(s)
+    out
+}
+
 priv fn draw_inline_hunk_review_overlay(
     ed: Editor,
     m: Metrics,

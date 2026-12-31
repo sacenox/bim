@@ -437,8 +437,8 @@ pub fn pointer_cursor_for(ed: Editor, m: Metrics, ms: MouseState) -> ui.PointerC
             } else if ed.mode == Mode.Command
                 && ed.cmd_comp.active
                 && ed.cmd_comp.items.len() > 1u64
-                && ms.y >= body_h + STATUSLINE_H
-                && ms.y < body_h + STATUSLINE_H + CMDCOMP_H
+                && ms.y >= st_top + STATUSLINE_H
+                && ms.y < st_top + STATUSLINE_H + CMDCOMP_H
             {
                 .Pointer
             } else {
@@ -1282,7 +1282,7 @@ pub fn mouse_wheel(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f3
         ed.picker.selected = next
         return changed
     }
-    if ed.focus == Focus.Config && ed.config_mode is ConfigMode.PickFont { .. } {
+    if editor_active_is_settings(ed) && ed.config_mode is ConfigMode.PickFont { .. } {
         if ed.font_picker.items.is_empty() { return false }
         let next_i = ed.font_picker.selected.to_i64() + list_delta
         let max_idx = ed.font_picker.items.len() - 1u64

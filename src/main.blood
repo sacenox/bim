@@ -1117,8 +1117,27 @@ pub fn main() -> u8 {
                             watcher_disabled_for_root = false
                         }
                     }
-                    if cwd_changed || app.ed.git_cache.repo is .Some(_) {
-                        editor_request_git_refresh(mut app.ed, cwd_changed)
+                    if cwd_changed {
+                        picker_files_gen.store(app.ed.picker.files_gen, std.sync.Ordering.Release)
+                        picker_grep_gen.store(app.ed.picker.grep_gen, std.sync.Ordering.Release)
+                        git_cache_recheck_repo(mut app.ed.git_cache)
+                        let _ = git_cache_sync_meta(mut app.ed.git_cache, app.ed.cwd)
+                        if app.ed.git_cache.repo is .None {
+                            app.ed.git_branch = .None
+                            app.ed.tree.git_status = Map.new()
+                            for bi in 0u64..app.ed.buffers.len() {
+                                app.ed.buffers[bi].git_marks = []
+                                app.ed.buffers[bi].git_counts = GitCounts {}
+                                app.ed.buffers[bi].git_diff_dirty = false
+                                app.ed.buffers[bi].git_diff_immediate = false
+                                let _ = git_in_flight.remove(app.ed.buffers[bi].id)
+                            }
+                            app.ed.git_refresh = .Idle
+                        } else {
+                            editor_request_git_refresh(mut app.ed, true)
+                        }
+                    } else if app.ed.git_cache.repo is .Some(_) {
+                        editor_request_git_refresh(mut app.ed, false)
                     }
                 }
 
