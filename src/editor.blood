@@ -717,6 +717,148 @@ pub fn editor_ensure_cursor_visible(mut ed: Editor) needs { std.sys.Fs } {
     )
 }
 
+priv fn append_wrap_rows_tail(
+    mut b: Buffer,
+    total_lines: u64,
+    want_rows: u64,
+    cols: u64,
+    soft_wrap: bool,
+    mut rows: Vec<VisualRow>,
+) needs { std.sys.Fs } {
+    if rows.is_empty() || rows.len() >= want_rows { return }
+    let last = rows[rows.len() - 1u64]
+    let need_more = want_rows - rows.len()
+    let next_line = if last.is_last { last.line + 1u64 } else { last.line }
+    if next_line >= total_lines { return }
+    let preload_end = if next_line + need_more + 4u64 < total_lines { next_line + need_more + 4u64 } else { total_lines - 1u64 }
+    buffer_ensure_lines(mut b, next_line, preload_end)
+    let tmp: Vec<VisualRow> = []
+    let scratch = std.bytes.Bytes.new()
+    let cur_l = next_line
+    while cur_l < total_lines && rows.len() < want_rows {
+        tmp.clear()
+        if buffer_line_bytes_cached(b, cur_l) is .Some(bytes) {
+            wrap_line_bytes_into(cur_l, bytes, cols, soft_wrap, mut tmp)
+        } else {
+            buffer_ensure_lines(mut b, cur_l, cur_l)
+            wrap_buffer_line_cached_into(b, cur_l, cols, soft_wrap, mut scratch, mut tmp)
+        }
+        let start_s = if !last.is_last && cur_l == last.line {
+            let s0 = 0u64
+            while s0 < tmp.len() && tmp[s0].start_col <= last.start_col {
+                s0 += 1u64
+            }
+            s0
+        } else {
+            0u64
+        }
+        let s = start_s
+        while s < tmp.len() && rows.len() < want_rows {
+            rows.push(tmp[s])
+            s += 1u64
+        }
+        cur_l += 1u64
+    }
+}
+
+priv fn try_slide_wrap_rows(
+    mut b: Buffer,
+    old_scroll: ScrollAnchor,
+    new_scroll: ScrollAnchor,
+    want_rows: u64,
+    cols: u64,
+    soft_wrap: bool,
+    mut rows: Vec<VisualRow>,
+) -> bool needs { std.sys.Fs } {
+    let old_n = rows.len()
+    if old_n == 0u64 { return false }
+    let total_lines = buffer_line_count(b)
+    if total_lines == 0u64 { return false }
+    if want_rows == 0u64 {
+        rows.clear()
+        return true
+    }
+
+    // Scroll down (or same position with larger want_rows): find new_scroll inside existing rows.
+    let sub = old_scroll.subrow
+    let match_idx: Option<u64> = .None
+    for i in 0u64..old_n {
+        let r = rows[i]
+        if i > 0u64 {
+            sub = if r.is_first { 0u64 } else { sub + 1u64 }
+        }
+        if r.line == new_scroll.line && sub == new_scroll.subrow {
+            match_idx = .Some(i)
+            break
+        }
+        if r.line > new_scroll.line { break }
+    }
+    if match_idx is .Some(shift) {
+        let keep = old_n - shift
+        if shift > 0u64 {
+            for i in 0u64..keep {
+                rows[i] = rows[i + shift]
+            }
+            rows.truncate(keep)
+        }
+        if rows.len() >= want_rows {
+            rows.truncate(want_rows)
+            return true
+        }
+        append_wrap_rows_tail(mut b, total_lines, want_rows, cols, soft_wrap, mut rows)
+        return true
+    }
+
+    // Scroll up by a small delta: wrap only newly exposed prefix rows strictly above old_scroll.
+    let is_scroll_up = new_scroll.line < old_scroll.line
+        || (new_scroll.line == old_scroll.line && new_scroll.subrow < old_scroll.subrow)
+    if is_scroll_up && (old_scroll.line - new_scroll.line) < want_rows {
+        let prefix: Vec<VisualRow> = Vec.with_capacity<VisualRow>(want_rows)
+        buffer_ensure_lines(mut b, new_scroll.line, old_scroll.line)
+        let tmp: Vec<VisualRow> = []
+        let scratch = std.bytes.Bytes.new()
+        let cur_l = new_scroll.line
+        while cur_l <= old_scroll.line && prefix.len() < want_rows {
+            tmp.clear()
+            if buffer_line_bytes_cached(b, cur_l) is .Some(bytes) {
+                wrap_line_bytes_into(cur_l, bytes, cols, soft_wrap, mut tmp)
+            } else {
+                buffer_ensure_lines(mut b, cur_l, cur_l)
+                wrap_buffer_line_cached_into(b, cur_l, cols, soft_wrap, mut scratch, mut tmp)
+            }
+            let s0 = if cur_l == new_scroll.line { new_scroll.subrow } else { 0u64 }
+            let s_end = if cur_l == old_scroll.line {
+                if old_scroll.subrow < tmp.len() { old_scroll.subrow } else { tmp.len() }
+            } else {
+                tmp.len()
+            }
+            let s = s0
+            while s < s_end && prefix.len() < want_rows {
+                prefix.push(tmp[s])
+                s += 1u64
+            }
+            cur_l += 1u64
+        }
+        let pref_n = prefix.len()
+        let take_old = if want_rows > pref_n {
+            let rem = want_rows - pref_n
+            if rem < old_n { rem } else { old_n }
+        } else {
+            0u64
+        }
+        for i in 0u64..take_old {
+            prefix.push(rows[i])
+        }
+        rows = prefix
+        if rows.len() < want_rows {
+            append_wrap_rows_tail(mut b, total_lines, want_rows, cols, soft_wrap, mut rows)
+        }
+        return true
+    }
+
+    false
+}
+
 pub fn editor_ensure_split_wrap(mut ed: Editor, split_idx: u64, min_rows: u64) -> Option<u64> needs { std.sys.Fs } {
     if split_idx >= ed.splits.len() { return .None }
     let SplitContent.Text { buffer_id } = ed.splits[split_idx].content else { return .None }
@@ -755,7 +897,31 @@ pub fn editor_ensure_split_wrap(mut ed: Editor, split_idx: u64, min_rows: u64) -
                 || ed.wrap_cache[ci].vis_rows < want_rows
                 || ed.wrap_cache[ci].soft_wrap != soft_wrap
             {
-                build_viewport_rows_into(mut ed.buffers[bi], scroll, want_rows, cols, soft_wrap, mut ed.wrap_cache[ci].rows)
+                let can_slide = ed.wrap_cache[ci].buffer_id == buffer_id
+                    && ed.wrap_cache[ci].revision == rev
+                    && ed.wrap_cache[ci].cols == cols
+                    && ed.wrap_cache[ci].soft_wrap == soft_wrap
+                let old_scroll = ed.wrap_cache[ci].scroll
+                let prev_rows = std.mem.replace(mut ed.wrap_cache[ci].rows, [])
+                let slid = if can_slide {
+                    try_slide_wrap_rows(
+                        mut ed.buffers[bi],
+                        old_scroll,
+                        scroll,
+                        want_rows,
+                        cols,
+                        soft_wrap,
+                        mut prev_rows,
+                    )
+                } else {
+                    false
+                }
+                if slid {
+                    ed.wrap_cache[ci].rows = move prev_rows
+                } else {
+                    ed.wrap_cache[ci].rows = move prev_rows
+                    build_viewport_rows_into(mut ed.buffers[bi], scroll, want_rows, cols, soft_wrap, mut ed.wrap_cache[ci].rows)
+                }
                 ed.wrap_cache[ci].buffer_id = buffer_id
                 ed.wrap_cache[ci].revision = rev
                 ed.wrap_cache[ci].scroll = scroll
@@ -891,6 +1057,8 @@ pub fn editor_ensure_search_matches(mut ed: Editor) {
     }
 }
 
+pub const HL_VIEWPORT_OVERSCAN: u64 = 32u64
+
 pub fn editor_ensure_highlights(mut ed: Editor) needs { std.sys.Fs } {
     if ed.hl_cache.len() > ed.splits.len() {
         let kept: Vec<HighlightCacheEntry> = []
@@ -931,9 +1099,20 @@ pub fn editor_ensure_highlights(mut ed: Editor) needs { std.sys.Fs } {
                 break
             }
         }
+        let pad_lo = if start_line > HL_VIEWPORT_OVERSCAN { start_line - HL_VIEWPORT_OVERSCAN } else { 0u64 }
+        let pad_hi = if end_line + HL_VIEWPORT_OVERSCAN < total { end_line + HL_VIEWPORT_OVERSCAN } else { total }
         match found_idx {
             .Some(ci) => {
-                highlight_viewport_into(mut ed.buffers[bi], mut ed.hl_cache[ci], start_line, end_line)
+                if ed.hl_cache[ci].buffer_id == buffer_id
+                    && ed.hl_cache[ci].filetype == ed.buffers[bi].filetype
+                    && ed.hl_cache[ci].revision == ed.buffers[bi].revision
+                    && ed.hl_cache[ci].window_start <= start_line
+                    && ed.hl_cache[ci].window_end >= end_line
+                {
+                    ed.hl_cache[ci].last_lexed_lines = 0u64
+                } else {
+                    highlight_viewport_into(mut ed.buffers[bi], mut ed.hl_cache[ci], pad_lo, pad_hi)
+                }
             }
             .None => {
                 let entry = HighlightCacheEntry {
@@ -941,7 +1120,7 @@ pub fn editor_ensure_highlights(mut ed: Editor) needs { std.sys.Fs } {
                     buffer_id,
                     filetype: ed.buffers[bi].filetype.clone(),
                 }
-                highlight_viewport_into(mut ed.buffers[bi], mut entry, start_line, end_line)
+                highlight_viewport_into(mut ed.buffers[bi], mut entry, pad_lo, pad_hi)
                 ed.hl_cache.push(entry)
             }
         }
@@ -1011,6 +1190,9 @@ pub fn editor_find_hl_cache_idx(ed: Editor, sid: SplitId) -> Option<u64> {
 pub fn editor_close_picker(mut ed: Editor) {
     ed.picker.grep_gen += 1u64
     ed.picker.grep_job = .Idle
+    if ed.picker.files_job != PickerJobState.Idle {
+        ed.picker.files_gen += 1u64
+    }
     ed.picker.files_job = .Idle
     ed.focus = .Editor
     ed.mode = .Normal
@@ -1056,6 +1238,9 @@ pub fn editor_open_picker(mut ed: Editor, kind: PickerKind, initial_query: str) 
         .OpenBuffers => {
             ed.picker.grep_gen += 1u64
             ed.picker.grep_job = .Idle
+            if ed.picker.files_job != PickerJobState.Idle {
+                ed.picker.files_gen += 1u64
+            }
             ed.picker.files_job = .Idle
             picker_update_buffers(mut ed.picker, ed.buffers.view_of(), ed.cwd)
             picker_append_previews(mut ed.picker, ed.buffers.view_of(), ed.splits.view_of(), ed.cwd)

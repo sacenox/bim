@@ -186,22 +186,153 @@ priv fn update_window_title(sh: ui.Window, ed: Editor) needs { ui.WindowHost } {
     let _ = sh.set_title("${fname} — bim")
 }
 
-priv fn open_workspace_watcher(cwd: str, respect_gitignore: bool) -> Option<watch.Watch> needs { std.sys.Fs } {
+pub const MAX_WORKSPACE_WATCH_DIRS: u64 = 4096u64
+pub const MAX_WATCH_PREFLIGHT_VISITED: u64 = 32768u64
+
+priv fn normalize_trim_slash(p: str) -> str {
+    let n = std.path.normalize(p)
+    if n.len() > 1u64 && n.ends_with("/") {
+        let out = ""
+        out.push(n[0u64..(n.len() - 1u64)])
+        out
+    } else {
+        n
+    }
+}
+
+pub fn is_unwatchable_workspace_root(cwd: str, home_opt: Option<str>) -> bool {
+    let norm = normalize_trim_slash(cwd)
+    if norm.is_empty()
+        || norm == "/"
+        || norm == "/home"
+        || norm == "/Users"
+        || norm == "/tmp"
+        || norm == "/var"
+        || norm == "/usr"
+        || norm == "/etc"
+        || norm == "/opt"
+        || norm == "/proc"
+        || norm == "/sys"
+        || norm == "/dev"
+    {
+        return true
+    }
+    if home_opt is .Some(raw_home) {
+        if !raw_home.is_empty() {
+            let home = normalize_trim_slash(raw_home)
+            if norm == home {
+                return true
+            }
+            if home.starts_with("${norm}/") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn dir_subtree_within_watch_budget(cwd: str, respect_gitignore: bool, max_dirs: u64) -> bool needs { std.sys.Fs } {
+    let opts = walk.Options.from_strs([cwd.clone()])
+    opts.hidden = true
+    opts.no_ignore = !respect_gitignore
+    opts.gitignore = if respect_gitignore { walk.GitIgnorePolicy.Always } else { walk.GitIgnorePolicy.Never }
+    opts.max_depth = .Some(32u64)
+    opts.enter_git = false
+    opts.excludes = [
+        walk.Glob.parse(".git"),
+        walk.Glob.parse("node_modules"),
+        walk.Glob.parse("target"),
+        walk.Glob.parse(".cache"),
+        walk.Glob.parse(".local"),
+        walk.Glob.parse(".blood"),
+        walk.Glob.parse(".cargo"),
+        walk.Glob.parse(".meh"),
+        walk.Glob.parse(".npm"),
+        walk.Glob.parse(".gradle"),
+        walk.Glob.parse(".venv"),
+        walk.Glob.parse("venv"),
+        walk.Glob.parse("__pycache__"),
+        walk.Glob.parse(".direnv"),
+    ]
+    let w = walk.Walk.new(move opts)
+    let dirs = 0u64
+    let visited = 0u64
+    loop {
+        let .Some(e) = w.next() else { break }
+        visited += 1u64
+        if e.kind == std.sys.FileKind.Dir {
+            dirs += 1u64
+            if dirs > max_dirs {
+                return false
+            }
+        }
+        if visited > MAX_WATCH_PREFLIGHT_VISITED {
+            return false
+        }
+    }
+    true
+}
+
+priv enum WatcherOpenOutcome {
+    Attached { pub wt: watch.Watch },
+    SkippedTooLarge,
+    Failed,
+}
+
+priv fn open_workspace_watcher_checked(
+    cwd: str,
+    respect_gitignore: bool,
+    home_opt: Option<str>,
+) -> WatcherOpenOutcome needs { std.sys.Fs } {
+    let resolved_cwd = std.sys.Fs.resolve(cwd) catch { std.sys.IoError { .. } => cwd.clone() }
+    let resolved_home: Option<str> = match home_opt {
+        .Some(h) => .Some(std.sys.Fs.resolve(h) catch { std.sys.IoError { .. } => h.clone() })
+        .None => .None
+    }
+    if is_unwatchable_workspace_root(cwd, home_opt) || is_unwatchable_workspace_root(resolved_cwd, resolved_home) {
+        return .SkippedTooLarge
+    }
+    if !dir_subtree_within_watch_budget(cwd, respect_gitignore, MAX_WORKSPACE_WATCH_DIRS) {
+        return .SkippedTooLarge
+    }
     let wcfg = watch.Config.new()
-    wcfg.ignore = [".git", "node_modules"]
+    wcfg.ignore = [
+        ".git",
+        "node_modules",
+        "target",
+        ".cache",
+        ".local",
+        ".blood",
+        ".cargo",
+        ".meh",
+        ".npm",
+        ".gradle",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".direnv",
+    ]
     wcfg.gitignore = respect_gitignore
     wcfg.coalesce_ms = 50u64
     let wt_opt: Option<watch.Watch> = try watch.Watch.open(move wcfg)
     match move wt_opt {
         .Some(wt) => {
             if wt.attach(cwd) is .Some(_) {
-                Option.Some(wt)
+                WatcherOpenOutcome.Attached { wt }
             } else {
                 wt.close()
-                Option.None
+                WatcherOpenOutcome.Failed
             }
         }
-        .None => Option.None
+        .None => WatcherOpenOutcome.Failed
+    }
+}
+
+pub fn open_workspace_watcher(cwd: str, respect_gitignore: bool) -> Option<watch.Watch> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME")
+    match open_workspace_watcher_checked(cwd, respect_gitignore, home) {
+        .Attached { wt } => Option.Some(wt)
+        .SkippedTooLarge | .Failed => Option.None
     }
 }
 
@@ -235,11 +366,46 @@ priv fn flush_clipboard_out(sh: ui.Window, mut ed: Editor) needs { ui.WindowHost
     }
 }
 
+priv fn saturating_add_i32(x: i32, y: i32) -> i32 {
+    let s: i64 = x.to_i64() + y.to_i64()
+    if s > 2147483647i64 {
+        2147483647i32
+    } else if s < -2147483648i64 {
+        -2147483648i32
+    } else {
+        s.to_i32()
+    }
+}
+
+priv fn same_scroll_dir(a: i32, b: i32) -> bool {
+    a == 0 || b == 0 || (a > 0) == (b > 0)
+}
+
 pub fn push_coalesced_host_event(mut pending: Vec<ui.engine.HostEvent>, ev: ui.engine.HostEvent) {
-    if ev.kind == ui.engine.EV_MOVE && !pending.is_empty() {
+    if !pending.is_empty() {
         let last = pending.len() - 1u64
-        if pending[last].kind == ui.engine.EV_MOVE {
+        if ev.kind == ui.engine.EV_MOVE && pending[last].kind == ui.engine.EV_MOVE {
             pending[last] = ev
+            return
+        }
+        if ev.kind == ui.engine.EV_RESIZE && pending[last].kind == ui.engine.EV_RESIZE && pending[last].mods == ev.mods {
+            pending[last] = ev
+            return
+        }
+        if ev.kind == ui.engine.EV_SCROLL
+            && pending[last].kind == ui.engine.EV_SCROLL
+            && pending[last].mods == ev.mods
+            && same_scroll_dir(pending[last].a, ev.a)
+            && same_scroll_dir(pending[last].b, ev.b)
+        {
+            let prev = pending[last]
+            pending[last] = ui.engine.HostEvent {
+                kind: ev.kind,
+                mods: ev.mods,
+                a: saturating_add_i32(prev.a, ev.a),
+                b: saturating_add_i32(prev.b, ev.b),
+                t_ns: ev.t_ns,
+            }
             return
         }
     }
@@ -345,7 +511,7 @@ pub fn main() -> u8 {
         update_window_title(sh, ed)
 
         let app = AppView { ed, m: metrics }
-        let scene = ui.Scene.open<Msg>(256u64, init_w, init_h)
+        let scene = ui.Scene.open<Msg>(512u64, init_w, init_h)
         let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
         let pending_events: Vec<ui.engine.HostEvent> = Vec.with_capacity<ui.engine.HostEvent>(64u64)
         let mouse = MouseState {}
@@ -364,6 +530,7 @@ pub fn main() -> u8 {
         let idx_resp_ch = std.sync.Channel.unbounded<IndexResp>()
         let picker_req_ch = std.sync.Channel.unbounded<PickerReq>()
         let picker_resp_ch = std.sync.Channel.unbounded<PickerResp>()
+        let picker_files_gen = std.sync.Atomic.new(0u64)
         let picker_grep_gen = std.sync.Atomic.new(0u64)
         let acp_probe_req_ch = std.sync.Channel.unbounded<AcpProbeReq>()
         let acp_probe_resp_ch = std.sync.Channel.unbounded<AcpProbeResp>()
@@ -380,25 +547,31 @@ pub fn main() -> u8 {
         defer std.sync.Channel.release(move acp_cmd_ch)
         defer std.sync.Channel.release(move acp_ev_ch)
 
+        let home_env = std.sys.Env.var("HOME")
         let watcher_gitignore = app.ed.tree.respect_gitignore
         let watcher_opt: Option<watch.Watch> = .None
+        let watcher_disabled_for_root = false
         let watch_events: Vec<watch.Event> = []
         let watch_overflows: Vec<watch.Overflow> = []
         let startup_deferred_done = false
         let last_watch_ns = std.perf.now_ns()
         let last_stat_ns = last_watch_ns
+        let last_fallback_tree_ns = last_watch_ns
         let last_watcher_retry_ns = last_watch_ns
         let last_fallback_git_ns = last_watch_ns
         let last_edit_seq = app.ed.git_edit_seq
         let last_edit_ns = last_watch_ns
         let git_in_flight: Map<BufferId, u64> = Map.new()
 
-        app.ed.git_refresh = .Dirty
+        let _ = git_cache_sync_meta(mut app.ed.git_cache, app.ed.cwd)
+        if app.ed.git_cache.repo is .Some(_) {
+            app.ed.git_refresh = .Dirty
+        }
 
         scope {
             let git_task = fork { run_git_worker(git_req_ch, git_resp_ch) }
             let idx_task = fork { run_index_worker(idx_req_ch, idx_resp_ch) }
-            let picker_task = fork { run_picker_worker(picker_req_ch, picker_resp_ch, picker_grep_gen) }
+            let picker_task = fork { run_picker_worker(picker_req_ch, picker_resp_ch, picker_files_gen, picker_grep_gen) }
             let acp_probe_task = fork { run_acp_probe_worker(acp_probe_req_ch, acp_probe_resp_ch) }
             let acp_task = fork { run_acp_worker(acp_cmd_ch, acp_ev_ch) }
 
@@ -421,8 +594,20 @@ pub fn main() -> u8 {
                         tree_reveal_path(mut app.ed.tree, rp)
                     }
                     close_workspace_watcher(move watcher_opt)
-                    watcher_opt = open_workspace_watcher(app.ed.cwd, watcher_gitignore)
-                    let _ = git_cache_sync_meta(mut app.ed.git_cache, app.ed.cwd)
+                    match open_workspace_watcher_checked(app.ed.cwd, watcher_gitignore, home_env) {
+                        .Attached { wt } => {
+                            watcher_opt = .Some(wt)
+                            watcher_disabled_for_root = false
+                        }
+                        .SkippedTooLarge => {
+                            watcher_opt = .None
+                            watcher_disabled_for_root = true
+                        }
+                        .Failed => {
+                            watcher_opt = .None
+                            watcher_disabled_for_root = false
+                        }
+                    }
                     dirty = true
                 }
 
@@ -466,15 +651,19 @@ pub fn main() -> u8 {
                     if ev.kind == ui.engine.EV_FOCUS {
                         last_cursor = .None
                         let empty_hints: Vec<str> = []
-                        if editor_sync_workspace(mut app.ed, empty_hints.view_of(), SyncOptions { refresh_tree: true, refresh_git: false }) {
+                        let need_tree = !watcher_disabled_for_root || tree_dirs_changed_on_disk(app.ed.tree)
+                        if editor_sync_workspace(mut app.ed, empty_hints.view_of(), SyncOptions { refresh_tree: need_tree, refresh_git: false }) {
                             dirty = true
                         }
+                        git_cache_recheck_repo(mut app.ed.git_cache)
                         let head_changed = git_cache_sync_meta(mut app.ed.git_cache, app.ed.cwd)
-                        let _ = git_req_ch.try_send(GitReq.RefreshWorkspace {
-                            cwd: app.ed.cwd.clone(),
-                            check_meta: true,
-                            force_invalidate: head_changed,
-                        })
+                        if app.ed.git_cache.repo is .Some(_) || head_changed {
+                            let _ = git_req_ch.try_send(GitReq.RefreshWorkspace {
+                                cwd: app.ed.cwd.clone(),
+                                check_meta: true,
+                                force_invalidate: head_changed,
+                            })
+                        }
                         last_stat_ns = std.perf.now_ns()
                         continue
                     }
@@ -493,13 +682,24 @@ pub fn main() -> u8 {
                                 }
                             }
                             .Move { x, y } => {
-                                if pending_resize is .Some((rw, rh)) {
-                                    app.m.vp_w = rw
-                                    app.m.vp_h = rh
-                                    update_split_geometry(mut app.ed, app.m)
-                                    scene.input_with(mut app, ui.Input.Resize { width: rw, height: rh }, draw_bim, on_bim)
-                                    pending_resize = .None
-                                    dirty = true
+                                let has_later_resize = false
+                                if pending_resize is .Some(_) && mouse.drag == MouseDrag.None {
+                                    for j in (i + 1u64)..pending_events.len() {
+                                        if pending_events[j].kind == ui.engine.EV_RESIZE {
+                                            has_later_resize = true
+                                            break
+                                        }
+                                    }
+                                }
+                                if !has_later_resize {
+                                    if pending_resize is .Some((rw, rh)) {
+                                        app.m.vp_w = rw
+                                        app.m.vp_h = rh
+                                        update_split_geometry(mut app.ed, app.m)
+                                        scene.input_with(mut app, ui.Input.Resize { width: rw, height: rh }, draw_bim, on_bim)
+                                        pending_resize = .None
+                                        dirty = true
+                                    }
                                 }
                                 let (route, changed) = mouse_move(mut app.ed, app.m, mut mouse, x, y)
                                 app.ed.hover_divider = mouse.hover_divider
@@ -618,6 +818,7 @@ pub fn main() -> u8 {
                 if pending_resize is .Some((rw, rh)) {
                     app.m.vp_w = rw
                     app.m.vp_h = rh
+                    update_split_geometry(mut app.ed, app.m)
                     scene.input_with(mut app, ui.Input.Resize { width: rw, height: rh }, draw_bim, on_bim)
                     dirty = true
                 }
@@ -651,8 +852,23 @@ pub fn main() -> u8 {
                 if app.ed.tree.respect_gitignore != watcher_gitignore {
                     watcher_gitignore = app.ed.tree.respect_gitignore
                     close_workspace_watcher(move watcher_opt)
-                    watcher_opt = open_workspace_watcher(app.ed.cwd, watcher_gitignore)
-                    editor_request_git_refresh(mut app.ed, false)
+                    match open_workspace_watcher_checked(app.ed.cwd, watcher_gitignore, home_env) {
+                        .Attached { wt } => {
+                            watcher_opt = .Some(wt)
+                            watcher_disabled_for_root = false
+                        }
+                        .SkippedTooLarge => {
+                            watcher_opt = .None
+                            watcher_disabled_for_root = true
+                        }
+                        .Failed => {
+                            watcher_opt = .None
+                            watcher_disabled_for_root = false
+                        }
+                    }
+                    if app.ed.git_cache.repo is .Some(_) {
+                        editor_request_git_refresh(mut app.ed, false)
+                    }
                 }
 
                 let now_ns = std.perf.now_ns()
@@ -665,7 +881,9 @@ pub fn main() -> u8 {
                     dirty = true
                 }
 
-                if now_ns > last_watch_ns + 100_000_000u64 {
+                let interactive_busy = dirty || mouse.drag != MouseDrag.None
+
+                if !interactive_busy && watcher_opt is .Some(_) && now_ns > last_watch_ns + 100_000_000u64 {
                     last_watch_ns = now_ns
                     let reopen_watcher = false
                     let had_overflow = false
@@ -703,7 +921,20 @@ pub fn main() -> u8 {
                     }
                     if reopen_watcher {
                         close_workspace_watcher(move watcher_opt)
-                    watcher_opt = open_workspace_watcher(app.ed.cwd, watcher_gitignore)
+                        match open_workspace_watcher_checked(app.ed.cwd, watcher_gitignore, home_env) {
+                            .Attached { wt } => {
+                                watcher_opt = .Some(wt)
+                                watcher_disabled_for_root = false
+                            }
+                            .SkippedTooLarge => {
+                                watcher_opt = .None
+                                watcher_disabled_for_root = true
+                            }
+                            .Failed => {
+                                watcher_opt = .None
+                                watcher_disabled_for_root = false
+                            }
+                        }
                     }
                     if had_overflow || !hinted_paths.is_empty() {
                         if editor_sync_workspace(
@@ -714,23 +945,44 @@ pub fn main() -> u8 {
                             dirty = true
                         }
                         let head_changed = git_cache_sync_meta(mut app.ed.git_cache, app.ed.cwd)
-                        let _ = git_req_ch.try_send(GitReq.RefreshWorkspace {
-                            cwd: app.ed.cwd.clone(),
-                            check_meta: true,
-                            force_invalidate: head_changed,
-                        })
+                        if app.ed.git_cache.repo is .Some(_) || head_changed {
+                            let _ = git_req_ch.try_send(GitReq.RefreshWorkspace {
+                                cwd: app.ed.cwd.clone(),
+                                check_meta: true,
+                                force_invalidate: head_changed,
+                            })
+                        }
                     }
                 }
 
-                if now_ns > last_stat_ns + 500_000_000u64 {
+                if !interactive_busy && now_ns > last_stat_ns + 500_000_000u64 {
                     last_stat_ns = now_ns
-                    if watcher_opt is .None && now_ns > last_watcher_retry_ns + 5_000_000_000u64 {
+                    if watcher_opt is .None && !watcher_disabled_for_root && now_ns > last_watcher_retry_ns + 5_000_000_000u64 {
                         last_watcher_retry_ns = now_ns
                         close_workspace_watcher(move watcher_opt)
-                        watcher_opt = open_workspace_watcher(app.ed.cwd, watcher_gitignore)
+                        match open_workspace_watcher_checked(app.ed.cwd, watcher_gitignore, home_env) {
+                            .Attached { wt } => {
+                                watcher_opt = .Some(wt)
+                                watcher_disabled_for_root = false
+                            }
+                            .SkippedTooLarge => {
+                                watcher_opt = .None
+                                watcher_disabled_for_root = true
+                            }
+                            .Failed => {
+                                watcher_opt = .None
+                                watcher_disabled_for_root = false
+                            }
+                        }
                     }
                     let git_changed = git_cache_sync_meta(mut app.ed.git_cache, app.ed.cwd)
-                    let fallback_tree = watcher_opt is .None
+                    let has_git_repo = app.ed.git_cache.repo is .Some(_)
+                    let fallback_tree = if watcher_opt is .None && app.ed.tree.visible && now_ns > last_fallback_tree_ns + 2_000_000_000u64 {
+                        last_fallback_tree_ns = now_ns
+                        tree_dirs_changed_on_disk(app.ed.tree)
+                    } else {
+                        false
+                    }
                     let empty_hints: Vec<str> = []
                     let ws_changed = editor_sync_workspace(
                         mut app.ed,
@@ -740,8 +992,8 @@ pub fn main() -> u8 {
                     if ws_changed {
                         dirty = true
                     }
-                    let retry_git = app.ed.git_refresh == GitRefreshState.RetryWait
-                    let fallback_git = fallback_tree && now_ns > last_fallback_git_ns + 2_000_000_000u64
+                    let retry_git = has_git_repo && app.ed.git_refresh == GitRefreshState.RetryWait
+                    let fallback_git = has_git_repo && watcher_opt is .None && now_ns > last_fallback_git_ns + 2_000_000_000u64
                     if fallback_git {
                         last_fallback_git_ns = now_ns
                     }
@@ -754,7 +1006,7 @@ pub fn main() -> u8 {
                             check_meta: false,
                             force_invalidate: true,
                         })
-                    } else if ws_changed || retry_git || fallback_git {
+                    } else if has_git_repo && (ws_changed || retry_git || fallback_git) {
                         if retry_git {
                             app.ed.git_refresh = .Idle
                         }
@@ -812,7 +1064,7 @@ pub fn main() -> u8 {
                     git_req_ch,
                     idx_req_ch,
                 )
-                dispatch_picker_jobs(mut app.ed, picker_req_ch, picker_grep_gen)
+                dispatch_picker_jobs(mut app.ed, picker_req_ch, picker_files_gen, picker_grep_gen, watcher_disabled_for_root)
 
                 for ii in 0u64..app.ed.images.len() {
                     if step_image_animation(mut app.ed.images[ii], now_ns) {
@@ -847,6 +1099,7 @@ pub fn main() -> u8 {
                 }
             }
 
+            picker_files_gen.store(app.ed.picker.files_gen + 1u64, std.sync.Ordering.Release)
             picker_grep_gen.store(app.ed.picker.grep_gen + 1u64, std.sync.Ordering.Release)
             std.sync.Channel.close(git_req_ch)
             std.sync.Channel.close(idx_req_ch)

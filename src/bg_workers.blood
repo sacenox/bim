@@ -48,6 +48,7 @@ pub enum PickerReq {
         pub gen: u64,
         pub root: str,
         pub respect_gitignore: bool,
+        pub skip_heavy_dirs: bool = false,
     },
     LiveGrep {
         pub gen: u64,
@@ -149,6 +150,9 @@ pub fn run_git_worker(
         }
 
         if want_ws {
+            if ws_force_inv || ws_check_meta {
+                git_cache_recheck_repo(mut cache)
+            }
             let head_changed = if ws_force_inv {
                 git_cache_invalidate_head(mut cache)
                 cache.meta_stamp = git_cache_read_meta_stamp(mut cache, ws_cwd)
@@ -225,6 +229,7 @@ pub fn run_index_worker(
 pub fn run_picker_worker(
     req_ch: std.sync.Channel<PickerReq>,
     resp_ch: std.sync.Channel<PickerResp>,
+    latest_files_gen: std.sync.Atomic<u64>,
     latest_grep_gen: std.sync.Atomic<u64>,
 ) needs { std.sys.Fs, std.tasks.Tasks } {
     let worker_files: Vec<PickerFile> = []
@@ -235,16 +240,18 @@ pub fn run_picker_worker(
         let f_gen = 0u64
         let f_root = ""
         let f_gi = true
+        let f_heavy = false
         let want_grep = false
         let g_gen = 0u64
         let g_query = ""
 
         match move first {
-            .CollectFiles { gen, root, respect_gitignore } => {
+            .CollectFiles { gen, root, respect_gitignore, skip_heavy_dirs } => {
                 want_files = true
                 f_gen = gen
                 f_root = root
                 f_gi = respect_gitignore
+                f_heavy = skip_heavy_dirs
             }
             .LiveGrep { gen, query } => {
                 want_grep = true
@@ -257,12 +264,13 @@ pub fn run_picker_worker(
             match req_ch.try_recv() {
                 .Ok(more) => {
                     match move more {
-                        .CollectFiles { gen, root, respect_gitignore } => {
+                        .CollectFiles { gen, root, respect_gitignore, skip_heavy_dirs } => {
                             if !want_files || gen >= f_gen {
                                 want_files = true
                                 f_gen = gen
                                 f_root = root
                                 f_gi = respect_gitignore
+                                f_heavy = skip_heavy_dirs
                             }
                         }
                         .LiveGrep { gen, query } => {
@@ -278,29 +286,38 @@ pub fn run_picker_worker(
             }
         }
 
-        if want_files {
-            let files = picker_collect_files(f_root, f_gi)
-            worker_files = files.clone()
-            let _ = resp_ch.try_send(PickerResp.Files {
-                gen: f_gen,
-                root: f_root,
-                respect_gitignore: f_gi,
-                files,
-            })
+        if want_files && latest_files_gen.load(std.sync.Ordering.Acquire) == f_gen {
+            let files = picker_collect_files(
+                f_root,
+                PickerCollectOpts { respect_gitignore: f_gi, skip_heavy_dirs: f_heavy },
+                latest_files_gen,
+                f_gen,
+            )
+            if latest_files_gen.load(std.sync.Ordering.Acquire) == f_gen {
+                worker_files = files.clone()
+                let _ = resp_ch.try_send(PickerResp.Files {
+                    gen: f_gen,
+                    root: f_root,
+                    respect_gitignore: f_gi,
+                    files,
+                })
+            }
             let re_files = false
             let re_gen = f_gen
             let re_root = ""
             let re_gi = f_gi
+            let re_heavy = f_heavy
             loop {
                 match req_ch.try_recv() {
                     .Ok(more) => {
                         match move more {
-                            .CollectFiles { gen, root, respect_gitignore } => {
+                            .CollectFiles { gen, root, respect_gitignore, skip_heavy_dirs } => {
                                 if gen > re_gen {
                                     re_files = true
                                     re_gen = gen
                                     re_root = root
                                     re_gi = respect_gitignore
+                                    re_heavy = skip_heavy_dirs
                                 }
                             }
                             .LiveGrep { gen, query } => {
@@ -315,15 +332,22 @@ pub fn run_picker_worker(
                     .Err(_) => break
                 }
             }
-            if re_files {
-                let refreshed = picker_collect_files(re_root, re_gi)
-                worker_files = refreshed.clone()
-                let _ = resp_ch.try_send(PickerResp.Files {
-                    gen: re_gen,
-                    root: re_root,
-                    respect_gitignore: re_gi,
-                    files: refreshed,
-                })
+            if re_files && latest_files_gen.load(std.sync.Ordering.Acquire) == re_gen {
+                let refreshed = picker_collect_files(
+                    re_root,
+                    PickerCollectOpts { respect_gitignore: re_gi, skip_heavy_dirs: re_heavy },
+                    latest_files_gen,
+                    re_gen,
+                )
+                if latest_files_gen.load(std.sync.Ordering.Acquire) == re_gen {
+                    worker_files = refreshed.clone()
+                    let _ = resp_ch.try_send(PickerResp.Files {
+                        gen: re_gen,
+                        root: re_root,
+                        respect_gitignore: re_gi,
+                        files: refreshed,
+                    })
+                }
             }
         }
 
@@ -348,8 +372,11 @@ pub fn run_picker_worker(
 pub fn dispatch_picker_jobs(
     mut ed: Editor,
     picker_req_ch: std.sync.Channel<PickerReq>,
+    latest_files_gen: std.sync.Atomic<u64>,
     latest_grep_gen: std.sync.Atomic<u64>,
+    skip_heavy_dirs: bool,
 ) {
+    latest_files_gen.store(ed.picker.files_gen, std.sync.Ordering.Release)
     latest_grep_gen.store(ed.picker.grep_gen, std.sync.Ordering.Release)
     if ed.picker.files_job == PickerJobState.Queued {
         ed.picker.files_job = .Running
@@ -357,6 +384,7 @@ pub fn dispatch_picker_jobs(
             gen: ed.picker.files_gen,
             root: ed.cwd.clone(),
             respect_gitignore: ed.config.respect_gitignore,
+            skip_heavy_dirs,
         })
     }
     if ed.picker.grep_job == PickerJobState.Queued {

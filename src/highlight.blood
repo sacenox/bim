@@ -1,6 +1,8 @@
 namespace bim
 
 pub const HL_CHECKPOINT_STRIDE: u64 = 64u64
+pub const HL_LOCAL_CP_STRIDE: u64 = 16u64
+pub const HL_LOCAL_CP_MAX: u64 = 32u64
 pub const HL_MAX_SCAN_LINES: u64 = 4096u64
 pub const HL_LOOKBACK_LINES: u64 = 256u64
 
@@ -33,6 +35,8 @@ pub struct HighlightCacheEntry {
     pub revision: u64 = 0u64,
     pub checkpoints: Vec<syntax.Lexer> = [],
     pub md_checkpoints: Vec<MdState> = [],
+    pub local_cps: Vec<(u64, syntax.Lexer)> = [],
+    pub local_md_cps: Vec<(u64, MdState)> = [],
     pub window_start: u64 = 0u64,
     pub window_end: u64 = 0u64,
     pub window_spans: Vec<Vec<HighlightSpan>> = [],
@@ -546,6 +550,114 @@ priv fn record_md_checkpoint(mut cps: Vec<MdState>, idx: u64, st: MdState) {
     }
 }
 
+priv fn u64_abs_diff(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn prune_local_syntax_cps(mut cps: Vec<(u64, syntax.Lexer)>, edit_start: u64) {
+    let w = 0u64
+    for i in 0u64..cps.len() {
+        if cps[i].0 <= edit_start {
+            if w != i { cps[w] = cps[i] }
+            w += 1u64
+        }
+    }
+    cps.truncate(w)
+}
+
+priv fn prune_local_md_cps(mut cps: Vec<(u64, MdState)>, edit_start: u64) {
+    let w = 0u64
+    for i in 0u64..cps.len() {
+        if cps[i].0 <= edit_start {
+            if w != i { cps[w] = cps[i].clone() }
+            w += 1u64
+        }
+    }
+    cps.truncate(w)
+}
+
+priv fn record_local_syntax_cp(mut cps: Vec<(u64, syntax.Lexer)>, line: u64, lexer: syntax.Lexer) {
+    if line % HL_LOCAL_CP_STRIDE != 0u64 { return }
+    for i in 0u64..cps.len() {
+        if cps[i].0 == line {
+            cps[i] = (line, lexer)
+            return
+        }
+    }
+    if cps.len() < HL_LOCAL_CP_MAX {
+        cps.push((line, lexer))
+        return
+    }
+    let evict = 0u64
+    let max_dist = u64_abs_diff(cps[0u64].0, line)
+    for i in 1u64..cps.len() {
+        let d = u64_abs_diff(cps[i].0, line)
+        if d > max_dist {
+            max_dist = d
+            evict = i
+        }
+    }
+    cps[evict] = (line, lexer)
+}
+
+priv fn record_local_md_cp(mut cps: Vec<(u64, MdState)>, line: u64, st: MdState) {
+    if line % HL_LOCAL_CP_STRIDE != 0u64 { return }
+    for i in 0u64..cps.len() {
+        if cps[i].0 == line {
+            cps[i] = (line, st.clone())
+            return
+        }
+    }
+    if cps.len() < HL_LOCAL_CP_MAX {
+        cps.push((line, st.clone()))
+        return
+    }
+    let evict = 0u64
+    let max_dist = u64_abs_diff(cps[0u64].0, line)
+    for i in 1u64..cps.len() {
+        let d = u64_abs_diff(cps[i].0, line)
+        if d > max_dist {
+            max_dist = d
+            evict = i
+        }
+    }
+    cps[evict] = (line, st.clone())
+}
+
+priv fn find_local_syntax_cp(cps: [(u64, syntax.Lexer)], lo: u64) -> Option<(u64, syntax.Lexer)> {
+    let best: Option<(u64, syntax.Lexer)> = .None
+    for i in 0u64..cps.len() {
+        let ln = cps[i].0
+        if ln <= lo && (lo - ln) <= HL_LOOKBACK_LINES {
+            let take = match best {
+                .Some((bl, _)) => ln > bl
+                .None => true
+            }
+            if take {
+                best = .Some(cps[i])
+            }
+        }
+    }
+    best
+}
+
+priv fn find_local_md_cp(cps: [(u64, MdState)], lo: u64) -> Option<(u64, MdState)> {
+    let best: Option<(u64, MdState)> = .None
+    for i in 0u64..cps.len() {
+        let ln = cps[i].0
+        if ln <= lo && (lo - ln) <= HL_LOOKBACK_LINES {
+            let take = match best {
+                .Some((bl, _)) => ln > bl
+                .None => true
+            }
+            if take {
+                best = .Some((ln, cps[i].1.clone()))
+            }
+        }
+    }
+    best
+}
+
 priv fn map_line_to_old(line: u64, has_edit: bool, edit_start: u64, edit_old_end: u64, edit_new_end: u64) -> Option<u64> {
     if !has_edit || line < edit_start {
         return .Some(line)
@@ -588,6 +700,8 @@ priv fn reset_highlight_cache(mut entry: HighlightCacheEntry, buffer_id: BufferI
     entry.revision = 0u64
     entry.checkpoints.clear()
     entry.md_checkpoints.clear()
+    entry.local_cps.clear()
+    entry.local_md_cps.clear()
     entry.window_start = 0u64
     entry.window_end = 0u64
     entry.window_spans.clear()
@@ -666,6 +780,9 @@ priv fn highlight_markdown_viewport(
     let line_delta_zero = !has_edit || (edit_old_end == edit_new_end)
     let defer_cp_trunc = has_edit && line_delta_zero && has_old && old_exact
         && edit_start >= old_lo && edit_start < old_hi && edit_start >= lo && edit_start < hi
+    if has_edit {
+        prune_local_md_cps(mut entry.local_md_cps, edit_start)
+    }
     if has_edit && !defer_cp_trunc {
         let keep = (edit_start / HL_CHECKPOINT_STRIDE) + 1u64
         entry.md_checkpoints.truncate(keep)
@@ -706,6 +823,12 @@ priv fn highlight_markdown_viewport(
         } else {
             record_cps = false
             cur_line = if lo > HL_LOOKBACK_LINES { lo - HL_LOOKBACK_LINES } else { 0u64 }
+            if find_local_md_cp(entry.local_md_cps.view_of(), lo) is .Some((cp_ln, cp_st)) {
+                if cp_ln >= cur_line {
+                    cur_line = cp_ln
+                    st = cp_st
+                }
+            }
         }
         if has_old && (!has_edit || edit_start >= old_hi) && old_hi <= lo {
             if old_hi > cur_line && (old_exact || !record_cps) && (lo - old_hi <= HL_MAX_SCAN_LINES) {
@@ -749,6 +872,8 @@ priv fn highlight_markdown_viewport(
                                 }
                                 if record_cps && (ln % HL_CHECKPOINT_STRIDE == 0u64) {
                                     record_md_checkpoint(mut entry.md_checkpoints, ln / HL_CHECKPOINT_STRIDE, st)
+                                } else if !record_cps && (ln % HL_LOCAL_CP_STRIDE == 0u64) {
+                                    record_local_md_cp(mut entry.local_md_cps, ln, st)
                                 }
                                 st = old_ends[oi].clone()
                                 if ln >= lo {
@@ -773,6 +898,8 @@ priv fn highlight_markdown_viewport(
             }
             if record_cps && (cur_line % HL_CHECKPOINT_STRIDE == 0u64) {
                 record_md_checkpoint(mut entry.md_checkpoints, cur_line / HL_CHECKPOINT_STRIDE, st)
+            } else if !record_cps && (cur_line % HL_LOCAL_CP_STRIDE == 0u64) {
+                record_local_md_cp(mut entry.local_md_cps, cur_line, st)
             }
             let collect = cur_line >= lo
             let spans = highlight_markdown_line(mut b, cur_line, mut st, collect, mut raw, mut scratch)
@@ -836,6 +963,9 @@ priv fn highlight_syntax_viewport(
     let line_delta_zero = !has_edit || (edit_old_end == edit_new_end)
     let defer_cp_trunc = has_edit && line_delta_zero && has_old && old_exact
         && edit_start >= old_lo && edit_start < old_hi && edit_start >= lo && edit_start < hi
+    if has_edit {
+        prune_local_syntax_cps(mut entry.local_cps, edit_start)
+    }
     if has_edit && !defer_cp_trunc {
         let keep = (edit_start / HL_CHECKPOINT_STRIDE) + 1u64
         entry.checkpoints.truncate(keep)
@@ -876,6 +1006,12 @@ priv fn highlight_syntax_viewport(
         } else {
             record_cps = false
             cur_line = if lo > HL_LOOKBACK_LINES { lo - HL_LOOKBACK_LINES } else { 0u64 }
+            if find_local_syntax_cp(entry.local_cps.view_of(), lo) is .Some((cp_ln, cp_lex)) {
+                if cp_ln >= cur_line {
+                    cur_line = cp_ln
+                    lexer = cp_lex
+                }
+            }
         }
         if has_old && (!has_edit || edit_start >= old_hi) && old_hi <= lo {
             if old_hi > cur_line && (old_exact || !record_cps) && (lo - old_hi <= HL_MAX_SCAN_LINES) {
@@ -918,6 +1054,8 @@ priv fn highlight_syntax_viewport(
                                 }
                                 if record_cps && (ln % HL_CHECKPOINT_STRIDE == 0u64) {
                                     record_syntax_checkpoint(mut entry.checkpoints, ln / HL_CHECKPOINT_STRIDE, lexer)
+                                } else if !record_cps && (ln % HL_LOCAL_CP_STRIDE == 0u64) {
+                                    record_local_syntax_cp(mut entry.local_cps, ln, lexer)
                                 }
                                 lexer = old_ends[oi]
                                 if ln >= lo {
@@ -942,6 +1080,8 @@ priv fn highlight_syntax_viewport(
             }
             if record_cps && (cur_line % HL_CHECKPOINT_STRIDE == 0u64) {
                 record_syntax_checkpoint(mut entry.checkpoints, cur_line / HL_CHECKPOINT_STRIDE, lexer)
+            } else if !record_cps && (cur_line % HL_LOCAL_CP_STRIDE == 0u64) {
+                record_local_syntax_cp(mut entry.local_cps, cur_line, lexer)
             }
             let collect = cur_line >= lo
             let spans = highlight_syntax_line(mut b, cur_line, mut lexer, collect, mut raw)
@@ -1055,6 +1195,8 @@ pub fn highlight_viewport_into(
             .None => {
                 entry.checkpoints.clear()
                 entry.md_checkpoints.clear()
+                entry.local_cps.clear()
+                entry.local_md_cps.clear()
                 entry.window_start = 0u64
                 entry.window_end = 0u64
                 entry.window_spans.clear()
@@ -1069,6 +1211,8 @@ pub fn highlight_viewport_into(
             let keep = (edit_start / HL_CHECKPOINT_STRIDE) + 1u64
             entry.checkpoints.truncate(keep)
             entry.md_checkpoints.truncate(keep)
+            prune_local_syntax_cps(mut entry.local_cps, edit_start)
+            prune_local_md_cps(mut entry.local_md_cps, edit_start)
         }
         entry.window_start = lo
         entry.window_end = hi

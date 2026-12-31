@@ -7,6 +7,7 @@ pub struct Metrics {
     pub cell_w: f32 = 9.0,
     pub cell_h: f32 = 22.0,
     pub chrome_h: f32 = 20.0,
+    pub scale: f32 = 1.0,
 }
 
 pub struct AppView {
@@ -56,14 +57,6 @@ priv fn pending_label(ed: Editor) -> str {
     } else {
         base
     }
-}
-
-priv fn right_align_num(n: u64, width: u64) -> str {
-    let s = std.text.show(n)
-    if s.len() >= width { return s }
-    let pad = repeat_spaces(width - s.len())
-    pad.push(s)
-    pad
 }
 
 pub fn split_widths(ed: Editor, total_w: f32) -> Vec<f32> {
@@ -788,10 +781,12 @@ priv fn paint_row_content_str(
                 scan_b = cs.end_byte
                 scan_c = c1
                 let c_off = c0 - r.start_col
+                let draw_x = text_x + c_off.to_f32() * cw
+                if draw_x >= pane_w { break }
                 let c_len = c1 - c0
                 let seg: view str = line_text[cs.start_byte..cs.end_byte]
                 let _ = v.paint_text(seg, ui.PaintText {
-                    at: ui.Rect.new(text_x + c_off.to_f32() * cw, y, (c_len + 1u64).to_f32() * cw + 8.0, lh),
+                    at: ui.Rect.new(draw_x, y, (c_len + 1u64).to_f32() * cw + 8.0, lh),
                     color: cs.color,
                     font: cs.font,
                 })
@@ -852,10 +847,12 @@ priv fn paint_row_content_bytes(
                 scan_b = cs.end_byte
                 scan_c = c1
                 let c_off = c0 - r.start_col
+                let draw_x = text_x + c_off.to_f32() * cw
+                if draw_x >= pane_w { break }
                 let c_len = c1 - c0
                 let seg = std.text.from_utf8_lossy(line_bytes[cs.start_byte..cs.end_byte])
                 let _ = v.paint_text(seg, ui.PaintText {
-                    at: ui.Rect.new(text_x + c_off.to_f32() * cw, y, (c_len + 1u64).to_f32() * cw + 8.0, lh),
+                    at: ui.Rect.new(draw_x, y, (c_len + 1u64).to_f32() * cw + 8.0, lh),
                     color: cs.color,
                     font: cs.font,
                 })
@@ -1294,6 +1291,7 @@ priv fn paint_text_rows_with_matches(
     let row_matches: Vec<(u64, u64)> = []
     let match_cursor = 0u64
     let scratch = std.bytes.Bytes.new()
+    let num_buf = std.bytes.Bytes.with_capacity(24u64)
     let ai_rev_idx = editor_find_ai_review_idx(ed, ed.buffers[bi].id)
     v.stack_ix(split_idx, ui.Box { w: .Fixed { pt: pane_w }, h: .Fill, style: pane_st }) { mut v =>
         for vi in 0u64..end_vr {
@@ -1354,7 +1352,11 @@ priv fn paint_text_rows_with_matches(
                 } else {
                     cursor.line - r.line
                 }
-                let num_str = right_align_num(num_val, num_cols)
+                num_buf.clear()
+                num_buf.push_u64(num_val)
+                let num_str: view str = std.text.from_utf8_slice(num_buf.view_of()) catch { std.Malformed { .. } => "0" }
+                let digits = num_str.len()
+                let pad_cols = if num_cols > digits { num_cols - digits } else { 0u64 }
                 let num_color = if is_ai_added {
                     t.git_add
                 } else if is_cur_line && is_active {
@@ -1363,7 +1365,7 @@ priv fn paint_text_rows_with_matches(
                     t.faint
                 }
                 let _ = v.paint_text(num_str, ui.PaintText {
-                    at: ui.Rect.new(num_x, y, num_cols.to_f32() * cw + 4.0, lh),
+                    at: ui.Rect.new(num_x + pad_cols.to_f32() * cw, y, digits.to_f32() * cw + 4.0, lh),
                     color: num_color,
                     font: code_font,
                 })

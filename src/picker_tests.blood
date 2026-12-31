@@ -82,7 +82,8 @@ test "picker parallel raw-byte grep handles smart case, binary files, crlf, clip
             std.sys.write_text(fp, body) catch { _ => assert(false) }
         }
 
-        let files = picker_collect_files(root, false)
+        let files_gen = std.sync.Atomic.new(0u64)
+        let files = picker_collect_files(root, PickerCollectOpts { respect_gitignore: false }, files_gen, 0u64)
         assert(files.len() == 48u64)
         let saw_img = false
         for i in 0u64..files.len() {
@@ -131,16 +132,17 @@ test "off-thread picker worker collects files and runs live grep asynchronously"
         let ed = editor_new(root, default_config())
         let req_ch = std.sync.Channel.unbounded<PickerReq>()
         let resp_ch = std.sync.Channel.unbounded<PickerResp>()
+        let latest_files_gen = std.sync.Atomic.new(0u64)
         let latest_grep_gen = std.sync.Atomic.new(0u64)
         defer std.sync.Channel.release(move req_ch)
         defer std.sync.Channel.release(move resp_ch)
 
         scope {
-            let worker = fork { run_picker_worker(req_ch, resp_ch, latest_grep_gen) }
+            let worker = fork { run_picker_worker(req_ch, resp_ch, latest_files_gen, latest_grep_gen) }
 
             editor_open_picker(mut ed, .FindFiles, "")
             assert(ed.picker.files_job == PickerJobState.Queued)
-            dispatch_picker_jobs(mut ed, req_ch, latest_grep_gen)
+            dispatch_picker_jobs(mut ed, req_ch, latest_files_gen, latest_grep_gen, false)
             assert(ed.picker.files_job == PickerJobState.Running)
 
             let got_files = match try resp_ch.recv() {
@@ -156,7 +158,7 @@ test "off-thread picker worker collects files and runs live grep asynchronously"
             assert(ed.picker.items.len() == 2u64)
 
             editor_open_picker(mut ed, .LiveGrep, "alpha")
-            dispatch_picker_jobs(mut ed, req_ch, latest_grep_gen)
+            dispatch_picker_jobs(mut ed, req_ch, latest_files_gen, latest_grep_gen, false)
             let got_grep = false
             for _ in 0u64..4u64 {
                 let r = resp_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
@@ -171,7 +173,7 @@ test "off-thread picker worker collects files and runs live grep asynchronously"
             assert(ed.picker.items.len() == 2u64)
 
             editor_close_picker(mut ed)
-            dispatch_picker_jobs(mut ed, req_ch, latest_grep_gen)
+            dispatch_picker_jobs(mut ed, req_ch, latest_files_gen, latest_grep_gen, false)
             assert(latest_grep_gen.load(std.sync.Ordering.Acquire) == ed.picker.grep_gen)
 
             std.sync.Channel.close(req_ch)

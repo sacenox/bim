@@ -155,8 +155,17 @@ pub struct MdLaidBlock {
 
 pub struct MdLaidDoc {
     pub content_w: f32 = 0.0,
+    pub origin_x: f32 = 0.0,
     pub total_h: f32 = 0.0,
     pub blocks: Vec<MdLaidBlock> = [],
+}
+
+@derive(Copy, Eq, Hash)
+pub struct MdMeasureKey {
+    pub hash: u64,
+    pub len: u64,
+    pub font_bits: u64,
+    pub font_extra: u64,
 }
 
 pub struct MdPreviewCacheEntry {
@@ -164,11 +173,15 @@ pub struct MdPreviewCacheEntry {
     pub buffer_id: BufferId,
     pub revision: u64 = 0u64,
     pub pane_w: f32 = 0.0,
+    pub content_w_px: u64 = 0u64,
     pub font_size: u64 = 0u64,
     pub font_rev: u64 = 0u64,
+    pub cell_w_bits: u32 = 0u32,
+    pub scale_bits: u32 = 0u32,
     pub image_sig: u64 = 0u64,
     pub doc: MdDoc = MdDoc {},
     pub laid: MdLaidDoc = MdLaidDoc {},
+    pub width_cache: Map<MdMeasureKey, f32> = Map.new(),
 }
 
 priv struct InlineParseState {
@@ -733,10 +746,35 @@ priv fn same_span_attrs(a: MdLaidSpan, b: InlineAtom) -> bool {
         && !b.code_pill
 }
 
+priv fn md_measure_cached(
+    s: str,
+    font: ui.Font,
+    mut cache: Map<MdMeasureKey, f32>,
+    measure: (str, ui.Font) -> f32,
+) -> f32 {
+    if s.is_empty() { return 0.0 }
+    let b: [u8] = s
+    let key = MdMeasureKey {
+        hash: std.hash.fnv1a(b),
+        len: b.len(),
+        font_bits: (font.face.to_u64() << 32u64) | font.effective_pt().to_bits().to_u64(),
+        font_extra: (font.feature_bits().to_u64() << 32u64) | font.measure_key().to_u64(),
+    }
+    if cache.lookup(key) is .Some(w) {
+        return w
+    }
+    let w = measure(s, font)
+    if cache.len() < 8192u64 {
+        cache.insert(key, w)
+    }
+    w
+}
+
 priv fn split_long_word(
     word: str,
     font: ui.Font,
     max_w: f32,
+    mut cache: Map<MdMeasureKey, f32>,
     measure: (str, ui.Font) -> f32,
 ) -> Vec<str> {
     let out: Vec<str> = []
@@ -751,7 +789,7 @@ priv fn split_long_word(
             let nxt = if cur + step <= n { cur + step } else { n }
             let seg = ""
             seg.push(word[start..nxt])
-            if measure(seg, font) > max_w && last_good > start {
+            if md_measure_cached(seg, font, mut cache, measure) > max_w && last_good > start {
                 break
             }
             last_good = nxt
@@ -818,6 +856,7 @@ priv fn wrap_runs_into_lines(
     force_bold: bool,
     in_quote: bool,
     align: md.Align,
+    mut cache: Map<MdMeasureKey, f32>,
     measure: (str, ui.Font) -> f32,
 ) -> Vec<MdLaidLine> {
     let atoms = tokenize_runs(runs, base_pt, is_heading, heading_lvl, force_bold)
@@ -841,14 +880,13 @@ priv fn wrap_runs_into_lines(
                 ai += 1u64
                 continue
             }
-            let sw = measure(" ", atom.font)
+            let sw = md_measure_cached(" ", atom.font, mut cache, measure)
             if line_w + sw <= max_w {
                 let last = cur_spans.len() - 1u64
                 if same_span_attrs(cur_spans[last], atom) {
                     cur_spans[last].text.push(" ")
-                    let new_w = measure(cur_spans[last].text, cur_spans[last].font)
-                    cur_spans[last].w = new_w
-                    line_w = cur_spans[last].x + new_w
+                    cur_spans[last].w += sw
+                    line_w += sw
                 } else {
                     cur_spans.push(MdLaidSpan {
                         text: " ",
@@ -871,27 +909,29 @@ priv fn wrap_runs_into_lines(
         while cluster_end < n_atoms && !atoms[cluster_end].is_space && !atoms[cluster_end].is_break {
             cluster_end += 1u64
         }
+        let cluster_ws: Vec<f32> = Vec.with_capacity<f32>(cluster_end - ai)
         let cluster_w: f32 = 0.0
         for ci in ai..cluster_end {
             let ca = atoms[ci].clone()
-            let tw = measure(ca.text, ca.font)
-            cluster_w += if ca.code_pill { tw + pill_pad * 2.0 } else { tw }
+            let tw = md_measure_cached(ca.text, ca.font, mut cache, measure)
+            let fw = if ca.code_pill { tw + pill_pad * 2.0 } else { tw }
+            cluster_ws.push(fw)
+            cluster_w += fw
         }
         if !cur_spans.is_empty() && line_w + cluster_w > max_w {
             flush_wrapped_line(mut cur_spans, mut lines, start_x, max_w, line_h, align, mut y, mut line_w)
         }
         for ci in ai..cluster_end {
             let ca = atoms[ci].clone()
-            let tw = measure(ca.text, ca.font)
-            let full_w = if ca.code_pill { tw + pill_pad * 2.0 } else { tw }
+            let full_w = cluster_ws[ci - ai]
             if full_w > max_w && ca.text.len() > 1u64 {
                 let avail_piece = if ca.code_pill && max_w > pill_pad * 2.0 + 16.0 { max_w - pill_pad * 2.0 } else { max_w }
-                let pieces = split_long_word(ca.text, ca.font, avail_piece, measure)
+                let pieces = split_long_word(ca.text, ca.font, avail_piece, mut cache, measure)
                 for pi in 0u64..pieces.len() {
                     if pi > 0u64 && !cur_spans.is_empty() {
                         flush_wrapped_line(mut cur_spans, mut lines, start_x, max_w, line_h, align, mut y, mut line_w)
                     }
-                    let pw = measure(pieces[pi], ca.font)
+                    let pw = md_measure_cached(pieces[pi], ca.font, mut cache, measure)
                     let eff_w = if ca.code_pill { pw + pill_pad * 2.0 } else { pw }
                     cur_spans.push(MdLaidSpan {
                         text: pieces[pi].clone(),
@@ -909,9 +949,8 @@ priv fn wrap_runs_into_lines(
             } else if !cur_spans.is_empty() && same_span_attrs(cur_spans[cur_spans.len() - 1u64], ca) {
                 let last = cur_spans.len() - 1u64
                 cur_spans[last].text.push(ca.text)
-                let new_w = measure(cur_spans[last].text, cur_spans[last].font)
-                cur_spans[last].w = new_w
-                line_w = cur_spans[last].x + new_w
+                cur_spans[last].w += full_w
+                line_w += full_w
             } else {
                 cur_spans.push(MdLaidSpan {
                     text: ca.text,
@@ -940,6 +979,7 @@ priv fn measure_runs_natural_w(
     runs: [MdRun],
     base_pt: f32,
     force_bold: bool,
+    mut cache: Map<MdMeasureKey, f32>,
     measure: (str, ui.Font) -> f32,
 ) -> f32 {
         let total: f32 = 0.0
@@ -947,7 +987,7 @@ priv fn measure_runs_natural_w(
             let r = runs[i].clone()
             if r.kind == MdRunKind.HardBreak { continue }
             let font = run_font(r, base_pt, false, 0u64, force_bold)
-            let w = measure(r.text, font)
+            let w = md_measure_cached(r.text, font, mut cache, measure)
             total += if r.kind == MdRunKind.Code { w + 10.0 } else { w }
         }
         total
@@ -974,20 +1014,26 @@ priv fn find_image_idx_by_path(images: [ImageAsset], path: str) -> Option<u64> {
     .None
 }
 
-pub fn layout_markdown_doc(
+pub fn md_preview_dims(pane_w: f32) -> (f32, f32) {
+    let pad_x: f32 = if pane_w > 520.0 { MD_PAD_X } else if pane_w > 260.0 { 20.0 } else { 12.0 }
+    let inner_w = if pane_w > pad_x * 2.0 + 80.0 { pane_w - pad_x * 2.0 } else { 80.0 }
+    let content_w = if inner_w > MD_CONTENT_MAX_W { MD_CONTENT_MAX_W } else { inner_w }
+    let origin_x = (pane_w - content_w) * 0.5
+    (content_w, origin_x)
+}
+
+pub fn layout_markdown_doc_cached(
     doc: MdDoc,
     images: [ImageAsset],
     pane_w: f32,
     base_font_size: u64,
     cell_w: f32,
+    mut cache: Map<MdMeasureKey, f32>,
     measure: (str, ui.Font) -> f32,
 ) -> MdLaidDoc {
     let base_pt = base_font_size.to_f32()
     let body_lh = (base_pt * 1.56).to_u64().to_f32()
-    let pad_x: f32 = if pane_w > 520.0 { MD_PAD_X } else if pane_w > 260.0 { 20.0 } else { 12.0 }
-    let inner_w = if pane_w > pad_x * 2.0 + 80.0 { pane_w - pad_x * 2.0 } else { 80.0 }
-    let content_w = if inner_w > MD_CONTENT_MAX_W { MD_CONTENT_MAX_W } else { inner_w }
-    let origin_x = (pane_w - content_w) * 0.5
+    let (content_w, origin_x) = md_preview_dims(pane_w)
     let y: f32 = MD_PAD_Y
     let laid_blocks: Vec<MdLaidBlock> = []
 
@@ -1024,6 +1070,7 @@ pub fn layout_markdown_doc(
                     false,
                     quote_depth > 0u64,
                     .None,
+                    mut cache,
                     measure,
                 )
                 let text_h = lines.len().to_f32() * h_lh
@@ -1069,6 +1116,7 @@ pub fn layout_markdown_doc(
                     false,
                     quote_depth > 0u64,
                     .None,
+                    mut cache,
                     measure,
                 )
                 let rects: Vec<MdLaidRect> = []
@@ -1092,7 +1140,7 @@ pub fn layout_markdown_doc(
                         .Ordered { num } => {
                             let lbl = "${num}."
                             let mf = ui.Font.sized(base_pt - 1.0, FACE_CODE)
-                            let lw = measure(lbl, mf)
+                            let lw = md_measure_cached(lbl, mf, mut cache, measure)
                             let ox = if x0 > lw + 6.0 { x0 - lw - 6.0 } else { origin_x }
                             if !lines.is_empty() {
                                 lines[0u64].spans.push(MdLaidSpan {
@@ -1164,7 +1212,7 @@ pub fn layout_markdown_doc(
                 let code_font = ui.Font.sized(code_pt, FACE_CODE)
                 let code_bold = ui.Font.sized(code_pt, FACE_CODE_BOLD)
                 let code_italic = ui.Font.sized(code_pt, FACE_CODE_ITALIC)
-                let cw_m = measure("M", code_font)
+                let cw_m = md_measure_cached("M", code_font, mut cache, measure)
                 let cw = if cw_m > 4.0 && cw_m < 32.0 { cw_m } else if cell_w > 4.0 { cell_w } else { code_pt * 0.6 }
                 let pad_cx: f32 = 14.0
                 let pad_cy: f32 = 12.0
@@ -1175,7 +1223,7 @@ pub fn layout_markdown_doc(
                 let cy = block_y + pad_cy
                 if !lang.is_empty() {
                     let lf = ui.Font.sized(if code_pt > 11.0 { code_pt - 2.0 } else { 10.0 }, FACE_CODE)
-                    let lw = measure(lang, lf)
+                    let lw = md_measure_cached(lang, lf, mut cache, measure)
                     let lang_x = x0 + avail_w - pad_cx - lw
                     let lx = if lang_x > x0 + pad_cx { lang_x } else { x0 + pad_cx }
                     laid_lines.push(MdLaidLine {
@@ -1312,11 +1360,11 @@ pub fn layout_markdown_doc(
                 let cell_py: f32 = 8.0
                 let col_ws: Vec<f32> = Vec.filled<f32>(ncols, 64.0)
                 for ci in 0u64..ncols {
-                    let hw = if ci < header.len() { measure_runs_natural_w(header[ci].view_of(), base_pt, true, measure) + cell_px * 2.0 } else { 64.0 }
+                    let hw = if ci < header.len() { measure_runs_natural_w(header[ci].view_of(), base_pt, true, mut cache, measure) + cell_px * 2.0 } else { 64.0 }
                     if hw > col_ws[ci] { col_ws[ci] = hw }
                     for ri in 0u64..rows.len() {
                         if ci < rows[ri].len() {
-                            let rw = measure_runs_natural_w(rows[ri][ci].view_of(), base_pt, false, measure) + cell_px * 2.0
+                            let rw = measure_runs_natural_w(rows[ri][ci].view_of(), base_pt, false, mut cache, measure) + cell_px * 2.0
                             if rw > col_ws[ci] { col_ws[ci] = rw }
                         }
                     }
@@ -1369,6 +1417,7 @@ pub fn layout_markdown_doc(
                             true,
                             quote_depth > 0u64,
                             aligns[ci],
+                            mut cache,
                             measure,
                         )
                     } else {
@@ -1413,6 +1462,7 @@ pub fn layout_markdown_doc(
                                 false,
                                 quote_depth > 0u64,
                                 aligns[ci],
+                                mut cache,
                                 measure,
                             )
                         } else {
@@ -1495,7 +1545,7 @@ pub fn layout_markdown_doc(
                 if !placed {
                     let lbl = if !alt.is_empty() { "Image: ${alt}" } else { "Image: ${raw_src}" }
                     let lf = ui.Font.sized(if base_pt > 12.0 { base_pt - 1.0 } else { base_pt }, FACE_CHROME)
-                    let lw = measure(lbl, lf)
+                    let lw = md_measure_cached(lbl, lf, mut cache, measure)
                     let box_w = if lw + 24.0 < avail_w { lw + 24.0 } else { avail_w }
                     let box_h: f32 = body_lh + 14.0
                     let bx = if centered && avail_w > box_w { x0 + (avail_w - box_w) * 0.5 } else { x0 }
@@ -1559,9 +1609,22 @@ pub fn layout_markdown_doc(
     let total_h = y + MD_PAD_Y
     MdLaidDoc {
         content_w,
+        origin_x,
         total_h,
         blocks: laid_blocks,
     }
+}
+
+pub fn layout_markdown_doc(
+    doc: MdDoc,
+    images: [ImageAsset],
+    pane_w: f32,
+    base_font_size: u64,
+    cell_w: f32,
+    measure: (str, ui.Font) -> f32,
+) -> MdLaidDoc {
+    let cache: Map<MdMeasureKey, f32> = Map.new()
+    layout_markdown_doc_cached(doc, images, pane_w, base_font_size, cell_w, mut cache, measure)
 }
 
 pub fn fallback_measure_text(s: str, font: ui.Font) -> f32 {
@@ -1691,27 +1754,46 @@ pub fn editor_ensure_md_previews_with(
             ed.md_cache[ci].revision = rev
             ed.md_cache[ci].doc = doc
             ed.md_cache[ci].pane_w = 0.0
+            ed.md_cache[ci].content_w_px = 0u64
         }
+        let (eff_content_w, _) = md_preview_dims(pane_w)
+        let content_w_px = eff_content_w.to_u64()
         let isig = md_images_sig(ed.md_cache[ci].doc, ed.images.view_of())
-        let need_layout = need_parse
-            || ed.md_cache[ci].pane_w != pane_w
-            || ed.md_cache[ci].font_size != fsize
+        let cell_w_bits = m.cell_w.to_bits()
+        let scale_bits = m.scale.to_bits()
+        let font_metrics_changed = ed.md_cache[ci].font_size != fsize
             || ed.md_cache[ci].font_rev != frev
+            || ed.md_cache[ci].cell_w_bits != cell_w_bits
+            || ed.md_cache[ci].scale_bits != scale_bits
+        if font_metrics_changed {
+            ed.md_cache[ci].width_cache = Map.new()
+        }
+        let need_layout = need_parse
+            || ed.md_cache[ci].content_w_px != content_w_px
+            || font_metrics_changed
             || ed.md_cache[ci].image_sig != isig
         if need_layout {
-            let laid = layout_markdown_doc(
+            let wcache = std.mem.replace(mut ed.md_cache[ci].width_cache, Map.new())
+            let laid = layout_markdown_doc_cached(
                 ed.md_cache[ci].doc,
                 ed.images.view_of(),
                 pane_w,
                 fsize,
                 m.cell_w,
+                mut wcache,
                 measure,
             )
+            ed.md_cache[ci].width_cache = move wcache
             ed.md_cache[ci].pane_w = pane_w
+            ed.md_cache[ci].content_w_px = content_w_px
             ed.md_cache[ci].font_size = fsize
             ed.md_cache[ci].font_rev = frev
+            ed.md_cache[ci].cell_w_bits = cell_w_bits
+            ed.md_cache[ci].scale_bits = scale_bits
             ed.md_cache[ci].image_sig = isig
             ed.md_cache[ci].laid = laid
+        } else {
+            ed.md_cache[ci].pane_w = pane_w
         }
         ed.splits[si].preview_content_h = ed.md_cache[ci].laid.total_h
         clamp_preview_scroll(mut ed.splits[si])
@@ -1720,9 +1802,21 @@ pub fn editor_ensure_md_previews_with(
 
 pub fn editor_ensure_md_previews_host(mut ed: Editor, m: Metrics, sh: ui.Window) needs { std.sys.Fs, ui.WindowHost } {
     let ht = sh.host_text()
-    editor_ensure_md_previews_with(mut ed, m) { s, font =>
+    let code_pt = ed.config.code_font_size.to_f32()
+    let cw = m.cell_w
+    let m_host = Metrics {
+        vp_w: m.vp_w,
+        vp_h: m.vp_h,
+        cell_w: m.cell_w,
+        cell_h: m.cell_h,
+        chrome_h: m.chrome_h,
+        scale: sh.ui_scale(),
+    }
+    editor_ensure_md_previews_with(mut ed, m_host) { s, font =>
         if s.is_empty() {
             0.0
+        } else if (font.face == FACE_CODE || font.face == FACE_CODE_BOLD || font.face == FACE_CODE_ITALIC) && cw > 4.0 && code_pt > 4.0 {
+            char_count(s).to_f32() * cw * (font.effective_pt() / code_pt)
         } else {
             let gm = ht.line(font, std.bytes.of_str(s), 0u32, s.len().to_u32())
             if gm.w > 0.0 { gm.w } else { fallback_measure_text(s, font) }
@@ -1777,7 +1871,8 @@ priv fn md_span_color(t: Theme, span: MdLaidSpan) -> ui.Color {
     }
 }
 
-priv fn paint_md_rect(r: MdLaidRect, scroll_y: f32, t: Theme, mut v: ui.View<Msg>) {
+priv fn paint_md_rect(r: MdLaidRect, dx: f32, scroll_y: f32, t: Theme, mut v: ui.View<Msg>) {
+    let rx = r.x + dx
     let ry = r.y - scroll_y
     let rad = if r.radius > 0.0 {
         if t.radius < r.radius { t.radius } else { r.radius }
@@ -1787,14 +1882,14 @@ priv fn paint_md_rect(r: MdLaidRect, scroll_y: f32, t: Theme, mut v: ui.View<Msg
     match r.role {
         .Surface => {
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect.new(r.x, ry, r.w, r.h),
+                at: ui.Rect.new(rx, ry, r.w, r.h),
                 fill: t.surface,
                 radius: rad,
             })
         }
         .CodeBg => {
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect.new(r.x, ry, r.w, r.h),
+                at: ui.Rect.new(rx, ry, r.w, r.h),
                 fill: t.surface,
                 radius: rad,
                 border_w: r.border_w,
@@ -1803,20 +1898,20 @@ priv fn paint_md_rect(r: MdLaidRect, scroll_y: f32, t: Theme, mut v: ui.View<Msg
         }
         .RuleLine => {
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect.new(r.x, ry, r.w, r.h),
+                at: ui.Rect.new(rx, ry, r.w, r.h),
                 fill: t.line,
             })
         }
         .QuoteBar => {
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect.new(r.x, ry, r.w, r.h),
+                at: ui.Rect.new(rx, ry, r.w, r.h),
                 fill: t.line,
                 radius: rad,
             })
         }
         .CheckBoxEmpty => {
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect.new(r.x, ry, r.w, r.h),
+                at: ui.Rect.new(rx, ry, r.w, r.h),
                 fill: ui.Color.clear(),
                 radius: rad,
                 border_w: r.border_w,
@@ -1825,14 +1920,14 @@ priv fn paint_md_rect(r: MdLaidRect, scroll_y: f32, t: Theme, mut v: ui.View<Msg
         }
         .CheckBoxFilled => {
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect.new(r.x, ry, r.w, r.h),
+                at: ui.Rect.new(rx, ry, r.w, r.h),
                 fill: t.accent,
                 radius: rad,
             })
         }
         .TableBorder => {
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect.new(r.x, ry, r.w, r.h),
+                at: ui.Rect.new(rx, ry, r.w, r.h),
                 fill: ui.Color.clear(),
                 radius: rad,
                 border_w: r.border_w,
@@ -1841,7 +1936,7 @@ priv fn paint_md_rect(r: MdLaidRect, scroll_y: f32, t: Theme, mut v: ui.View<Msg
         }
         .CodePill => {
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect.new(r.x, ry, r.w, r.h),
+                at: ui.Rect.new(rx, ry, r.w, r.h),
                 fill: t.surface,
                 radius: rad,
                 border_w: 1.0,
@@ -1850,13 +1945,13 @@ priv fn paint_md_rect(r: MdLaidRect, scroll_y: f32, t: Theme, mut v: ui.View<Msg
         }
         .Underline => {
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect.new(r.x, ry, r.w, r.h),
+                at: ui.Rect.new(rx, ry, r.w, r.h),
                 fill: t.syn_link,
             })
         }
         .Strike => {
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect.new(r.x, ry, r.w, r.h),
+                at: ui.Rect.new(rx, ry, r.w, r.h),
                 fill: t.muted,
             })
         }
@@ -1891,6 +1986,8 @@ pub fn draw_markdown_preview_split(
         if editor_find_md_cache_idx(ed, sid) is .Some(ci) {
             let blocks = ed.md_cache[ci].laid.blocks.view_of()
             let total_h = ed.md_cache[ci].laid.total_h
+            let (_, cur_origin_x) = md_preview_dims(pane_w)
+            let dx = cur_origin_x - ed.md_cache[ci].laid.origin_x
             let visible_imgs: Vec<MdLaidImage> = []
 
             for bi in 0u64..blocks.len() {
@@ -1901,7 +1998,7 @@ pub fn draw_markdown_preview_split(
 
                 let rects = blocks[bi].rects.view_of()
                 for ri in 0u64..rects.len() {
-                    paint_md_rect(rects[ri], scroll_y, t, mut v)
+                    paint_md_rect(rects[ri], dx, scroll_y, t, mut v)
                 }
 
                 let lines = blocks[bi].lines.view_of()
@@ -1912,9 +2009,10 @@ pub fn draw_markdown_preview_split(
                     let spans = lines[li].spans.view_of()
                     for si in 0u64..spans.len() {
                         let sp = spans[si].clone()
+                        let spx = sp.x + dx
                         if sp.code_pill {
                             let _ = v.paint_rect(ui.PaintRect {
-                                at: ui.Rect.new(sp.x, ly + 1.0, sp.w, lh - 2.0),
+                                at: ui.Rect.new(spx, ly + 1.0, sp.w, lh - 2.0),
                                 fill: t.surface,
                                 radius: pill_rad,
                                 border_w: 1.0,
@@ -1923,17 +2021,17 @@ pub fn draw_markdown_preview_split(
                         }
                         if sp.underline {
                             let _ = v.paint_rect(ui.PaintRect {
-                                at: ui.Rect.new(sp.x, ly + lh - 3.0, sp.w, 1.0),
+                                at: ui.Rect.new(spx, ly + lh - 3.0, sp.w, 1.0),
                                 fill: t.syn_link,
                             })
                         }
                         if sp.strike {
                             let _ = v.paint_rect(ui.PaintRect {
-                                at: ui.Rect.new(sp.x, ly + lh * 0.52, sp.w, 1.0),
+                                at: ui.Rect.new(spx, ly + lh * 0.52, sp.w, 1.0),
                                 fill: t.muted,
                             })
                         }
-                        let tx = if sp.code_pill { sp.x + 5.0 } else { sp.x }
+                        let tx = if sp.code_pill { spx + 5.0 } else { spx }
                         let tw = if sp.code_pill { sp.w } else { sp.w + 8.0 }
                         let _ = v.paint_text(sp.text, ui.PaintText {
                             at: ui.Rect.new(tx, ly, tw, lh),
@@ -1945,7 +2043,8 @@ pub fn draw_markdown_preview_split(
 
                 let imgs = blocks[bi].images.view_of()
                 for ii in 0u64..imgs.len() {
-                    visible_imgs.push(imgs[ii])
+                    let im = imgs[ii]
+                    visible_imgs.push(MdLaidImage { x: im.x + dx, y: im.y, w: im.w, h: im.h, image_idx: im.image_idx })
                 }
             }
 
