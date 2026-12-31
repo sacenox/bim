@@ -89,7 +89,13 @@ priv fn list_dir_sorted(dir: str, respect_gitignore: bool) -> Vec<(str, str, boo
         let name = e.name.to_str_lossy()
         if should_skip_always(name) { continue }
         let path = e.path.to_str_lossy()
-        let is_dir = e.kind == std.sys.FileKind.Dir
+        let is_dir = if e.kind == std.sys.FileKind.Dir {
+            true
+        } else if e.kind == std.sys.FileKind.Symlink {
+            fs_is_dir_follow(path)
+        } else {
+            false
+        }
         if is_dir {
             dirs.push((path, name, true))
         } else {
@@ -230,10 +236,7 @@ priv fn prune_missing_expanded(mut t: TreeState) needs { std.sys.Fs } {
     let items = t.expanded.items_view()
     for i in 0u64..items.len() {
         let p = items[i].clone()
-        let keep = match try std.sys.Fs.stat(p) {
-            .Ok(st) => st.kind == std.sys.FileKind.Dir
-            .Err(_) => false
-        }
+        let keep = fs_is_dir_follow(p)
         if !keep {
             stale.push(p)
         }

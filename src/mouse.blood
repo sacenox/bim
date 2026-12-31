@@ -252,6 +252,13 @@ pub fn pointer_cursor_for(ed: Editor, m: Metrics, ms: MouseState) -> ui.PointerC
             let body_h = workspace_body_h(ed, m)
             if ms.y < body_h + STATUSLINE_H && ms.x >= m.vp_w - 38.0 && ms.x <= m.vp_w - 10.0 {
                 .Pointer
+            } else if ed.mode == Mode.Command
+                && ed.cmd_comp.active
+                && ed.cmd_comp.items.len() > 1u64
+                && ms.y >= body_h + STATUSLINE_H
+                && ms.y < body_h + STATUSLINE_H + CMDCOMP_H
+            {
+                .Pointer
             } else {
                 .Default
             }
@@ -483,6 +490,11 @@ pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.But
         .Sidebar => {
             ms.drag = .None
             if button == ui.Button.Left {
+                if ed.mode == Mode.Command || ed.mode == Mode.Search {
+                    ed.mode = .Normal
+                    ed.cmdline = ""
+                    editor_clear_cmd_comp(mut ed)
+                }
                 ed.focus = .Tree
                 return .ForwardToScene
             }

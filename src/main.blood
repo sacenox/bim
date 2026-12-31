@@ -137,14 +137,9 @@ priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, bool, bool, Option<
                 }
             }
         }
-        let st_r = try std.sys.Fs.stat(a)
-        if st_r is .Ok(st) {
-            if st.kind == std.sys.FileKind.Dir {
-                let res = std.sys.Fs.resolve(a) catch { std.sys.IoError { .. } => a.clone() }
-                dir_override = .Some(res)
-            } else {
-                files.push(a)
-            }
+        if fs_is_dir_follow(a) {
+            let res = std.sys.Fs.resolve(a) catch { std.sys.IoError { .. } => a.clone() }
+            dir_override = .Some(res)
         } else {
             files.push(a)
         }

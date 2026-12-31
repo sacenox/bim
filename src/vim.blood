@@ -789,10 +789,7 @@ priv fn handle_window_key(mut ed: Editor, key: ui.KeyIn) needs { std.sys.Fs } {
 }
 
 priv fn cmd_comp_clear(mut ed: Editor) {
-    ed.cmd_comp.active = false
-    ed.cmd_comp.orig_cmdline = ""
-    ed.cmd_comp.items.clear()
-    ed.cmd_comp.selected = 0u64
+    editor_clear_cmd_comp(mut ed)
 }
 
 priv fn enter_command_mode(mut ed: Editor) {
@@ -912,10 +909,7 @@ pub fn cmdline_collect_path_completions(ed: Editor, cmdline: str) -> Vec<CmdComp
         let is_dir = if entries[ei].kind == std.sys.FileKind.Dir {
             true
         } else if entries[ei].kind == std.sys.FileKind.Symlink {
-            match try std.sys.Fs.stat(std.path.join(search_dir, name)) {
-                .Ok(st) => st.kind == std.sys.FileKind.Dir
-                .Err(_) => false
-            }
+            fs_is_dir_follow(std.path.join(search_dir, name))
         } else {
             false
         }
@@ -1028,11 +1022,7 @@ pub fn exec_ex_command(mut ed: Editor, raw_cmd: str) needs { std.sys.Env, std.sy
             let _ = editor_reload_active(mut ed, force)
         } else {
             let resolved = resolve_user_path(editor_active_cwd(ed), arg)
-            let is_dir = match try std.sys.Fs.stat(resolved) {
-                .Ok(st) => st.kind == std.sys.FileKind.Dir
-                .Err(_) => false
-            }
-            if is_dir {
+            if fs_is_dir_follow(resolved) {
                 editor_explore_dir(mut ed, arg)
             } else {
                 editor_open_path(mut ed, expand_tilde(arg))
@@ -1046,11 +1036,7 @@ pub fn exec_ex_command(mut ed: Editor, raw_cmd: str) needs { std.sys.Env, std.sy
             editor_vsplit(mut ed, .None)
         } else {
             let resolved = resolve_user_path(editor_active_cwd(ed), arg)
-            let is_dir = match try std.sys.Fs.stat(resolved) {
-                .Ok(st) => st.kind == std.sys.FileKind.Dir
-                .Err(_) => false
-            }
-            if is_dir {
+            if fs_is_dir_follow(resolved) {
                 editor_explore_dir(mut ed, arg)
             } else {
                 editor_vsplit(mut ed, .Some(expand_tilde(arg)))
