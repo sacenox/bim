@@ -42,6 +42,7 @@ priv fn pending_label(ed: Editor) -> str {
         .Yank => "y"
         .Register => "\""
         .Leader => leader_key_label(ed.config.leader_key)
+        .Tab => "${leader_key_label(ed.config.leader_key)}t"
         .Window => "Ctrl-w"
         .Go => "g"
         .FindChar { forward, till } => if forward { if till { "t" } else { "f" } } else { if till { "T" } else { "F" } }
@@ -1037,7 +1038,8 @@ pub fn point_in_inline_hunk_bar(ed: Editor, m: Metrics, split_idx: u64, bi: u64,
         .Some(wc) => compute_inline_hunk_overlay_y(ed.wrap_cache[wc].rows.view_of(), hunk, m.cell_h, body_h, ov_h)
         .None => TEXT_PAD_TOP + m.cell_h * 2.0
     }
-    y >= top_y && y <= top_y + ov_h
+    let ly = y - workspace_top_y(ed)
+    ly >= top_y && ly <= top_y + ov_h
 }
 
 priv fn draw_inline_prompt_card(
@@ -2813,6 +2815,174 @@ priv fn draw_config_overlay(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn truncate_tab_title(title: str, max_chars: u64) -> str {
+    let n = char_count(title)
+    if max_chars == 0u64 || n <= max_chars {
+        return title.clone()
+    }
+    if max_chars <= 3u64 {
+        return slice_chars(title, 0u64, max_chars)
+    }
+    let out = slice_chars(title, 0u64, max_chars - 3u64)
+    out.push("...")
+    out
+}
+
+priv fn draw_tabbar(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
+    let layout = compute_tabbar_layout(ed, m)
+    if !layout.visible { return }
+
+    let t = ed.theme
+    let pt = if ed.config.chrome_font_size > 1u64 { (ed.config.chrome_font_size - 1u64).to_f32() } else { 12.0 }
+    let bar_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        clip_children: true,
+    })
+    let sep_st = v.style(ui.Style { bg: .Some(t.line) })
+    let act_bg_st = v.style(ui.Style {
+        bg: .Some(t.bg),
+        clip_children: true,
+    })
+    let inact_bg_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        clip_children: true,
+    })
+    let hov_bg_st = v.style(ui.Style {
+        bg: .Some(t.raised),
+        clip_children: true,
+    })
+    let act_top_st = v.style(ui.Style { bg: .Some(t.accent) })
+    let act_txt_st = v.style(ui.Style {
+        color: .Some(t.fg),
+        font: ui.Font.sized(pt, FACE_CHROME_BOLD),
+    })
+    let hov_txt_st = v.style(ui.Style {
+        color: .Some(t.fg),
+        font: ui.Font.sized(pt, FACE_CHROME),
+    })
+    let inact_txt_st = v.style(ui.Style {
+        color: .Some(t.muted),
+        font: ui.Font.sized(pt, FACE_CHROME),
+    })
+    let dirty_dot_st = v.style(ui.Style {
+        bg: .Some(t.git_mod),
+        radius: 3.0,
+    })
+    let close_plain_st = v.style(ui.Style { radius: t.radius })
+    let close_hov_act_st = v.style(ui.Style {
+        bg: .Some(t.raised),
+        radius: t.radius,
+    })
+    let close_hov_inact_st = v.style(ui.Style {
+        bg: .Some(t.selection),
+        radius: t.radius,
+    })
+    let plus_plain_st = v.style(ui.Style {})
+    let plus_hov_st = v.style(ui.Style { bg: .Some(t.raised) })
+    let char_px = pt * 0.64
+
+    v.row("tabbar", ui.Box { h: .Fixed { pt: TABBAR_CONTENT_H }, align: .Center, style: bar_st }) { mut v =>
+        for si in 0u64..layout.slots.len() {
+            let slot = layout.slots[si].clone()
+            let is_active = slot.tab_idx == ed.active_tab
+            let is_hov_tab = ed.hover_tab == TabBarHit.Tab { idx: slot.tab_idx }
+                || ed.hover_tab == TabBarHit.TabClose { idx: slot.tab_idx }
+            let is_hov_close = ed.hover_tab == TabBarHit.TabClose { idx: slot.tab_idx }
+            let tab_bg = if is_active {
+                act_bg_st
+            } else if is_hov_tab {
+                hov_bg_st
+            } else {
+                inact_bg_st
+            }
+            let left_edge = is_active && si > 0u64
+            let right_edge = is_active
+            let pad_l = if left_edge && TAB_PAD_L >= 1.0 { TAB_PAD_L - 1.0 } else { TAB_PAD_L }
+            let pad_r = if right_edge && TAB_PAD_R >= 1.0 { TAB_PAD_R - 1.0 } else { TAB_PAD_R }
+            let dirty_w: f32 = if slot.dirty { TAB_DIRTY_RESERVE } else { 0.0 }
+            let reserve = TAB_PAD_L + dirty_w + TAB_CLOSE_GAP + TAB_CLOSE_W + TAB_PAD_R
+            let avail_txt_w = if slot.w > reserve { slot.w - reserve } else { 12.0 }
+            let max_chars = if char_px > 1.0 { (avail_txt_w / char_px).to_u64() } else { 8u64 }
+            let max_chars_clamped = if max_chars < 3u64 { 3u64 } else { max_chars }
+            let label = truncate_tab_title(slot.title, max_chars_clamped)
+            let txt_st = if is_active {
+                act_txt_st
+            } else if is_hov_tab {
+                hov_txt_st
+            } else {
+                inact_txt_st
+            }
+
+            v.row_ix(si, ui.Box { w: .Fixed { pt: slot.w }, h: .Fill, style: tab_bg }) { mut v =>
+                if left_edge {
+                    v.rect("tb_el", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: sep_st })
+                }
+                v.col("tb_in", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    if is_active {
+                        v.rect("tb_top", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: act_top_st })
+                    } else {
+                        v.rect("tb_top", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 } })
+                    }
+                    v.row("tb_body", ui.Box {
+                        w: .Fill,
+                        h: .Fill,
+                        align: .Center,
+                        justify: .SpaceBetween,
+                        gap: TAB_CLOSE_GAP,
+                        pad: ui.Insets { left: pad_l, top: 0.0, right: pad_r, bottom: 1.0 },
+                    }) { mut v =>
+                        v.row("tb_l", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                            if slot.dirty {
+                                v.rect("tb_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dirty_dot_st })
+                            }
+                            v.text("tb_lbl", label, txt_st)
+                        }
+                        if slot.show_close {
+                            let c_st = if is_hov_close {
+                                if is_active { close_hov_act_st } else { close_hov_inact_st }
+                            } else {
+                                close_plain_st
+                            }
+                            let c_ico = if is_hov_close { ed.icons.tab_close } else { ed.icons.tab_close_muted }
+                            v.row("tb_x", ui.Box {
+                                w: .Fixed { pt: TAB_CLOSE_W },
+                                h: .Fixed { pt: TAB_CLOSE_W },
+                                align: .Center,
+                                justify: .Center,
+                                style: c_st,
+                            }) { mut v =>
+                                if !c_ico.is_none() {
+                                    v.image("tb_xi", ui.Size { w: 11.0, h: 11.0 }, c_ico)
+                                }
+                            }
+                        } else {
+                            v.rect("tb_xsp", ui.Box { w: .Fixed { pt: TAB_CLOSE_W }, h: .Fixed { pt: 1.0 } })
+                        }
+                    }
+                }
+                if right_edge {
+                    v.rect("tb_er", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: sep_st })
+                }
+            }
+        }
+        v.rect("tb_fill", ui.Box { w: .Fill, h: .Fill })
+        let plus_hov = ed.hover_tab == TabBarHit.NewTab
+        let plus_ico = if plus_hov { ed.icons.tab_plus_active } else { ed.icons.tab_plus }
+        v.row("tb_plus", ui.Box {
+            w: .Fixed { pt: layout.plus_w },
+            h: .Fill,
+            align: .Center,
+            justify: .Center,
+            style: if plus_hov { plus_hov_st } else { plus_plain_st },
+        }) { mut v =>
+            if !plus_ico.is_none() {
+                v.image("tb_pi", ui.Size { w: 13.0, h: 13.0 }, plus_ico)
+            }
+        }
+    }
+    v.rect("tabbar_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
+}
+
 pub fn draw_bim(app: AppView, mut v: ui.View<Msg>) {
     let ed = app.ed
     let m = app.m
@@ -2827,6 +2997,7 @@ pub fn draw_bim(app: AppView, mut v: ui.View<Msg>) {
 
     v.stack("app_root", ui.Box { h: .Fill, style: root_st }) { mut v =>
         v.col("shell", ui.Box { h: .Fill }) { mut v =>
+            draw_tabbar(ed, m, mut v)
             v.row("workspace", ui.Box { h: .Fill }) { mut v =>
                 if ed.tree.visible {
                     draw_sidebar(ed, m, body_h, mut v)

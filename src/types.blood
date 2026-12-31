@@ -11,6 +11,19 @@ pub struct SplitId {
 }
 
 @derive(Copy, Eq, Hash, Show)
+pub struct TabId {
+    pub raw: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TabBarHit {
+    None,
+    Tab { pub idx: u64 },
+    TabClose { pub idx: u64 },
+    NewTab,
+}
+
+@derive(Copy, Eq, Hash, Show)
 pub struct VideoId {
     pub raw: u64,
 }
@@ -360,6 +373,7 @@ pub enum PendingOp {
     Yank,
     Register,
     Leader,
+    Tab,
     Window,
     Go,
     FindChar { pub forward: bool, pub till: bool },

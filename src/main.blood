@@ -92,19 +92,25 @@ priv fn on_bim_live(mut app: AppView, move msg: Msg, move cmds: ui.Cmds<Msg>) ->
     cmds
 }
 
-priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, bool, bool, Option<u64>) needs { std.sys.Env, std.sys.Fs } {
+priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, bool, bool, bool, Option<u64>) needs { std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
     let dir_override: Option<str> = .None
     let files: Vec<str> = []
     let open_config = false
     let open_config_acp = false
     let open_agent = false
+    let open_tabs = false
     let start_line: Option<u64> = .None
     let i = 0u64
     while i < args.len() {
         let a = args[i].clone()
         if a == "--headless-render" || a == "--frames" || a == "--width" || a == "--height" {
             i += 2u64
+            continue
+        }
+        if a == "-p" {
+            open_tabs = true
+            i += 1u64
             continue
         }
         if a == "--config" {
@@ -150,7 +156,7 @@ priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, bool, bool, Option<
         }
         i += 1u64
     }
-    (dir_override, files, open_config, open_config_acp, open_agent, start_line)
+    (dir_override, files, open_config, open_config_acp, open_agent, open_tabs, start_line)
 }
 
 priv fn window_title_base(ed: Editor) -> str {
@@ -271,7 +277,7 @@ pub fn main() -> u8 {
         let _ = sh.set_min_size(640.0, 420.0)
 
         let cwd0 = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
-        let (dir_override, cli_files, open_config, open_config_acp, open_agent, start_line) = parse_cli_targets()
+        let (dir_override, cli_files, open_config, open_config_acp, open_agent, open_tabs, start_line) = parse_cli_targets()
         let cwd = match dir_override {
             .Some(d) => d
             .None => cwd0
@@ -291,6 +297,16 @@ pub fn main() -> u8 {
                 editor_open_path(mut ed, readme, OpenOptions { reveal_in_tree: false })
                 reveal_after_frame0 = .Some(readme)
             }
+        } else if open_tabs {
+            for fi in 0u64..cli_files.len() {
+                if fi == 0u64 {
+                    editor_open_path(mut ed, cli_files[fi], OpenOptions { reveal_in_tree: false })
+                } else {
+                    editor_new_tab(mut ed, .Some(cli_files[fi].clone()))
+                }
+            }
+            editor_switch_tab(mut ed, 0u64)
+            reveal_after_frame0 = .Some(editor_resolve_path(ed.cwd, cli_files[0u64]))
         } else {
             for fi in 0u64..cli_files.len() {
                 editor_open_path(mut ed, cli_files[fi], OpenOptions {
@@ -381,6 +397,7 @@ pub fn main() -> u8 {
         defer std.sync.Channel.release(move acp_ev_ch)
 
         let watcher_gitignore = app.ed.tree.respect_gitignore
+        let watcher_cwd = app.ed.cwd.clone()
         let watcher_opt: Option<watch.Watch> = .None
         let watch_events: Vec<watch.Event> = []
         let watch_overflows: Vec<watch.Overflow> = []
@@ -481,6 +498,7 @@ pub fn main() -> u8 {
                     if ev.kind == ui.engine.EV_BLUR {
                         mouse_cancel(mut mouse)
                         app.ed.hover_divider = .None
+                        app.ed.hover_tab = .None
                         scene.input_with(mut app, ui.Input.Cancel, draw_bim, on_bim)
                         dirty = true
                         continue
@@ -503,6 +521,7 @@ pub fn main() -> u8 {
                                 }
                                 let (route, changed) = mouse_move(mut app.ed, app.m, mut mouse, x, y)
                                 app.ed.hover_divider = mouse.hover_divider
+                                app.ed.hover_tab = mouse.hover_tab
                                 if route == MouseRoute.ForwardToScene {
                                     scene_hovered = true
                                     scene.input_with(mut app, inp, draw_bim, on_bim_live)
@@ -539,6 +558,7 @@ pub fn main() -> u8 {
                                 let route = mouse_down(mut app.ed, app.m, mut mouse, button, mods, x, y, t_ns)
                                 flush_clipboard_out(sh, mut app.ed)
                                 app.ed.hover_divider = mouse.hover_divider
+                                app.ed.hover_tab = mouse.hover_tab
                                 if route == MouseRoute.ForwardToScene {
                                     scene.input_with(mut app, inp, draw_bim, on_bim_live)
                                 }
@@ -557,6 +577,7 @@ pub fn main() -> u8 {
                                 let button = ui.engine.button_from_mods(ev.mods)
                                 let route = mouse_up(mut app.ed, app.m, mut mouse, button, x, y)
                                 app.ed.hover_divider = mouse.hover_divider
+                                app.ed.hover_tab = mouse.hover_tab
                                 if route == MouseRoute.ForwardToScene {
                                     scene.input_with(mut app, inp, draw_bim, on_bim_live)
                                 }
@@ -601,6 +622,7 @@ pub fn main() -> u8 {
                             .Cancel => {
                                 mouse_cancel(mut mouse)
                                 app.ed.hover_divider = .None
+                                app.ed.hover_tab = .None
                                 scene.input_with(mut app, inp, draw_bim, on_bim)
                                 dirty = true
                             }
@@ -648,8 +670,9 @@ pub fn main() -> u8 {
                     dirty = true
                 }
 
-                if app.ed.tree.respect_gitignore != watcher_gitignore {
+                if app.ed.tree.respect_gitignore != watcher_gitignore || app.ed.cwd != watcher_cwd {
                     watcher_gitignore = app.ed.tree.respect_gitignore
+                    watcher_cwd = app.ed.cwd.clone()
                     close_workspace_watcher(move watcher_opt)
                     watcher_opt = open_workspace_watcher(app.ed.cwd, watcher_gitignore)
                     editor_request_git_refresh(mut app.ed, false)
