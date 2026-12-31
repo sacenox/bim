@@ -9,6 +9,16 @@ pub const NUM_GUTTER_GAP: f32 = 8.0
 pub const NUM_GUTTER_COLS: u64 = 4u64
 pub const TEXT_GUTTER_GAP: f32 = 14.0
 pub const DIVIDER_GRAB_HALF: f32 = 4.0
+pub const TABBAR_CONTENT_H: f32 = 32.0
+pub const TABBAR_H: f32 = 33.0
+pub const TAB_PAD_L: f32 = 14.0
+pub const TAB_PAD_R: f32 = 8.0
+pub const TAB_CLOSE_W: f32 = 18.0
+pub const TAB_CLOSE_GAP: f32 = 6.0
+pub const TAB_DIRTY_RESERVE: f32 = 13.0
+pub const TAB_MIN_W: f32 = 84.0
+pub const TAB_MAX_W: f32 = 224.0
+pub const TAB_PLUS_W: f32 = 34.0
 pub const STATUSLINE_H: f32 = 31.0
 pub const CMDLINE_H: f32 = 29.0
 pub const CMDCOMP_H: f32 = 27.0
@@ -25,6 +35,7 @@ pub enum DividerId {
 @derive(Copy, Eq, Show)
 pub enum PointerZone {
     Overlay,
+    TabBar,
     StatusBar,
     Sidebar,
     Divider { pub id: DividerId },
@@ -33,6 +44,26 @@ pub enum PointerZone {
     SplitVideo { pub idx: u64 },
     SplitPreview { pub idx: u64 },
     SplitAgent { pub idx: u64 },
+}
+
+pub struct TabSlotLayout {
+    pub tab_idx: u64,
+    pub x: f32,
+    pub w: f32,
+    pub close_x: f32,
+    pub close_w: f32,
+    pub show_close: bool,
+    pub title: str,
+    pub dirty: bool,
+}
+
+pub struct TabBarLayout {
+    pub visible: bool = false,
+    pub bar_w: f32 = 0.0,
+    pub bar_h: f32 = 0.0,
+    pub slots: Vec<TabSlotLayout> = [],
+    pub plus_x: f32 = 0.0,
+    pub plus_w: f32 = 0.0,
 }
 
 @derive(Copy, Eq, Show)
@@ -84,6 +115,7 @@ pub struct MouseState {
     pub mods: ui.Mods = ui.Mods {},
     pub drag: MouseDrag = .None,
     pub hover_divider: Option<DividerId> = .None,
+    pub hover_tab: TabBarHit = .None,
     pub last_click_ns: u64 = 0u64,
     pub last_click_x: f32 = 0.0,
     pub last_click_y: f32 = 0.0,
@@ -135,10 +167,137 @@ pub fn cmdline_total_h(ed: Editor) -> f32 {
     CMDLINE_H + comp_h
 }
 
+pub fn tabbar_h(ed: Editor) -> f32 {
+    if ed.tabs.len() > 1u64 { TABBAR_H } else { 0.0 }
+}
+
+pub fn workspace_top_y(ed: Editor) -> f32 {
+    tabbar_h(ed)
+}
+
 pub fn workspace_body_h(ed: Editor, m: Metrics) -> f32 {
     let cmd_h = cmdline_total_h(ed)
-    let chrome = STATUSLINE_H + cmd_h
+    let chrome = tabbar_h(ed) + STATUSLINE_H + cmd_h
     if m.vp_h > chrome + 40.0 { m.vp_h - chrome } else { 40.0 }
+}
+
+pub fn compute_tabbar_layout(ed: Editor, m: Metrics) -> TabBarLayout {
+    if ed.tabs.len() <= 1u64 {
+        return TabBarLayout {}
+    }
+    let bar_w = if m.vp_w > 0.0 { m.vp_w } else { 0.0 }
+    let plus_w = if bar_w >= TAB_PLUS_W { TAB_PLUS_W } else { bar_w }
+    let plus_x = if bar_w > plus_w { bar_w - plus_w } else { 0.0 }
+    let tabs_avail = plus_x
+    let n = ed.tabs.len()
+    let titles = editor_tab_titles(ed)
+    let chrome_pt = if ed.config.chrome_font_size > 1u64 { (ed.config.chrome_font_size - 1u64).to_f32() } else { 12.0 }
+
+    let nat_widths: Vec<f32> = []
+    let dirties: Vec<bool> = []
+    let sum_nat: f32 = 0.0
+    for i in 0u64..n {
+        let dirty = editor_tab_is_dirty(ed, i)
+        dirties.push(dirty)
+        let dirty_w: f32 = if dirty { TAB_DIRTY_RESERVE } else { 0.0 }
+        let title_len = if i < titles.len() { char_count(titles[i]) } else { 0u64 }
+        let txt_w = title_len.to_f32() * (chrome_pt * 0.64) + 6.0
+        let raw_w = TAB_PAD_L + dirty_w + txt_w + TAB_CLOSE_GAP + TAB_CLOSE_W + TAB_PAD_R
+        let clamped = if raw_w < TAB_MIN_W { TAB_MIN_W } else if raw_w > TAB_MAX_W { TAB_MAX_W } else { raw_w }
+        let snapped = clamped.to_u64().to_f32()
+        nat_widths.push(snapped)
+        sum_nat += snapped
+    }
+
+    let hov_idx: Option<u64> = match ed.hover_tab {
+        .Tab { idx } => .Some(idx)
+        .TabClose { idx } => .Some(idx)
+        _ => .None
+    }
+
+    let slots: Vec<TabSlotLayout> = []
+    let x: f32 = 0.0
+    if sum_nat <= tabs_avail {
+        for i in 0u64..n {
+            let w = nat_widths[i]
+            let show_close = (i == ed.active_tab || hov_idx == .Some(i)) && w >= 80.0
+            let close_w = if show_close { TAB_CLOSE_W } else { 0.0 }
+            let close_x = if show_close { x + w - TAB_PAD_R - TAB_CLOSE_W } else { x + w }
+            let title = if i < titles.len() { titles[i].clone() } else { "[No Name]" }
+            slots.push(TabSlotLayout {
+                tab_idx: i,
+                x,
+                w,
+                close_x,
+                close_w,
+                show_close,
+                title,
+                dirty: dirties[i],
+            })
+            x += w
+        }
+    } else {
+        let avail_u = tabs_avail.to_u64()
+        let base_widths: Vec<u64> = []
+        let used_u = 0u64
+        for i in 0u64..n {
+            let w_u = if sum_nat > 0.0 { (tabs_avail * (nat_widths[i] / sum_nat)).to_u64() } else { 0u64 }
+            base_widths.push(w_u)
+            used_u += w_u
+        }
+        let rem = if avail_u > used_u { avail_u - used_u } else { 0u64 }
+        for i in 0u64..n {
+            let w = (base_widths[i] + if i < rem { 1u64 } else { 0u64 }).to_f32()
+            let show_close = (i == ed.active_tab || hov_idx == .Some(i)) && w >= 80.0
+            let close_w = if show_close { TAB_CLOSE_W } else { 0.0 }
+            let close_x = if show_close { x + w - TAB_PAD_R - TAB_CLOSE_W } else { x + w }
+            let title = if i < titles.len() { titles[i].clone() } else { "[No Name]" }
+            slots.push(TabSlotLayout {
+                tab_idx: i,
+                x,
+                w,
+                close_x,
+                close_w,
+                show_close,
+                title,
+                dirty: dirties[i],
+            })
+            x += w
+        }
+    }
+
+    TabBarLayout {
+        visible: true,
+        bar_w,
+        bar_h: TABBAR_H,
+        slots,
+        plus_x,
+        plus_w,
+    }
+}
+
+pub fn hit_test_tabbar(layout: TabBarLayout, x: f32, y: f32) -> TabBarHit {
+    if !layout.visible || y < 0.0 || y >= layout.bar_h || x < 0.0 || x >= layout.bar_w {
+        return .None
+    }
+    if x >= layout.plus_x && x < layout.plus_x + layout.plus_w {
+        return .NewTab
+    }
+    for i in 0u64..layout.slots.len() {
+        let slot = layout.slots[i].clone()
+        if x >= slot.x && x < slot.x + slot.w {
+            if slot.show_close
+                && x >= slot.close_x
+                && x <= slot.close_x + slot.close_w
+                && y >= 4.0
+                && y <= TABBAR_CONTENT_H - 4.0
+            {
+                return .TabClose { idx: slot.tab_idx }
+            }
+            return .Tab { idx: slot.tab_idx }
+        }
+    }
+    .None
 }
 
 pub fn sidebar_total_w(ed: Editor) -> f32 {
@@ -168,8 +327,12 @@ pub fn hit_test_zone(ed: Editor, m: Metrics, x: f32, y: f32) -> PointerZone {
     if ed.focus == Focus.Picker || ed.focus == Focus.Config || ed.focus == Focus.InlinePrompt {
         return .Overlay
     }
+    let top_y = workspace_top_y(ed)
+    if top_y > 0.0 && y < top_y {
+        return .TabBar
+    }
     let body_h = workspace_body_h(ed, m)
-    if y >= body_h {
+    if y >= top_y + body_h {
         return .StatusBar
     }
     if ed.tree.visible {
@@ -245,12 +408,19 @@ pub fn pointer_cursor_for(ed: Editor, m: Metrics, ms: MouseState) -> ui.PointerC
         .None => ()
     }
     match hit_test_zone(ed, m, ms.x, ms.y) {
+        .TabBar => {
+            let layout = compute_tabbar_layout(ed, m)
+            match hit_test_tabbar(layout, ms.x, ms.y) {
+                .None => .Default
+                _ => .Pointer
+            }
+        }
         .Divider { .. } => .ResizeEW
         .SplitText { in_gutter, .. } => if in_gutter { .Default } else { .Text }
         .Sidebar => .Pointer
         .StatusBar => {
-            let body_h = workspace_body_h(ed, m)
-            if ms.y < body_h + STATUSLINE_H && ms.x >= m.vp_w - 38.0 && ms.x <= m.vp_w - 10.0 {
+            let st_top = workspace_top_y(ed) + workspace_body_h(ed, m)
+            if ms.y >= st_top && ms.y < st_top + STATUSLINE_H && ms.x >= m.vp_w - 38.0 && ms.x <= m.vp_w - 10.0 {
                 .Pointer
             } else if ed.mode == Mode.Command
                 && ed.cmd_comp.active
@@ -265,7 +435,7 @@ pub fn pointer_cursor_for(ed: Editor, m: Metrics, ms: MouseState) -> ui.PointerC
         }
         .SplitVideo { idx } => {
             if video_layout_for_split(ed, m, idx) is .Some((_, layout)) {
-                match hit_test_video_pane(layout, ms.x, ms.y) {
+                match hit_test_video_pane(layout, ms.x, ms.y - workspace_top_y(ed)) {
                     .BarBg => .Default
                     _ => .Pointer
                 }
@@ -290,10 +460,11 @@ pub fn screen_to_text_pos(mut ed: Editor, m: Metrics, split_idx: u64, x: f32, y:
     let bounds = split_x_bounds(ed, m)
     if split_idx >= bounds.len() { return .None }
     let (sx, _) = bounds[split_idx]
-    let row_off = if y <= TEXT_PAD_TOP {
+    let ly = y - workspace_top_y(ed)
+    let row_off = if ly <= TEXT_PAD_TOP {
         0u64
     } else {
-        ((y - TEXT_PAD_TOP) / m.cell_h).to_u64()
+        ((ly - TEXT_PAD_TOP) / m.cell_h).to_u64()
     }
     let .Some(wc) = editor_ensure_split_wrap(mut ed, split_idx, row_off + 2u64) else { return .None }
     let row_count = ed.wrap_cache[wc].rows.len()
@@ -487,6 +658,39 @@ pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.But
             ms.drag = .None
             return .ForwardToScene
         }
+        .TabBar => {
+            ms.drag = .None
+            let layout = compute_tabbar_layout(ed, m)
+            let hit = hit_test_tabbar(layout, x, y)
+            if button == ui.Button.Middle {
+                match hit {
+                    .Tab { idx } | .TabClose { idx } => {
+                        editor_close_tab(mut ed, idx, false)
+                        ms.hover_tab = .None
+                    }
+                    _ => ()
+                }
+                return .Handled
+            }
+            if button == ui.Button.Left {
+                match hit {
+                    .Tab { idx } => {
+                        editor_switch_tab(mut ed, idx)
+                        ed.focus = .Editor
+                    }
+                    .TabClose { idx } => {
+                        editor_close_tab(mut ed, idx, false)
+                        ms.hover_tab = .None
+                    }
+                    .NewTab => {
+                        editor_new_tab(mut ed, .None)
+                        ms.hover_tab = .None
+                    }
+                    .None => ()
+                }
+            }
+            return .Handled
+        }
         .Sidebar => {
             ms.drag = .None
             if button == ui.Button.Left {
@@ -570,7 +774,7 @@ pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.But
                 ed.count_buf = 0u64
                 if video_layout_for_split(ed, m, idx) is .Some((vi, layout)) {
                     let vid = ed.videos[vi].id
-                    match hit_test_video_pane(layout, x, y) {
+                    match hit_test_video_pane(layout, x, y - workspace_top_y(ed)) {
                         .Canvas | .PlayPause => {
                             video_enqueue_cmd(mut ed.videos[vi], .TogglePlay)
                         }
@@ -714,9 +918,10 @@ pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.But
 }
 
 priv fn apply_text_drag(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f32) needs { std.sys.Fs } {
+    let ws_top = workspace_top_y(ed)
     let body_h = workspace_body_h(ed, m)
-    let top_y = TEXT_PAD_TOP
-    let bot_y = body_h
+    let top_y = ws_top + TEXT_PAD_TOP
+    let bot_y = ws_top + body_h
     let clamped_y = if y < top_y {
         top_y
     } else if y >= bot_y {
@@ -825,8 +1030,22 @@ pub fn mouse_move(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f32
         .Divider { id } => .Some(id)
         _ => .None
     }
-    let hover_changed = ms.hover_divider != next_hover
+    let next_tab_hover: TabBarHit = match zone {
+        .TabBar => {
+            let h0 = hit_test_tabbar(compute_tabbar_layout(ed, m), x, y)
+            if h0 is TabBarHit.Tab { .. } && ed.hover_tab != h0 {
+                ed.hover_tab = h0
+                hit_test_tabbar(compute_tabbar_layout(ed, m), x, y)
+            } else {
+                h0
+            }
+        }
+        _ => .None
+    }
+    let hover_changed = ms.hover_divider != next_hover || ms.hover_tab != next_tab_hover
     ms.hover_divider = next_hover
+    ms.hover_tab = next_tab_hover
+    ed.hover_tab = next_tab_hover
     match zone {
         .Overlay | .StatusBar | .Sidebar | .SplitAgent { .. } => (.ForwardToScene, hover_changed)
         _ => (.Handled, hover_changed)
@@ -861,6 +1080,7 @@ pub fn mouse_up(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.Butto
 pub fn mouse_cancel(mut ms: MouseState) {
     ms.drag = .None
     ms.hover_divider = .None
+    ms.hover_tab = .None
 }
 
 pub fn mouse_tick_autoscroll(mut ed: Editor, m: Metrics, mut ms: MouseState, now_ns: u64) -> bool needs { std.sys.Fs } {
@@ -872,10 +1092,11 @@ pub fn mouse_tick_autoscroll(mut ed: Editor, m: Metrics, mut ms: MouseState, now
     }
     let .Some(split_idx) = split_idx_opt else { return false }
     if now_ns < ms.last_autoscroll_ns + MOUSE_AUTOSCROLL_NS { return false }
+    let ws_top = workspace_top_y(ed)
     let body_h = workspace_body_h(ed, m)
-    let dir: i64 = if ms.y < TEXT_PAD_TOP {
+    let dir: i64 = if ms.y < ws_top + TEXT_PAD_TOP {
         -1
-    } else if ms.y > body_h - 4.0 {
+    } else if ms.y > ws_top + body_h - 4.0 {
         1
     } else {
         0
@@ -1033,7 +1254,7 @@ pub fn mouse_wheel(mut ed: Editor, m: Metrics, mut ms: MouseState, x: f32, y: f3
         }
         .SplitVideo { idx } => {
             if video_layout_for_split(ed, m, idx) is .Some((vi, layout)) {
-                match hit_test_video_pane(layout, x, y) {
+                match hit_test_video_pane(layout, x, y - workspace_top_y(ed)) {
                     .Mute | .VolumeBar { .. } => {
                         let delta: f32 = if dy < 0.0 { 0.05 } else { -0.05 }
                         video_enqueue_cmd(mut ed.videos[vi], .DeltaVolume { delta })

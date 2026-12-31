@@ -1,6 +1,6 @@
 namespace bim
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct IconAtlas {
     pub fg_hex: u32 = 0u32,
     pub muted_hex: u32 = 0u32,
@@ -29,6 +29,10 @@ pub struct IconAtlas {
     pub vid_mute: ui.ImageId = ui.ImageId.none(),
     pub vid_loop: ui.ImageId = ui.ImageId.none(),
     pub vid_loop_active: ui.ImageId = ui.ImageId.none(),
+    pub tab_close: ui.ImageId = ui.ImageId.none(),
+    pub tab_close_muted: ui.ImageId = ui.ImageId.none(),
+    pub tab_plus: ui.ImageId = ui.ImageId.none(),
+    pub tab_plus_active: ui.ImageId = ui.ImageId.none(),
 }
 
 pub fn svg_gear(color: str) -> str {
@@ -135,6 +139,20 @@ pub fn svg_vid_loop(color: str) -> str {
     s
 }
 
+pub fn svg_tab_close(color: str) -> str {
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\" width=\"24\" height=\"24\">"
+    s.push("<path d=\"M4.5 4.5 L11.5 11.5 M11.5 4.5 L4.5 11.5\" fill=\"none\" stroke=\"${color}\" stroke-width=\"1.6\" stroke-linecap=\"round\"/>")
+    s.push("</svg>")
+    s
+}
+
+pub fn svg_tab_plus(color: str) -> str {
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\" width=\"24\" height=\"24\">"
+    s.push("<path d=\"M8 3.5 V12.5 M3.5 8 H12.5\" fill=\"none\" stroke=\"${color}\" stroke-width=\"1.6\" stroke-linecap=\"round\"/>")
+    s.push("</svg>")
+    s
+}
+
 priv fn upload_svg_icon(cur: ui.ImageId, markup: str, w: u64, h: u64, mut sh: ui.Window) -> ui.ImageId needs { ui.WindowHost } {
     let raw = std.bytes.of_str(markup)
     let surf_r = try svg.render(raw.view_of(), w, h)
@@ -182,6 +200,10 @@ pub fn sync_icon_atlas(mut atlas: IconAtlas, theme: Theme, mut sh: ui.Window) ne
     atlas.vid_mute = upload_svg_icon(atlas.vid_mute, svg_vid_mute(muted), 28u64, 28u64, mut sh)
     atlas.vid_loop = upload_svg_icon(atlas.vid_loop, svg_vid_loop(muted), 28u64, 28u64, mut sh)
     atlas.vid_loop_active = upload_svg_icon(atlas.vid_loop_active, svg_vid_loop(accent), 28u64, 28u64, mut sh)
+    atlas.tab_close = upload_svg_icon(atlas.tab_close, svg_tab_close(fg), 24u64, 24u64, mut sh)
+    atlas.tab_close_muted = upload_svg_icon(atlas.tab_close_muted, svg_tab_close(muted), 24u64, 24u64, mut sh)
+    atlas.tab_plus = upload_svg_icon(atlas.tab_plus, svg_tab_plus(muted), 24u64, 24u64, mut sh)
+    atlas.tab_plus_active = upload_svg_icon(atlas.tab_plus_active, svg_tab_plus(fg), 24u64, 24u64, mut sh)
     atlas.fg_hex = theme.fg_hex
     atlas.muted_hex = theme.muted_hex
     atlas.faint_hex = theme.faint_hex

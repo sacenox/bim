@@ -26,6 +26,13 @@ pub struct Split {
     pub prev_local_cwd: Option<str> = .None,
 }
 
+pub struct Tab {
+    pub id: TabId,
+    pub splits: Vec<Split> = [],
+    pub active_split: u64 = 0u64,
+    pub cwd: Option<str> = .None,
+}
+
 pub struct WrapCacheEntry {
     pub split_id: SplitId,
     pub buffer_id: BufferId,
@@ -56,6 +63,7 @@ pub struct OpenOptions {
 pub struct Editor {
     pub cwd: str,
     pub prev_cwd: Option<str> = .None,
+    pub base_cwd: str,
     pub config: Config,
     pub theme: Theme,
     pub icons: IconAtlas = IconAtlas {},
@@ -63,6 +71,10 @@ pub struct Editor {
     pub images: Vec<ImageAsset> = [],
     pub videos: Vec<VideoAsset> = [],
     pub external_slots: ExternalSlotPool = ExternalSlotPool {},
+    pub tabs: Vec<Tab>,
+    pub active_tab: u64 = 0u64,
+    pub next_tab_id: u64 = 2u64,
+    pub hover_tab: TabBarHit = .None,
     pub splits: Vec<Split>,
     pub active_split: u64 = 0u64,
     pub next_buffer_id: u64 = 2u64,
@@ -124,17 +136,556 @@ pub fn editor_new(cwd: str, config: Config) -> Editor {
         id: SplitId { raw: 1u64 },
         content: .Text { buffer_id: b0.id },
     }
+    let t0 = Tab { id: TabId { raw: 1u64 } }
     let th = theme_for_config(config.theme, config.accent)
     let tr = tree_new(cwd, config.respect_gitignore)
     Editor {
         cwd: cwd.clone(),
+        base_cwd: cwd.clone(),
         config: config.clone(),
         theme: th,
         buffers: [b0],
+        tabs: [t0],
         splits: [s0],
         tree: tr,
         system_fonts: bundled_fonts(),
     }
+}
+
+pub fn editor_buffer_ref_count(ed: Editor, bid: BufferId) -> u64 {
+    let count = 0u64
+    for si in 0u64..ed.splits.len() {
+        match ed.splits[si].content {
+            .Text { buffer_id } => if buffer_id == bid { count += 1u64 }
+            .MarkdownPreview { source_buffer_id } => if source_buffer_id == bid { count += 1u64 }
+            _ => ()
+        }
+    }
+    for ti in 0u64..ed.tabs.len() {
+        if ti == ed.active_tab { continue }
+        for si in 0u64..ed.tabs[ti].splits.len() {
+            match ed.tabs[ti].splits[si].content {
+                .Text { buffer_id } => if buffer_id == bid { count += 1u64 }
+                .MarkdownPreview { source_buffer_id } => if source_buffer_id == bid { count += 1u64 }
+                _ => ()
+            }
+        }
+    }
+    count
+}
+
+pub fn editor_agent_ref_count(ed: Editor, sid: AcpSessionId) -> u64 {
+    let count = 0u64
+    for si in 0u64..ed.splits.len() {
+        if ed.splits[si].content == (SplitContent.Agent { session_id: sid }) {
+            count += 1u64
+        }
+    }
+    for ti in 0u64..ed.tabs.len() {
+        if ti == ed.active_tab { continue }
+        for si in 0u64..ed.tabs[ti].splits.len() {
+            if ed.tabs[ti].splits[si].content == (SplitContent.Agent { session_id: sid }) {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+priv fn editor_active_replaceable_scratch_idx(ed: Editor) -> Option<u64> {
+    let .Some(bi) = editor_active_buffer_idx(ed) else { return .None }
+    if ed.buffers[bi].path is .None
+        && !ed.buffers[bi].dirty
+        && ed.buffers[bi].store.total_bytes == 0u64
+        && editor_buffer_ref_count(ed, ed.buffers[bi].id) == 1u64
+    {
+        return .Some(bi)
+    }
+    .None
+}
+
+priv fn editor_remove_buffer_at(mut ed: Editor, target_bi: u64) needs { std.sys.Fs } {
+    if target_bi >= ed.buffers.len() || ed.buffers.len() <= 1u64 { return }
+    let next_bufs: Vec<Buffer> = Vec.with_capacity<Buffer>(ed.buffers.len() - 1u64)
+    let old_bufs = std.mem.replace(mut ed.buffers, [])
+    for i in 0u64..old_bufs.len() {
+        if i != target_bi {
+            let b = std.mem.replace(mut old_bufs[i], buffer_empty(BufferId { raw: 0u64 }))
+            next_bufs.push(move b)
+        } else {
+            store_close_fd(mut old_bufs[i].store)
+        }
+    }
+    ed.buffers = next_bufs
+}
+
+pub fn editor_tab_effective_cwd(ed: Editor, tab_idx: u64) -> str {
+    if tab_idx < ed.tabs.len() {
+        if ed.tabs[tab_idx].cwd is .Some(dir) {
+            return dir.clone()
+        }
+    }
+    ed.base_cwd.clone()
+}
+
+priv fn editor_active_file_path(ed: Editor) -> Option<str> {
+    match editor_active_buffer_idx(ed) {
+        .Some(bi) => ed.buffers[bi].path.clone()
+        .None => match editor_active_preview_buffer_idx(ed) {
+            .Some(bi) => ed.buffers[bi].path.clone()
+            .None => match editor_active_image_idx(ed) {
+                .Some(ii) => .Some(ed.images[ii].path.clone())
+                .None => match editor_active_video_idx(ed) {
+                    .Some(vi) => .Some(ed.videos[vi].path.clone())
+                    .None => .None
+                }
+            }
+        }
+    }
+}
+
+priv fn editor_sync_tab_cwd(mut ed: Editor) needs { std.sys.Fs } {
+    let want_cwd = editor_tab_effective_cwd(ed, ed.active_tab)
+    if want_cwd != ed.cwd {
+        ed.cwd = want_cwd.clone()
+        ed.tree.root = want_cwd.clone()
+        ed.tree.expanded.clear()
+        ed.tree.selected = 0u64
+        ed.tree.scroll = 0u64
+        ed.picker.files_cache = .Empty
+        ed.picker.all_files.clear()
+        tree_refresh(mut ed.tree)
+        editor_request_git_refresh(mut ed, true)
+    }
+    if ed.tree.visible {
+        if editor_active_file_path(ed) is .Some(fp) {
+            tree_reveal_path(mut ed.tree, fp)
+        }
+    }
+}
+
+pub fn editor_set_tab_cwd(mut ed: Editor, raw_dir: str) needs { std.sys.Fs } {
+    if ed.active_tab >= ed.tabs.len() { return }
+    let trimmed = raw_dir.trim()
+    if trimmed.is_empty() {
+        ed.tabs[ed.active_tab].cwd = .None
+        editor_sync_tab_cwd(mut ed)
+        editor_set_status(mut ed, ed.cwd.clone(), false)
+        return
+    }
+    let resolved = editor_resolve_path(ed.cwd, trimmed)
+    let st_r = try std.sys.Fs.stat(resolved)
+    if st_r is .Ok(st) {
+        if st.kind == std.sys.FileKind.Dir {
+            ed.tabs[ed.active_tab].cwd = .Some(resolved.clone())
+            editor_sync_tab_cwd(mut ed)
+            editor_set_status(mut ed, resolved, false)
+            return
+        }
+    }
+    editor_set_status(mut ed, "Not a directory: ${trimmed}", true)
+}
+
+priv fn editor_pause_inactive_videos(mut ed: Editor) {
+    for vi in 0u64..ed.videos.len() {
+        if ed.videos[vi].playing && !video_id_is_referenced_in_active_tab(ed, ed.videos[vi].id) {
+            video_enqueue_cmd(mut ed.videos[vi], .Pause)
+        }
+    }
+}
+
+priv fn editor_reset_transient_ui_for_tab_change(mut ed: Editor, keep_tree_focus: bool) {
+    ed.pending = .None
+    ed.count_buf = 0u64
+    ed.visual_return_insert = false
+    ed.cmdline = ""
+    if ed.mode != Mode.Normal {
+        ed.mode = .Normal
+    }
+    if ed.tree.prompt_kind != TreePromptKind.None {
+        ed.tree.prompt_kind = .None
+        ed.tree.prompt_input = ""
+    }
+    if ed.inline_prompt.active {
+        editor_inline_cancel(mut ed)
+    }
+    if ed.focus == Focus.Picker {
+        editor_close_picker(mut ed)
+    } else if ed.focus == Focus.Config {
+        ed.focus = .Editor
+        ed.config_mode = .Browse
+        ed.acp_cfg_edit_buf = ""
+    } else if !keep_tree_focus || ed.focus != Focus.Tree {
+        ed.focus = .Editor
+    }
+    ed.hover_tab = .None
+}
+
+priv fn split_buffer_id(sp: Split) -> Option<BufferId> {
+    match sp.content {
+        .Text { buffer_id } => .Some(buffer_id)
+        .MarkdownPreview { source_buffer_id } => .Some(source_buffer_id)
+        _ => .None
+    }
+}
+
+priv fn editor_buffer_referenced_in_tab(ed: Editor, tab_idx: u64, bid: BufferId) -> bool {
+    if tab_idx >= ed.tabs.len() { return false }
+    if tab_idx == ed.active_tab {
+        for si in 0u64..ed.splits.len() {
+            if split_buffer_id(ed.splits[si]) == .Some(bid) { return true }
+        }
+        return false
+    }
+    for si in 0u64..ed.tabs[tab_idx].splits.len() {
+        if split_buffer_id(ed.tabs[tab_idx].splits[si]) == .Some(bid) { return true }
+    }
+    false
+}
+
+priv fn editor_buffer_referenced_outside_tab(ed: Editor, exclude_tab: u64, bid: BufferId) -> bool {
+    for ti in 0u64..ed.tabs.len() {
+        if ti == exclude_tab { continue }
+        if editor_buffer_referenced_in_tab(ed, ti, bid) { return true }
+    }
+    false
+}
+
+pub fn editor_tab_has_exclusive_dirty_buffer(ed: Editor, target: u64) -> bool {
+    if target >= ed.tabs.len() { return false }
+    if target == ed.active_tab {
+        for si in 0u64..ed.splits.len() {
+            if split_buffer_id(ed.splits[si]) is .Some(bid) {
+                if editor_find_buffer_idx(ed, bid) is .Some(bi) {
+                    if ed.buffers[bi].dirty && !editor_buffer_referenced_outside_tab(ed, target, bid) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+    for si in 0u64..ed.tabs[target].splits.len() {
+        if split_buffer_id(ed.tabs[target].splits[si]) is .Some(bid) {
+            if editor_find_buffer_idx(ed, bid) is .Some(bi) {
+                if ed.buffers[bi].dirty && !editor_buffer_referenced_outside_tab(ed, target, bid) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn editor_switch_tab(mut ed: Editor, target: u64) needs { std.sys.Fs } {
+    if target >= ed.tabs.len() || target == ed.active_tab { return }
+    let old = ed.active_tab
+    let parked = std.mem.replace(mut ed.splits, [])
+    ed.tabs[old].splits = move parked
+    ed.tabs[old].active_split = ed.active_split
+
+    let restored = std.mem.replace(mut ed.tabs[target].splits, [])
+    ed.splits = move restored
+    ed.active_split = ed.tabs[target].active_split
+    if ed.splits.is_empty() {
+        let sid = SplitId { raw: ed.next_split_id }
+        ed.next_split_id += 1u64
+        let bid = if !ed.buffers.is_empty() { ed.buffers[0u64].id } else { BufferId { raw: 1u64 } }
+        ed.splits.push(Split { id: sid, content: .Text { buffer_id: bid } })
+        ed.active_split = 0u64
+    } else if ed.active_split >= ed.splits.len() {
+        ed.active_split = ed.splits.len() - 1u64
+    }
+    ed.active_tab = target
+    editor_reset_transient_ui_for_tab_change(mut ed, true)
+    editor_pause_inactive_videos(mut ed)
+    editor_sync_tab_cwd(mut ed)
+    editor_set_status(mut ed, "", false)
+}
+
+pub fn editor_step_tab(mut ed: Editor, delta: i64) needs { std.sys.Fs } {
+    if ed.tabs.len() <= 1u64 { return }
+    let n = ed.tabs.len().to_i64()
+    let next = ((ed.active_tab.to_i64() + delta) % n + n) % n
+    editor_switch_tab(mut ed, next.to_u64())
+}
+
+pub fn editor_new_tab(mut ed: Editor, opt_path: Option<str>) needs { std.sys.Fs } {
+    let old = ed.active_tab
+    let inherited_cwd: Option<str> = if old < ed.tabs.len() { ed.tabs[old].cwd.clone() } else { .None }
+    let parked = std.mem.replace(mut ed.splits, [])
+    if old < ed.tabs.len() {
+        ed.tabs[old].splits = move parked
+        ed.tabs[old].active_split = ed.active_split
+    }
+
+    let bid = BufferId { raw: ed.next_buffer_id }
+    ed.next_buffer_id += 1u64
+    ed.buffers.push(buffer_empty(bid))
+
+    let sid = SplitId { raw: ed.next_split_id }
+    ed.next_split_id += 1u64
+    ed.splits = [Split { id: sid, content: .Text { buffer_id: bid } }]
+    ed.active_split = 0u64
+
+    let tid = TabId { raw: ed.next_tab_id }
+    ed.next_tab_id += 1u64
+    ed.tabs.push(Tab {
+        id: tid,
+        cwd: inherited_cwd,
+    })
+    ed.active_tab = ed.tabs.len() - 1u64
+    editor_reset_transient_ui_for_tab_change(mut ed, false)
+    editor_pause_inactive_videos(mut ed)
+    editor_set_status(mut ed, "", false)
+
+    if opt_path is .Some(p) {
+        let trimmed = p.trim()
+        if !trimmed.is_empty() {
+            editor_open_path(mut ed, trimmed, OpenOptions { in_vsplit: false, reveal_in_tree: ed.tree.visible })
+        }
+    }
+}
+
+priv fn editor_cleanup_closed_splits(mut ed: Editor, closed: [Split]) needs { std.sys.Fs } {
+    for si in 0u64..closed.len() {
+        match closed[si].content {
+            .Agent { session_id } => {
+                if editor_agent_ref_count(ed, session_id) == 0u64 {
+                    ed.acp_outbox.push(AcpWorkerCmd.CloseSession { session_id })
+                    let next_sessions: Vec<AcpSession> = []
+                    for i in 0u64..ed.acp_sessions.len() {
+                        if ed.acp_sessions[i].id != session_id {
+                            next_sessions.push(ed.acp_sessions[i].clone())
+                        }
+                    }
+                    ed.acp_sessions = next_sessions
+                }
+            }
+            .Text { buffer_id } => {
+                if editor_buffer_ref_count(ed, buffer_id) == 0u64 {
+                    if editor_find_buffer_idx(ed, buffer_id) is .Some(bi) {
+                        if ed.buffers[bi].path is .None
+                            && !ed.buffers[bi].dirty
+                            && ed.buffers[bi].store.total_bytes == 0u64
+                            && ed.buffers.len() > 1u64
+                        {
+                            editor_remove_buffer_at(mut ed, bi)
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+pub fn editor_close_tab(mut ed: Editor, target: u64, force: bool) needs { std.sys.Fs } {
+    if target >= ed.tabs.len() { return }
+    if ed.tabs.len() <= 1u64 {
+        editor_set_status(mut ed, "Cannot close last tab", false)
+        return
+    }
+    if !force && editor_tab_has_exclusive_dirty_buffer(ed, target) {
+        editor_set_status(mut ed, "Unsaved changes in tab — save with :w or force with :tabclose!", true)
+        return
+    }
+    let old_active = ed.active_tab
+    let closing_active = target == old_active
+    let closed_splits: Vec<Split> = if closing_active {
+        std.mem.replace(mut ed.splits, [])
+    } else {
+        std.mem.replace(mut ed.tabs[target].splits, [])
+    }
+    let next_tabs: Vec<Tab> = []
+    let old_tabs = std.mem.replace(mut ed.tabs, [])
+    for ti in 0u64..old_tabs.len() {
+        if ti != target {
+            let t = std.mem.replace(mut old_tabs[ti], Tab { id: TabId { raw: 0u64 } })
+            next_tabs.push(move t)
+        }
+    }
+    ed.tabs = move next_tabs
+
+    if closing_active {
+        let next_idx = if target < ed.tabs.len() { target } else { ed.tabs.len() - 1u64 }
+        let restored = std.mem.replace(mut ed.tabs[next_idx].splits, [])
+        ed.splits = move restored
+        ed.active_split = ed.tabs[next_idx].active_split
+        if ed.splits.is_empty() {
+            let sid = SplitId { raw: ed.next_split_id }
+            ed.next_split_id += 1u64
+            let bid = if !ed.buffers.is_empty() { ed.buffers[0u64].id } else { BufferId { raw: 1u64 } }
+            ed.splits.push(Split { id: sid, content: .Text { buffer_id: bid } })
+            ed.active_split = 0u64
+        } else if ed.active_split >= ed.splits.len() {
+            ed.active_split = ed.splits.len() - 1u64
+        }
+        ed.active_tab = next_idx
+        editor_reset_transient_ui_for_tab_change(mut ed, true)
+        editor_pause_inactive_videos(mut ed)
+        editor_sync_tab_cwd(mut ed)
+    } else if target < old_active {
+        ed.active_tab = old_active - 1u64
+    }
+    editor_cleanup_closed_splits(mut ed, closed_splits.view_of())
+    ed.pending = .None
+    ed.count_buf = 0u64
+    ed.hover_tab = .None
+    editor_set_status(mut ed, "", false)
+}
+
+pub fn editor_close_other_tabs(mut ed: Editor, force: bool = false) needs { std.sys.Fs } {
+    if ed.tabs.len() <= 1u64 { return }
+    if !force {
+        for ti in 0u64..ed.tabs.len() {
+            if ti == ed.active_tab { continue }
+            for si in 0u64..ed.tabs[ti].splits.len() {
+                if split_buffer_id(ed.tabs[ti].splits[si]) is .Some(bid) {
+                    if editor_find_buffer_idx(ed, bid) is .Some(bi) {
+                        if ed.buffers[bi].dirty && !editor_buffer_referenced_in_tab(ed, ed.active_tab, bid) {
+                            editor_set_status(mut ed, "Unsaved changes in other tab — save with :S or force with :tabonly!", true)
+                            return
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let i = ed.tabs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if i != ed.active_tab {
+            editor_close_tab(mut ed, i, true)
+        }
+    }
+}
+
+priv fn tab_split_is_dirty(ed: Editor, sp: Split) -> bool {
+    match sp.content {
+        .Text { buffer_id } => match editor_find_buffer_idx(ed, buffer_id) {
+            .Some(bi) => ed.buffers[bi].dirty
+            .None => false
+        }
+        .MarkdownPreview { source_buffer_id } => match editor_find_buffer_idx(ed, source_buffer_id) {
+            .Some(bi) => ed.buffers[bi].dirty
+            .None => false
+        }
+        _ => false
+    }
+}
+
+pub fn editor_tab_is_dirty(ed: Editor, tab_idx: u64) -> bool {
+    if tab_idx >= ed.tabs.len() { return false }
+    if tab_idx == ed.active_tab {
+        for si in 0u64..ed.splits.len() {
+            if tab_split_is_dirty(ed, ed.splits[si]) { return true }
+        }
+        return false
+    }
+    for si in 0u64..ed.tabs[tab_idx].splits.len() {
+        if tab_split_is_dirty(ed, ed.tabs[tab_idx].splits[si]) { return true }
+    }
+    false
+}
+
+priv fn tab_basename(path: str) -> str {
+    std.path.file_name(path) catch { std.NotFound { .. } => path.clone() }
+}
+
+priv fn tab_parent_and_name(path: str) -> str {
+    let base = tab_basename(path)
+    match try std.path.parent(path) {
+        .Ok(par) => {
+            let pdir = tab_basename(par)
+            if !pdir.is_empty() && pdir != "/" && pdir != "." {
+                "${pdir}/${base}"
+            } else {
+                base
+            }
+        }
+        .Err(_) => base
+    }
+}
+
+priv fn tab_active_split_info(ed: Editor, tab_idx: u64) -> (str, Option<str>) {
+    let sp_opt: Option<Split> = if tab_idx == ed.active_tab {
+        if ed.active_split < ed.splits.len() { .Some(ed.splits[ed.active_split].clone()) }
+        else if !ed.splits.is_empty() { .Some(ed.splits[0u64].clone()) }
+        else { .None }
+    } else if tab_idx < ed.tabs.len() {
+        let asp = ed.tabs[tab_idx].active_split
+        if asp < ed.tabs[tab_idx].splits.len() { .Some(ed.tabs[tab_idx].splits[asp].clone()) }
+        else if !ed.tabs[tab_idx].splits.is_empty() { .Some(ed.tabs[tab_idx].splits[0u64].clone()) }
+        else { .None }
+    } else {
+        .None
+    }
+    let .Some(sp) = sp_opt else { return ("[No Name]", .None) }
+    match sp.content {
+        .Text { buffer_id } => match editor_find_buffer_idx(ed, buffer_id) {
+            .Some(bi) => match ed.buffers[bi].path {
+                .Some(p) => (tab_basename(p), .Some(p.clone()))
+                .None => ("[No Name]", .None)
+            }
+            .None => ("[No Name]", .None)
+        }
+        .MarkdownPreview { source_buffer_id } => match editor_find_buffer_idx(ed, source_buffer_id) {
+            .Some(bi) => match ed.buffers[bi].path {
+                .Some(p) => ("${tab_basename(p)} · Preview", .None)
+                .None => ("Preview", .None)
+            }
+            .None => ("Preview", .None)
+        }
+        .Image { image_idx } => if image_idx < ed.images.len() {
+            let p = ed.images[image_idx].path.clone()
+            (tab_basename(p), .Some(p))
+        } else {
+            ("Image", .None)
+        }
+        .Video { video_id } => match editor_find_video_idx(ed, video_id) {
+            .Some(vi) => {
+                let p = ed.videos[vi].path.clone()
+                (tab_basename(p), .Some(p))
+            }
+            .None => ("Video", .None)
+        }
+        .Agent { session_id } => match editor_find_acp_session_idx(ed, session_id) {
+            .Some(si) => ("ACP · ${ed.acp_sessions[si].agent_name}", .None)
+            .None => ("ACP", .None)
+        }
+    }
+}
+
+pub fn editor_tab_titles(ed: Editor) -> Vec<str> {
+    let n = ed.tabs.len()
+    let bases: Vec<str> = []
+    let paths: Vec<Option<str>> = []
+    for ti in 0u64..n {
+        let (b, p) = tab_active_split_info(ed, ti)
+        bases.push(b)
+        paths.push(p)
+    }
+    let out: Vec<str> = []
+    for ti in 0u64..n {
+        let title = bases[ti].clone()
+        if paths[ti] is .Some(my_path) {
+            let dup_diff = for oi in 0u64..n {
+                if oi != ti && bases[oi] == title {
+                    if paths[oi] is .Some(other_path) {
+                        if other_path != my_path {
+                            break true
+                        }
+                    }
+                }
+            } else { false }
+            if dup_diff {
+                title = tab_parent_and_name(my_path)
+            }
+        }
+        out.push(title)
+    }
+    out
 }
 
 pub fn editor_find_buffer_idx(ed: Editor, id: BufferId) -> Option<u64> {
@@ -726,7 +1277,11 @@ pub fn editor_open_path(mut ed: Editor, raw_path: str, opts: OpenOptions = OpenO
             })
             ed.active_split = ed.splits.len() - 1u64
         } else {
+            let scratch_opt = editor_active_replaceable_scratch_idx(ed)
             ed.splits[ed.active_split].content = .Video { video_id: vid }
+            if scratch_opt is .Some(sbi) {
+                editor_remove_buffer_at(mut ed, sbi)
+            }
         }
         ed.focus = .Editor
         ed.mode = .Normal
@@ -758,7 +1313,11 @@ pub fn editor_open_path(mut ed: Editor, raw_path: str, opts: OpenOptions = OpenO
             })
             ed.active_split = ed.splits.len() - 1u64
         } else {
+            let scratch_opt = editor_active_replaceable_scratch_idx(ed)
             ed.splits[ed.active_split].content = .Image { image_idx: img_idx }
+            if scratch_opt is .Some(sbi) {
+                editor_remove_buffer_at(mut ed, sbi)
+            }
         }
         ed.focus = .Editor
         ed.mode = .Normal
@@ -784,9 +1343,15 @@ pub fn editor_open_path(mut ed: Editor, raw_path: str, opts: OpenOptions = OpenO
                     })
                     ed.active_split = ed.splits.len() - 1u64
                 } else {
+                    let scratch_opt = editor_active_replaceable_scratch_idx(ed)
                     ed.splits[ed.active_split].content = .Text { buffer_id: bid }
                     ed.splits[ed.active_split].cursor = Pos {}
                     ed.splits[ed.active_split].scroll = ScrollAnchor {}
+                    if scratch_opt is .Some(sbi) {
+                        if sbi != i {
+                            editor_remove_buffer_at(mut ed, sbi)
+                        }
+                    }
                 }
                 ed.focus = .Editor
                 ed.mode = .Normal
@@ -813,14 +1378,10 @@ pub fn editor_open_path(mut ed: Editor, raw_path: str, opts: OpenOptions = OpenO
     }
     buf.git_diff_dirty = true
     buf.git_diff_immediate = true
-    let replace_scratch = ed.buffers.len() == 1u64
-        && ed.buffers[0u64].path is .None
-        && !ed.buffers[0u64].dirty
-        && ed.buffers[0u64].store.total_bytes == 0u64
-        && !opts.in_vsplit
-    if replace_scratch {
-        store_close_fd(mut ed.buffers[0u64].store)
-        ed.buffers[0u64] = buf
+    let replace_scratch: Option<u64> = if !opts.in_vsplit { editor_active_replaceable_scratch_idx(ed) } else { .None }
+    if replace_scratch is .Some(sbi) {
+        store_close_fd(mut ed.buffers[sbi].store)
+        ed.buffers[sbi] = buf
         ed.splits[ed.active_split].content = .Text { buffer_id: bid }
         ed.splits[ed.active_split].cursor = Pos {}
         ed.splits[ed.active_split].scroll = ScrollAnchor {}
@@ -953,7 +1514,11 @@ pub fn editor_save_all(mut ed: Editor) needs { std.sys.Fs } {
 pub fn editor_close_split_or_buffer(mut ed: Editor, force: bool) needs { std.sys.Fs } {
     if ed.active_split < ed.splits.len() {
         if ed.splits[ed.active_split].content is SplitContent.Agent { session_id } {
-            editor_agent_close(mut ed, session_id)
+            if ed.splits.len() == 1u64 && ed.tabs.len() > 1u64 {
+                editor_close_tab(mut ed, ed.active_tab, force)
+            } else {
+                editor_agent_close(mut ed, session_id)
+            }
             return
         }
     }
@@ -968,6 +1533,10 @@ pub fn editor_close_split_or_buffer(mut ed: Editor, force: bool) needs { std.sys
         if ed.active_split >= ed.splits.len() {
             ed.active_split = ed.splits.len() - 1u64
         }
+        return
+    }
+    if ed.tabs.len() > 1u64 {
+        editor_close_tab(mut ed, ed.active_tab, force)
         return
     }
     if ed.splits[0u64].content is SplitContent.MarkdownPreview { source_buffer_id } {
@@ -2433,7 +3002,7 @@ priv fn editor_finish_inline_turn(mut ed: Editor, ok: bool, err_msg: str) needs 
         .Complete => {
             push_undo(mut ed.buffers[bi], cpos)
             let end_p = insert_str(mut ed.buffers[bi], cpos, cleaned)
-            if sp < ed.splits.len() {
+            if sp < ed.splits.len() && ed.splits[sp].content == (SplitContent.Text { buffer_id: bid }) {
                 ed.splits[sp].cursor = clamp_pos_io(mut ed.buffers[bi], end_p, false)
             }
             editor_set_ai_review(mut ed, bid, AiReviewMeta {
@@ -2447,7 +3016,7 @@ priv fn editor_finish_inline_turn(mut ed: Editor, ok: bool, err_msg: str) needs 
         .VisualEdit => {
             push_undo(mut ed.buffers[bi], Pos { line: s0, col: 0u64 })
             let next_p = replace_lines(mut ed.buffers[bi], s0, s1, cleaned)
-            if sp < ed.splits.len() {
+            if sp < ed.splits.len() && ed.splits[sp].content == (SplitContent.Text { buffer_id: bid }) {
                 ed.splits[sp].cursor = clamp_pos_io(mut ed.buffers[bi], next_p, false)
             }
             editor_set_ai_review(mut ed, bid, AiReviewMeta {

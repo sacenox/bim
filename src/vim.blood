@@ -23,6 +23,75 @@ priv fn key_is_char(key: ui.KeyIn, want: u32) -> bool {
     }
 }
 
+priv fn key_is_char_ci(key: ui.KeyIn, lower_ascii_ch: u32) -> bool {
+    match key {
+        .Char { ch } => {
+            if ch == lower_ascii_ch { return true }
+            if lower_ascii_ch >= 'a' && lower_ascii_ch <= 'z' && ch >= 'A' && ch <= 'Z' {
+                return (ch + 32u32) == lower_ascii_ch
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn handle_tab_key(mut ed: Editor, key: ui.KeyIn) needs { std.sys.Fs } {
+    match key {
+        .Left => editor_step_tab(mut ed, -1)
+        .Right => editor_step_tab(mut ed, 1)
+        .Char { ch } => {
+            if ch == 'n' {
+                editor_new_tab(mut ed, .None)
+            } else if ch == 'c' {
+                editor_close_tab(mut ed, ed.active_tab, false)
+            } else if ch == 'o' {
+                editor_close_other_tabs(mut ed)
+            } else if ch == 'l' || ch == ']' {
+                editor_step_tab(mut ed, 1)
+            } else if ch == 'h' || ch == '[' {
+                editor_step_tab(mut ed, -1)
+            } else if ch >= '1' && ch <= '9' {
+                let idx = (ch - '1').to_u64()
+                if idx < ed.tabs.len() {
+                    editor_switch_tab(mut ed, idx)
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn handle_global_tab_shortcut(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) -> bool needs { std.sys.Fs } {
+    let primary = mods.ctrl || mods.cmd
+    if primary && !mods.opt {
+        if key == ui.KeyIn.Tab {
+            editor_step_tab(mut ed, if mods.shift { -1 } else { 1 })
+            return true
+        }
+        if mods.shift && key_is_char_ci(key, 't') {
+            editor_new_tab(mut ed, .None)
+            return true
+        }
+        if mods.shift && key_is_char_ci(key, 'w') {
+            editor_close_tab(mut ed, ed.active_tab, false)
+            return true
+        }
+    }
+    if mods.opt && !primary && !mods.shift {
+        if key is ui.KeyIn.Char { ch } {
+            if ch >= '1' && ch <= '9' {
+                let idx = (ch - '1').to_u64()
+                if idx < ed.tabs.len() {
+                    editor_switch_tab(mut ed, idx)
+                }
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn is_copy_shortcut(key: ui.KeyIn, mods: ui.Mods) -> bool {
     (mods.cmd && key_is_char(key, 'c'))
         || ((mods.cmd || mods.ctrl) && key == ui.KeyIn.Insert)
@@ -571,6 +640,11 @@ priv fn handle_tree_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { st
         }
         return
     }
+    if ed.pending == PendingOp.Tab {
+        ed.pending = .None
+        handle_tab_key(mut ed, key)
+        return
+    }
     if ed.pending == PendingOp.Leader {
         ed.pending = .None
         if key is ui.KeyIn.Char { ch } {
@@ -753,6 +827,8 @@ priv fn handle_leader_key(mut ed: Editor, ch: u32) needs { std.sys.Env, std.sys.
         editor_inline_start_complete(mut ed)
     } else if ch == 'A' {
         editor_open_or_toggle_agent(mut ed, .None)
+    } else if ch == 't' {
+        ed.pending = .Tab
     } else if ch == ',' {
         ed.focus = .Config
     }
@@ -1041,6 +1117,59 @@ pub fn exec_ex_command(mut ed: Editor, raw_cmd: str) needs { std.sys.Env, std.sy
             } else {
                 editor_vsplit(mut ed, .Some(expand_tilde(arg)))
             }
+        }
+    } else if base == "tabnew" || base == "tabe" || base == "tabedit" {
+        editor_new_tab(mut ed, if arg.is_empty() { .None } else { .Some(expand_tilde(arg)) })
+    } else if base == "tabclose" || base == "tabc" {
+        if !arg.is_empty() {
+            let opt_n: Option<u64> = try std.num.parse_u64(arg)
+            if opt_n is .Some(n) {
+                if n >= 1u64 && n <= ed.tabs.len() {
+                    editor_close_tab(mut ed, n - 1u64, force)
+                } else {
+                    editor_set_status(mut ed, "Tab ${n} does not exist", true)
+                }
+            } else {
+                editor_set_status(mut ed, "Invalid tab number: ${arg}", true)
+            }
+        } else {
+            editor_close_tab(mut ed, ed.active_tab, force)
+        }
+    } else if base == "tabnext" || base == "tabn" {
+        if !arg.is_empty() {
+            let opt_n: Option<u64> = try std.num.parse_u64(arg)
+            if opt_n is .Some(n) {
+                if n >= 1u64 && n <= ed.tabs.len() {
+                    editor_switch_tab(mut ed, n - 1u64)
+                } else {
+                    editor_set_status(mut ed, "Tab ${n} does not exist", true)
+                }
+            } else {
+                editor_set_status(mut ed, "Invalid tab number: ${arg}", true)
+            }
+            return
+        }
+        editor_step_tab(mut ed, 1)
+    } else if base == "tabprev" || base == "tabp" || base == "tabN" {
+        if !arg.is_empty() {
+            let opt_n: Option<u64> = try std.num.parse_u64(arg)
+            if opt_n is .Some(n) {
+                if n >= 1u64 {
+                    editor_step_tab(mut ed, -n.to_i64())
+                }
+            } else {
+                editor_set_status(mut ed, "Invalid tab count: ${arg}", true)
+            }
+            return
+        }
+        editor_step_tab(mut ed, -1)
+    } else if base == "tabonly" || base == "tabo" {
+        editor_close_other_tabs(mut ed, force)
+    } else if base == "tabfirst" || base == "tabfir" || base == "tabr" || base == "tabrewind" {
+        editor_switch_tab(mut ed, 0u64)
+    } else if base == "tablast" || base == "tabl" {
+        if !ed.tabs.is_empty() {
+            editor_switch_tab(mut ed, ed.tabs.len() - 1u64)
         }
     } else if base == "config" || base == "settings" {
         ed.focus = .Config
@@ -1772,13 +1901,34 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
                 }
                 return
             }
+            .Tab => {
+                ed.count_buf = 0u64
+                handle_tab_key(mut ed, key)
+                return
+            }
             .Window => {
                 ed.count_buf = 0u64
                 handle_window_key(mut ed, key)
                 return
             }
-            .Go => {
+            .Go { had_count } => {
                 let count = take_count(mut ed)
+                if key is ui.KeyIn.Char { ch } {
+                    if ch == 't' {
+                        if had_count {
+                            if count >= 1u64 && count <= ed.tabs.len() {
+                                editor_switch_tab(mut ed, count - 1u64)
+                            }
+                        } else {
+                            editor_step_tab(mut ed, 1)
+                        }
+                        return
+                    }
+                    if ch == 'T' {
+                        editor_step_tab(mut ed, -count.to_i64())
+                        return
+                    }
+                }
                 if editor_active_preview_buffer_idx(ed).is_some() {
                     let sp = ed.active_split
                     let step = (ed.config.code_font_size.to_f32() * 1.56) * count.to_f32()
@@ -1932,7 +2082,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
     }
     if mods.ctrl || mods.cmd {
         if key is ui.KeyIn.Char { ch } {
-            if ch == 'w' {
+            if ch == 'w' && !mods.shift {
                 ed.pending = .Window
                 return
             }
@@ -2017,7 +2167,17 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
                 return
             }
             if ch == '0' {
-                video_enqueue_cmd(mut ed.videos[vi], .SeekMs { pos_ms: 0i64 })
+                if ed.count_buf > 0u64 {
+                    ed.count_buf = ed.count_buf * 10u64
+                    if ed.count_buf > 9999u64 { ed.count_buf = 9999u64 }
+                } else {
+                    video_enqueue_cmd(mut ed.videos[vi], .SeekMs { pos_ms: 0i64 })
+                }
+                return
+            }
+            if ch >= '1' && ch <= '9' {
+                ed.count_buf = ed.count_buf * 10u64 + (ch - '0').to_u64()
+                if ed.count_buf > 9999u64 { ed.count_buf = 9999u64 }
                 return
             }
             if ch == 'm' {
@@ -2034,6 +2194,10 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
             }
             if ch == 'r' {
                 video_enqueue_cmd(mut ed.videos[vi], .ToggleLoop)
+                return
+            }
+            if ch == 'g' {
+                ed.pending = .Go { had_count: ed.count_buf > 0u64 }
                 return
             }
         }
@@ -2097,7 +2261,17 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
             } else if ch == '-' {
                 ed.images[img_i].zoom = if ed.images[img_i].zoom > 0.25 { ed.images[img_i].zoom * 0.8 } else { 0.25 }
             } else if ch == '0' {
-                ed.images[img_i].zoom = 1.0
+                if ed.count_buf > 0u64 {
+                    ed.count_buf = ed.count_buf * 10u64
+                    if ed.count_buf > 9999u64 { ed.count_buf = 9999u64 }
+                } else {
+                    ed.images[img_i].zoom = 1.0
+                }
+            } else if ch >= '1' && ch <= '9' {
+                ed.count_buf = ed.count_buf * 10u64 + (ch - '0').to_u64()
+                if ed.count_buf > 9999u64 { ed.count_buf = 9999u64 }
+            } else if ch == 'g' {
+                ed.pending = .Go { had_count: ed.count_buf > 0u64 }
             }
             return
         }
@@ -2113,6 +2287,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
         }
     }
     if editor_active_preview_buffer_idx(ed).is_some() {
+        let had_count = ed.count_buf > 0u64
         let count = take_count(mut ed)
         let sp = ed.active_split
         let line_step = ed.config.code_font_size.to_f32() * 1.56 * 2.0
@@ -2130,8 +2305,8 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
                 } else if ch == 'k' {
                     let _ = scroll_preview_split(mut ed, sp, 0.0 - line_step * count.to_f32())
                 } else if ch == 'g' {
-                    ed.pending = .Go
-                    ed.count_buf = if count > 1u64 { count } else { 0u64 }
+                    ed.pending = .Go { had_count }
+                    ed.count_buf = if had_count { count } else { 0u64 }
                 } else if ch == 'G' {
                     ed.splits[sp].preview_scroll_y = preview_max_scroll_y(ed.splits[sp])
                 } else if ch == 'q' {
@@ -2143,6 +2318,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
         return
     }
     let .Some(bi) = editor_active_buffer_idx(ed) else { return }
+    let had_count = ed.count_buf > 0u64
     let count = take_count(mut ed)
     if apply_motion_normal(mut ed, bi, key, count) {
         return
@@ -2276,8 +2452,8 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
             ed.pending = .Yank
             ed.count_buf = if count > 1u64 { count } else { 0u64 }
         } else if ch == 'g' {
-            ed.pending = .Go
-            ed.count_buf = if count > 1u64 { count } else { 0u64 }
+            ed.pending = .Go { had_count }
+            ed.count_buf = if had_count { count } else { 0u64 }
         } else if ch == 'f' {
             ed.pending = .FindChar { forward: true, till: false }
         } else if ch == 'F' {
@@ -2350,6 +2526,11 @@ priv fn handle_agent_split_key(
         handle_window_key(mut ed, key)
         return
     }
+    if ed.pending == PendingOp.Tab {
+        ed.pending = .None
+        handle_tab_key(mut ed, key)
+        return
+    }
     if ed.pending == PendingOp.Leader {
         ed.pending = .None
         if key is ui.KeyIn.Char { ch } {
@@ -2357,7 +2538,7 @@ priv fn handle_agent_split_key(
         }
         return
     }
-    if (mods.ctrl || mods.cmd) && key_is_char(key, 'w') {
+    if (mods.ctrl || mods.cmd) && !mods.shift && key_is_char(key, 'w') {
         ed.pending = .Window
         return
     }
@@ -2565,6 +2746,13 @@ priv fn handle_agent_split_key(
 }
 
 pub fn handle_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods, commit_text: Option<str>) needs { std.sys.Env, std.sys.Fs } {
+    if (ed.focus == Focus.Editor && ed.mode != Mode.Command && ed.mode != Mode.Search)
+        || (ed.focus == Focus.Tree && ed.tree.prompt_kind == TreePromptKind.None)
+    {
+        if handle_global_tab_shortcut(mut ed, key, mods) {
+            return
+        }
+    }
     match ed.focus {
         .Config => {
             handle_config_key(mut ed, key, mods)

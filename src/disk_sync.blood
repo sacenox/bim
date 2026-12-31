@@ -118,6 +118,17 @@ pub fn clamp_splits_for_buffer(mut ed: Editor, bi: u64) needs { std.sys.Fs } {
             }
         }
     }
+    for ti in 0u64..ed.tabs.len() {
+        if ti == ed.active_tab { continue }
+        for si in 0u64..ed.tabs[ti].splits.len() {
+            if ed.tabs[ti].splits[si].content == (SplitContent.Text { buffer_id: bid }) {
+                ed.tabs[ti].splits[si].cursor = clamp_pos_io(mut ed.buffers[bi], ed.tabs[ti].splits[si].cursor, false)
+                let cols = if ed.tabs[ti].splits[si].last_cols < 8u64 { 80u64 } else { ed.tabs[ti].splits[si].last_cols }
+                ed.tabs[ti].splits[si].scroll = clamp_scroll_anchor(mut ed.buffers[bi], ed.tabs[ti].splits[si].scroll, cols, ed.config.soft_wrap)
+                ed.tabs[ti].splits[si].desired_vcol = pos_vcol_in_buffer(mut ed.buffers[bi], ed.tabs[ti].splits[si].cursor, cols, ed.config.soft_wrap)
+            }
+        }
+    }
 }
 
 priv fn undo_cursor_for_buffer(ed: Editor, bi: u64) -> Pos {
@@ -130,6 +141,14 @@ priv fn undo_cursor_for_buffer(ed: Editor, bi: u64) -> Pos {
     for si in 0u64..ed.splits.len() {
         if ed.splits[si].content == (SplitContent.Text { buffer_id: bid }) {
             return ed.splits[si].cursor
+        }
+    }
+    for ti in 0u64..ed.tabs.len() {
+        if ti == ed.active_tab { continue }
+        for si in 0u64..ed.tabs[ti].splits.len() {
+            if ed.tabs[ti].splits[si].content == (SplitContent.Text { buffer_id: bid }) {
+                return ed.tabs[ti].splits[si].cursor
+            }
         }
     }
     Pos {}
