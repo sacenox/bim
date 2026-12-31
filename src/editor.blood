@@ -22,6 +22,8 @@ pub struct Split {
     pub preview_scroll_y: f32 = 0.0,
     pub preview_content_h: f32 = 0.0,
     pub preview_view_h: f32 = 600.0,
+    pub local_cwd: Option<str> = .None,
+    pub prev_local_cwd: Option<str> = .None,
 }
 
 pub struct WrapCacheEntry {
@@ -53,6 +55,7 @@ pub struct OpenOptions {
 
 pub struct Editor {
     pub cwd: str,
+    pub prev_cwd: Option<str> = .None,
     pub config: Config,
     pub theme: Theme,
     pub icons: IconAtlas = IconAtlas {},
@@ -79,6 +82,7 @@ pub struct Editor {
     pub search_query: str = "",
     pub search_highlight: bool = false,
     pub cmdline: str = "",
+    pub cmd_comp: CmdCompletionState = CmdCompletionState {},
     pub status_msg: str = "",
     pub status_is_error: bool = false,
     pub git_branch: Option<str> = .None,
@@ -334,6 +338,243 @@ pub fn editor_resolve_path(cwd: str, raw: str) -> str {
     }
 }
 
+pub fn editor_active_cwd(ed: Editor) -> str {
+    if ed.active_split < ed.splits.len() {
+        if ed.splits[ed.active_split].local_cwd is .Some(lcwd) {
+            if !lcwd.is_empty() {
+                return lcwd.clone()
+            }
+        }
+    }
+    ed.cwd.clone()
+}
+
+pub fn expand_tilde(raw: str) -> str needs { std.sys.Env } {
+    if raw == "~" {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            if !home.is_empty() {
+                return home
+            }
+        }
+        return raw.clone()
+    }
+    if raw.starts_with("~/") {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            if !home.is_empty() {
+                let tail = ""
+                tail.push(raw[2u64..raw.len()])
+                if tail.is_empty() {
+                    return home
+                }
+                return std.path.join(home, tail)
+            }
+        }
+    }
+    raw.clone()
+}
+
+pub fn resolve_user_path(cwd: str, raw: str) -> str needs { std.sys.Env } {
+    editor_resolve_path(cwd, expand_tilde(raw))
+}
+
+pub fn format_display_dir(path: str) -> str needs { std.sys.Env } {
+    let norm = std.path.normalize(path)
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let norm_home = std.path.normalize(home)
+        if !norm_home.is_empty() && norm_home != "/" {
+            if norm == norm_home {
+                return "~"
+            }
+            let prefix = "${norm_home}/"
+            if norm.starts_with(prefix) {
+                let rest = ""
+                rest.push(norm[norm_home.len()..norm.len()])
+                return "~${rest}"
+            }
+        }
+    }
+    norm
+}
+
+priv fn validate_existing_dir(resolved: str, display_raw: str) -> Result<str, str> needs { std.sys.Fs } {
+    let st_r = try std.sys.Fs.stat(resolved)
+    let .Ok(st) = st_r else {
+        return .Err("Directory not found: ${display_raw}")
+    }
+    if st.kind != std.sys.FileKind.Dir {
+        return .Err("Not a directory: ${display_raw}")
+    }
+    let canon_raw = std.sys.Fs.resolve(resolved) catch { std.sys.IoError { .. } => resolved.clone() }
+    .Ok(std.path.normalize(canon_raw))
+}
+
+pub fn editor_change_cwd(mut ed: Editor, target_dir: str, focus_tree: bool) -> Result<str, str> needs { std.sys.Fs } {
+    let resolved = editor_resolve_path(editor_active_cwd(ed), target_dir)
+    let canon = match validate_existing_dir(resolved, target_dir) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let old_raw = std.sys.Fs.resolve(ed.cwd) catch { std.sys.IoError { .. } => ed.cwd.clone() }
+    let old_cwd = std.path.normalize(old_raw)
+    if ed.active_split < ed.splits.len() {
+        ed.splits[ed.active_split].local_cwd = .None
+    }
+    if canon != old_cwd {
+        ed.prev_cwd = .Some(old_cwd)
+        ed.cwd = canon.clone()
+        ed.tree.root = canon.clone()
+        ed.tree.expanded = Set.new()
+        ed.tree.selected = 0u64
+        ed.tree.scroll = 0u64
+        ed.tree.git_status = Map.new()
+        ed.git_branch = .None
+        ed.git_cache = GitCache {}
+        ed.picker.all_files.clear()
+        ed.picker.files_cache = .Empty
+        ed.picker.files_gen += 1u64
+        ed.picker.files_job = .Idle
+        ed.picker.grep_gen += 1u64
+        ed.picker.grep_job = .Idle
+        tree_refresh(mut ed.tree)
+        editor_request_git_refresh(mut ed, true)
+    } else {
+        if ed.tree.root != canon {
+            ed.tree.root = canon.clone()
+        }
+        tree_refresh(mut ed.tree)
+    }
+    if focus_tree {
+        ed.tree.visible = true
+        ed.focus = .Tree
+        ed.mode = .Normal
+        ed.pending = .None
+    }
+    .Ok(canon)
+}
+
+priv fn resolve_cd_target(base_cwd: str, prev_opt: Option<str>, raw_arg: str, no_prev_msg: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let trimmed = raw_arg.trim()
+    if trimmed.is_empty() {
+        let .Some(home) = std.sys.Env.var("HOME") else {
+            return .Err("HOME is not set")
+        }
+        if home.is_empty() {
+            return .Err("HOME is not set")
+        }
+        return validate_existing_dir(std.path.normalize(home), "~")
+    }
+    if trimmed == "-" {
+        let .Some(prev) = prev_opt else {
+            return .Err(no_prev_msg.clone())
+        }
+        return validate_existing_dir(prev, "-")
+    }
+    let resolved = resolve_user_path(base_cwd, trimmed)
+    validate_existing_dir(resolved, trimmed)
+}
+
+pub fn editor_cd(mut ed: Editor, raw_arg: str) needs { std.sys.Env, std.sys.Fs } {
+    let target = match resolve_cd_target(editor_active_cwd(ed), ed.prev_cwd, raw_arg, "No previous directory") {
+        .Ok(c) => c
+        .Err(e) => {
+            editor_set_status(mut ed, e, true)
+            return
+        }
+    }
+    match editor_change_cwd(mut ed, target, false) {
+        .Ok(canon) => editor_set_status(mut ed, format_display_dir(canon), false)
+        .Err(e) => editor_set_status(mut ed, e, true)
+    }
+}
+
+pub fn editor_tcd(mut ed: Editor, raw_arg: str) needs { std.sys.Env, std.sys.Fs } {
+    // Tab-scoped working directory hook: currently targets the active workspace root
+    // so tab-local semantics stay self-contained when multiple tabs are introduced.
+    editor_cd(mut ed, raw_arg)
+}
+
+pub fn editor_lcd(mut ed: Editor, raw_arg: str) needs { std.sys.Env, std.sys.Fs } {
+    if ed.active_split >= ed.splits.len() { return }
+    let sp = ed.active_split
+    let cur_active = editor_active_cwd(ed)
+    let prev_local: Option<str> = match ed.splits[sp].prev_local_cwd.clone() {
+        .Some(p) => .Some(p)
+        .None => if ed.splits[sp].local_cwd.is_some() { .Some(ed.cwd.clone()) } else { .None }
+    }
+    let target = match resolve_cd_target(cur_active, prev_local, raw_arg, "No previous local directory") {
+        .Ok(c) => c
+        .Err(e) => {
+            editor_set_status(mut ed, e, true)
+            return
+        }
+    }
+    let norm_cur = std.path.normalize(cur_active)
+    if target != norm_cur {
+        ed.splits[sp].prev_local_cwd = .Some(norm_cur)
+    }
+    ed.splits[sp].local_cwd = .Some(target.clone())
+    editor_set_status(mut ed, "lcd ${format_display_dir(target)}", false)
+}
+
+pub fn editor_pwd(mut ed: Editor) {
+    editor_set_status(mut ed, editor_active_cwd(ed), false)
+}
+
+pub fn editor_explore_dir(mut ed: Editor, raw_arg: str) needs { std.sys.Env, std.sys.Fs } {
+    let trimmed = raw_arg.trim()
+    let target_dir = if trimmed.is_empty() {
+        editor_active_cwd(ed)
+    } else {
+        let resolved = resolve_user_path(editor_active_cwd(ed), trimmed)
+        match validate_existing_dir(resolved, trimmed) {
+            .Ok(c) => c
+            .Err(e) => {
+                editor_set_status(mut ed, e, true)
+                return
+            }
+        }
+    }
+    match editor_change_cwd(mut ed, target_dir, true) {
+        .Ok(canon) => editor_set_status(mut ed, format_display_dir(canon), false)
+        .Err(e) => editor_set_status(mut ed, e, true)
+    }
+}
+
+pub fn editor_cd_parent(mut ed: Editor, focus_tree: bool) needs { std.sys.Env, std.sys.Fs } {
+    let cur = std.path.normalize(ed.tree.root)
+    let parent_r = try std.path.parent(cur)
+    let .Ok(parent) = parent_r else {
+        editor_set_status(mut ed, "Already at filesystem root", false)
+        return
+    }
+    let norm_parent = std.path.normalize(parent)
+    if norm_parent.is_empty() || norm_parent == cur {
+        editor_set_status(mut ed, "Already at filesystem root", false)
+        return
+    }
+    match editor_change_cwd(mut ed, norm_parent, focus_tree) {
+        .Ok(canon) => {
+            for i in 0u64..ed.tree.entries.len() {
+                if ed.tree.entries[i].norm_path == cur {
+                    ed.tree.selected = i
+                    tree_ensure_selected_visible(mut ed.tree)
+                    break
+                }
+            }
+            editor_set_status(mut ed, format_display_dir(canon), false)
+        }
+        .Err(e) => editor_set_status(mut ed, e, true)
+    }
+}
+
+pub fn editor_cd_tree_selected(mut ed: Editor) needs { std.sys.Env, std.sys.Fs } {
+    let target = tree_selected_dir(ed.tree)
+    match editor_change_cwd(mut ed, target, true) {
+        .Ok(canon) => editor_set_status(mut ed, format_display_dir(canon), false)
+        .Err(e) => editor_set_status(mut ed, e, true)
+    }
+}
+
 pub fn editor_request_git_refresh(mut ed: Editor, force: bool) {
     if force {
         ed.git_refresh = .Force
@@ -403,7 +644,16 @@ pub fn editor_mark_active_git_dirty(mut ed: Editor) {
 }
 
 pub fn editor_open_path(mut ed: Editor, raw_path: str, opts: OpenOptions = OpenOptions {}) needs { std.sys.Fs } {
-    let full = editor_resolve_path(ed.cwd, raw_path)
+    let full = editor_resolve_path(editor_active_cwd(ed), raw_path)
+    if (try std.sys.Fs.stat(full)) is .Ok(st) {
+        if st.kind == std.sys.FileKind.Dir {
+            match editor_change_cwd(mut ed, full, true) {
+                .Ok(canon) => editor_set_status(mut ed, canon, false)
+                .Err(e) => editor_set_status(mut ed, e, true)
+            }
+            return
+        }
+    }
     if is_video_file(full) {
         let vid = for i in 0u64..ed.videos.len() {
             if ed.videos[i].path == full {
@@ -553,6 +803,8 @@ pub fn editor_vsplit(mut ed: Editor, opt_path: Option<str>) needs { std.sys.Fs }
     let cur = ed.splits[ed.active_split].content
     let cur_cursor = ed.splits[ed.active_split].cursor
     let cur_scroll = ed.splits[ed.active_split].scroll
+    let cur_lcwd = ed.splits[ed.active_split].local_cwd.clone()
+    let cur_prev_lcwd = ed.splits[ed.active_split].prev_local_cwd.clone()
     let sid = SplitId { raw: ed.next_split_id }
     ed.next_split_id += 1u64
     ed.splits.push(Split {
@@ -560,6 +812,8 @@ pub fn editor_vsplit(mut ed: Editor, opt_path: Option<str>) needs { std.sys.Fs }
         content: cur,
         cursor: cur_cursor,
         scroll: cur_scroll,
+        local_cwd: cur_lcwd,
+        prev_local_cwd: cur_prev_lcwd,
     })
     ed.active_split = ed.splits.len() - 1u64
     ed.focus = .Editor
@@ -588,7 +842,7 @@ pub fn editor_save_active(mut ed: Editor, opt_path: Option<str>) needs { std.sys
     if opt_path is .Some(p) {
         let trimmed = p.trim()
         if !trimmed.is_empty() {
-            let full = editor_resolve_path(ed.cwd, trimmed)
+            let full = editor_resolve_path(editor_active_cwd(ed), trimmed)
             let r = try buffer_save_as(mut ed.buffers[bi], full)
             if r is .Ok(_) {
                 ed.buffers[bi].git_diff_dirty = true
@@ -2920,6 +3174,15 @@ pub fn editor_apply_ui_msg(mut ed: Editor, msg: Msg) needs { std.sys.Env, std.sy
                 editor_request_git_refresh(mut ed, false)
             } else if ed.focus == Focus.Tree {
                 ed.focus = .Editor
+            }
+        }
+        .TreeGoUp => {
+            editor_cd_parent(mut ed, true)
+        }
+        .ClickCmdComp { idx } => {
+            if ed.mode == Mode.Command && ed.cmd_comp.active && idx < ed.cmd_comp.items.len() {
+                ed.cmd_comp.selected = idx
+                ed.cmdline = ed.cmd_comp.items[idx].cmdline.clone()
             }
         }
     }

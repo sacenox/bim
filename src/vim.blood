@@ -592,6 +592,9 @@ priv fn handle_tree_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { st
     }
     match key {
         .Escape => { ed.focus = .Editor }
+        .Backspace => {
+            editor_cd_parent(mut ed, true)
+        }
         .Down => {
             if ed.tree.selected + 1u64 < ed.tree.entries.len() { ed.tree.selected += 1u64 }
             tree_ensure_selected_visible(mut ed.tree)
@@ -693,6 +696,12 @@ priv fn handle_tree_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { st
             } else if ch == 'q' {
                 ed.tree.visible = false
                 ed.focus = .Editor
+            } else if ch == '-' {
+                editor_cd_parent(mut ed, true)
+            } else if ch == 'C' {
+                editor_cd_tree_selected(mut ed)
+            } else if ch == ':' {
+                enter_command_mode(mut ed)
             }
         }
         _ => ()
@@ -779,6 +788,188 @@ priv fn handle_window_key(mut ed: Editor, key: ui.KeyIn) needs { std.sys.Fs } {
     }
 }
 
+priv fn cmd_comp_clear(mut ed: Editor) {
+    ed.cmd_comp.active = false
+    ed.cmd_comp.orig_cmdline = ""
+    ed.cmd_comp.items.clear()
+    ed.cmd_comp.selected = 0u64
+}
+
+priv fn enter_command_mode(mut ed: Editor) {
+    ed.focus = .Editor
+    ed.mode = .Command
+    ed.cmdline = ""
+    ed.count_buf = 0u64
+    cmd_comp_clear(mut ed)
+}
+
+priv fn parse_cmd_path_context(cmdline: str) -> Option<(str, str, bool)> {
+    let b: [u8] = cmdline
+    let n = b.len()
+    let i = 0u64
+    while i < n && b[i] == ' ' {
+        i += 1u64
+    }
+    let cmd_start = i
+    while i < n && b[i] != ' ' {
+        i += 1u64
+    }
+    if i <= cmd_start || i >= n { return .None }
+    let cmd = ""
+    cmd.push(cmdline[cmd_start..i])
+    while i < n && b[i] == ' ' {
+        i += 1u64
+    }
+    let cmd_prefix = ""
+    cmd_prefix.push(cmdline[0u64..i])
+    let arg_raw = ""
+    if i < n {
+        arg_raw.push(cmdline[i..n])
+    }
+    let base = if cmd.ends_with("!") {
+        let s = ""
+        s.push(cmd[0u64..(cmd.len() - 1u64)])
+        s
+    } else {
+        cmd
+    }
+    if base == "cd" || base == "chdir" || base == "tcd" || base == "tchdir"
+        || base == "lcd" || base == "lchdir" || base == "Ex" || base == "Explore"
+    {
+        return .Some((cmd_prefix, arg_raw, true))
+    }
+    if base == "e" || base == "edit" || base == "vsp" || base == "vsplit"
+        || base == "sp" || base == "split" || base == "w" || base == "W"
+        || base == "wq" || base == "x"
+    {
+        return .Some((cmd_prefix, arg_raw, false))
+    }
+    .None
+}
+
+priv fn cmp_cmd_comp_item(a: CmdCompletionItem, b: CmdCompletionItem) -> Ordering {
+    if a.is_dir && !b.is_dir { return .Less }
+    if !a.is_dir && b.is_dir { return .Greater }
+    cmp_ascii_ci(a.label, b.label)
+}
+
+pub fn cmdline_collect_path_completions(ed: Editor, cmdline: str) -> Vec<CmdCompletionItem> needs { std.sys.Env, std.sys.Fs } {
+    let .Some((cmd_prefix, arg_raw, dirs_only)) = parse_cmd_path_context(cmdline) else { return [] }
+    if arg_raw == "~" {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            if !home.is_empty() {
+                return [CmdCompletionItem {
+                    label: "~/",
+                    cmdline: "${cmd_prefix}~/",
+                    is_dir: true,
+                }]
+            }
+        }
+        return []
+    }
+    if arg_raw == ".." || arg_raw.ends_with("/..") {
+        return [CmdCompletionItem {
+            label: "../",
+            cmdline: "${cmd_prefix}${arg_raw}/",
+            is_dir: true,
+        }]
+    }
+    let ab: [u8] = arg_raw
+    let last_slash: Option<u64> = .None
+    for idx in 0u64..ab.len() {
+        if ab[idx] == '/' {
+            last_slash = .Some(idx)
+        }
+    }
+    let (arg_dir_prefix, leaf) = match last_slash {
+        .Some(si) => {
+            let pfx = ""
+            pfx.push(arg_raw[0u64..(si + 1u64)])
+            let lf = ""
+            if si + 1u64 < arg_raw.len() {
+                lf.push(arg_raw[(si + 1u64)..arg_raw.len()])
+            }
+            (pfx, lf)
+        }
+        .None => ("", arg_raw.clone())
+    }
+    let active_cwd = editor_active_cwd(ed)
+    let search_dir = if arg_dir_prefix.is_empty() {
+        active_cwd
+    } else {
+        resolve_user_path(active_cwd, arg_dir_prefix)
+    }
+    let entries_r = try std.sys.Fs.list(search_dir)
+    let .Ok(entries) = entries_r else { return [] }
+    let show_hidden = leaf.starts_with(".")
+    let case_sensitive = is_smart_case_sensitive(leaf)
+    let leaf_lo = if case_sensitive { leaf.clone() } else { lower_ascii(leaf) }
+    let out: Vec<CmdCompletionItem> = []
+    for ei in 0u64..entries.len() {
+        let name = entries[ei].name.clone()
+        if name.is_empty() || name == "." || name == ".." { continue }
+        if name.starts_with(".") && !show_hidden { continue }
+        let is_dir = if entries[ei].kind == std.sys.FileKind.Dir {
+            true
+        } else if entries[ei].kind == std.sys.FileKind.Symlink {
+            match try std.sys.Fs.stat(std.path.join(search_dir, name)) {
+                .Ok(st) => st.kind == std.sys.FileKind.Dir
+                .Err(_) => false
+            }
+        } else {
+            false
+        }
+        if dirs_only && !is_dir { continue }
+        if !leaf.is_empty() {
+            let matches = if case_sensitive {
+                name.starts_with(leaf)
+            } else {
+                lower_ascii(name).starts_with(leaf_lo)
+            }
+            if !matches { continue }
+        }
+        let label = if is_dir { "${name}/" } else { name }
+        let full_cmd = "${cmd_prefix}${arg_dir_prefix}${label}"
+        out.push(CmdCompletionItem {
+            label,
+            cmdline: full_cmd,
+            is_dir,
+        })
+    }
+    out.sort_by(cmp_cmd_comp_item)
+    if out.len() > 256u64 {
+        let capped: Vec<CmdCompletionItem> = Vec.with_capacity<CmdCompletionItem>(256u64)
+        for ci in 0u64..256u64 {
+            capped.push(out[ci].clone())
+        }
+        return capped
+    }
+    out
+}
+
+priv fn cmd_comp_step(mut ed: Editor, delta: i64) needs { std.sys.Env, std.sys.Fs } {
+    if ed.cmd_comp.active && !ed.cmd_comp.items.is_empty() {
+        let n = ed.cmd_comp.items.len().to_i64()
+        let next = ((ed.cmd_comp.selected.to_i64() + delta) % n + n) % n
+        ed.cmd_comp.selected = next.to_u64()
+        ed.cmdline = ed.cmd_comp.items[ed.cmd_comp.selected].cmdline.clone()
+        return
+    }
+    let items = cmdline_collect_path_completions(ed, ed.cmdline)
+    if items.is_empty() { return }
+    if items.len() == 1u64 {
+        ed.cmdline = items[0u64].cmdline.clone()
+        cmd_comp_clear(mut ed)
+        return
+    }
+    let sel = if delta < 0 { items.len() - 1u64 } else { 0u64 }
+    ed.cmd_comp.orig_cmdline = ed.cmdline.clone()
+    ed.cmd_comp.items = items
+    ed.cmd_comp.selected = sel
+    ed.cmd_comp.active = true
+    ed.cmdline = ed.cmd_comp.items[sel].cmdline.clone()
+}
+
 pub fn exec_ex_command(mut ed: Editor, raw_cmd: str) needs { std.sys.Env, std.sys.Fs } {
     let trimmed = raw_cmd.trim()
     if trimmed.is_empty() { return }
@@ -810,27 +1001,61 @@ pub fn exec_ex_command(mut ed: Editor, raw_cmd: str) needs { std.sys.Env, std.sy
         cmd
     }
     if base == "w" || base == "W" {
-        editor_save_active(mut ed, if arg.is_empty() { .None } else { .Some(arg) })
+        let exp: Option<str> = if arg.is_empty() { .None } else { .Some(expand_tilde(arg)) }
+        editor_save_active(mut ed, exp)
     } else if base == "q" || base == "Q" {
         editor_close_split_or_buffer(mut ed, force)
     } else if base == "wq" || base == "x" {
-        editor_save_active(mut ed, if arg.is_empty() { .None } else { .Some(arg) })
+        let exp: Option<str> = if arg.is_empty() { .None } else { .Some(expand_tilde(arg)) }
+        editor_save_active(mut ed, exp)
         if !ed.status_is_error || force {
             editor_close_split_or_buffer(mut ed, force)
         }
     } else if base == "qa" || base == "qall" {
         editor_quit_all(mut ed, force)
+    } else if base == "cd" || base == "chdir" {
+        editor_cd(mut ed, arg)
+    } else if base == "tcd" || base == "tchdir" {
+        editor_tcd(mut ed, arg)
+    } else if base == "lcd" || base == "lchdir" {
+        editor_lcd(mut ed, arg)
+    } else if base == "pwd" {
+        editor_pwd(mut ed)
+    } else if base == "Ex" || base == "Explore" {
+        editor_explore_dir(mut ed, arg)
     } else if base == "e" || base == "edit" {
         if arg.is_empty() {
             let _ = editor_reload_active(mut ed, force)
         } else {
-            editor_open_path(mut ed, arg)
-            if force {
-                let _ = editor_reload_active(mut ed, true)
+            let resolved = resolve_user_path(editor_active_cwd(ed), arg)
+            let is_dir = match try std.sys.Fs.stat(resolved) {
+                .Ok(st) => st.kind == std.sys.FileKind.Dir
+                .Err(_) => false
+            }
+            if is_dir {
+                editor_explore_dir(mut ed, arg)
+            } else {
+                editor_open_path(mut ed, expand_tilde(arg))
+                if force {
+                    let _ = editor_reload_active(mut ed, true)
+                }
             }
         }
-    } else if base == "vsp" || base == "vsplit" {
-        editor_vsplit(mut ed, if arg.is_empty() { .None } else { .Some(arg) })
+    } else if base == "vsp" || base == "vsplit" || base == "sp" || base == "split" {
+        if arg.is_empty() {
+            editor_vsplit(mut ed, .None)
+        } else {
+            let resolved = resolve_user_path(editor_active_cwd(ed), arg)
+            let is_dir = match try std.sys.Fs.stat(resolved) {
+                .Ok(st) => st.kind == std.sys.FileKind.Dir
+                .Err(_) => false
+            }
+            if is_dir {
+                editor_explore_dir(mut ed, arg)
+            } else {
+                editor_vsplit(mut ed, .Some(expand_tilde(arg)))
+            }
+        }
     } else if base == "config" || base == "settings" {
         ed.focus = .Config
     } else if base == "agent" || base == "acp" {
@@ -1772,9 +1997,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
         }
         if key is ui.KeyIn.Char { ch } {
             if ch == ':' {
-                ed.mode = .Command
-                ed.cmdline = ""
-                ed.count_buf = 0u64
+                enter_command_mode(mut ed)
                 return
             }
             if ch == 'k' {
@@ -1879,9 +2102,7 @@ priv fn handle_normal_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
     }
     if key is ui.KeyIn.Char { ch } {
         if ch == ':' {
-            ed.mode = .Command
-            ed.cmdline = ""
-            ed.count_buf = 0u64
+            enter_command_mode(mut ed)
             return
         }
         if editor_active_image_idx(ed) is .Some(img_i) {
@@ -2318,8 +2539,7 @@ priv fn handle_agent_split_key(
                 }
             }
             if ch == ':' {
-                ed.mode = .Command
-                ed.cmdline = ""
+                enter_command_mode(mut ed)
             } else if ch == 'i' || ch == 'a' {
                 ed.acp_sessions[si].composer_focused = true
             } else if ch == 'j' {
@@ -2382,6 +2602,7 @@ pub fn handle_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods, commit_text: Opt
         .Command => {
             if is_paste_shortcut(key, mods) {
                 if paste_single_line(ed) is .Some(txt) {
+                    cmd_comp_clear(mut ed)
                     ed.cmdline.push(txt)
                 }
                 return
@@ -2393,16 +2614,37 @@ pub fn handle_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods, commit_text: Opt
                 return
             }
             if (mods.ctrl || mods.cmd) && !mods.shift && key_is_char(key, 'c') {
+                cmd_comp_clear(mut ed)
                 ed.mode = .Normal
                 ed.cmdline = ""
                 return
             }
+            if mods.ctrl && !mods.cmd && !mods.opt {
+                if key_is_char(key, 'n') {
+                    cmd_comp_step(mut ed, 1)
+                    return
+                }
+                if key_is_char(key, 'p') {
+                    cmd_comp_step(mut ed, -1)
+                    return
+                }
+            }
             match key {
+                .Tab => {
+                    cmd_comp_step(mut ed, if mods.shift { -1 } else { 1 })
+                }
                 .Escape => {
-                    ed.mode = .Normal
-                    ed.cmdline = ""
+                    if ed.cmd_comp.active {
+                        ed.cmdline = ed.cmd_comp.orig_cmdline.clone()
+                        cmd_comp_clear(mut ed)
+                    } else {
+                        cmd_comp_clear(mut ed)
+                        ed.mode = .Normal
+                        ed.cmdline = ""
+                    }
                 }
                 .Backspace => {
+                    cmd_comp_clear(mut ed)
                     if ed.cmdline.is_empty() {
                         ed.mode = .Normal
                     } else {
@@ -2411,13 +2653,23 @@ pub fn handle_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods, commit_text: Opt
                 }
                 .Enter => {
                     let cmd = ed.cmdline.clone()
+                    cmd_comp_clear(mut ed)
                     ed.mode = .Normal
                     ed.cmdline = ""
                     exec_ex_command(mut ed, cmd)
                 }
-                .Space => { ed.cmdline.push(" ") }
+                .Space => {
+                    cmd_comp_clear(mut ed)
+                    ed.cmdline.push(" ")
+                }
                 .Char { ch } => {
-                    if !(mods.ctrl || mods.cmd) && ch >= 32u32 { ed.cmdline.push(encode_char(ch)) }
+                    if !(mods.ctrl || mods.cmd) && ch >= 32u32 {
+                        let was_comp = ed.cmd_comp.active
+                        cmd_comp_clear(mut ed)
+                        if !(was_comp && ch == '/' && ed.cmdline.ends_with("/")) {
+                            ed.cmdline.push(encode_char(ch))
+                        }
+                    }
                 }
                 _ => ()
             }

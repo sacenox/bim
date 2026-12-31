@@ -102,7 +102,7 @@ priv fn parse_cli_targets() -> (Option<str>, Vec<str>, bool, bool, bool, Option<
     let start_line: Option<u64> = .None
     let i = 0u64
     while i < args.len() {
-        let a = args[i].clone()
+        let a = expand_tilde(args[i].clone())
         if a == "--headless-render" || a == "--frames" || a == "--width" || a == "--height" {
             i += 2u64
             continue
@@ -381,6 +381,7 @@ pub fn main() -> u8 {
         defer std.sync.Channel.release(move acp_ev_ch)
 
         let watcher_gitignore = app.ed.tree.respect_gitignore
+        let watcher_cwd = app.ed.cwd.clone()
         let watcher_opt: Option<watch.Watch> = .None
         let watch_events: Vec<watch.Event> = []
         let watch_overflows: Vec<watch.Overflow> = []
@@ -648,11 +649,13 @@ pub fn main() -> u8 {
                     dirty = true
                 }
 
-                if app.ed.tree.respect_gitignore != watcher_gitignore {
+                if app.ed.tree.respect_gitignore != watcher_gitignore || app.ed.cwd != watcher_cwd {
+                    let cwd_changed = app.ed.cwd != watcher_cwd
                     watcher_gitignore = app.ed.tree.respect_gitignore
+                    watcher_cwd = app.ed.cwd.clone()
                     close_workspace_watcher(move watcher_opt)
                     watcher_opt = open_workspace_watcher(app.ed.cwd, watcher_gitignore)
-                    editor_request_git_refresh(mut app.ed, false)
+                    editor_request_git_refresh(mut app.ed, cwd_changed)
                 }
 
                 let now_ns = std.perf.now_ns()

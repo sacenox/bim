@@ -1,0 +1,393 @@
+namespace bim
+
+priv fn type_cmdline_str(mut ed: Editor, s: str) needs { std.sys.Env, std.sys.Fs } {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let ch = b[i].to_u32()
+        if ch == ' ' {
+            handle_key(mut ed, ui.KeyIn.Space, ui.Mods {}, .None)
+        } else {
+            handle_key(mut ed, ui.KeyIn.Char { ch }, ui.Mods {}, .None)
+        }
+    }
+}
+
+priv fn make_home_env(home_dir: str) -> std.sys.EnvMap {
+    let env = std.sys.EnvMap.empty()
+    env = std.sys.EnvMap.set(move env, "HOME", home_dir) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    env
+}
+
+priv fn canon_dir_test(p: str) -> str needs { std.sys.Fs } {
+    let r = std.sys.Fs.resolve(p) catch { std.sys.IoError { .. } => p.clone() }
+    std.path.normalize(r)
+}
+
+test "vim :cd, :cd -, ~ expansion, :pwd, and error handling" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bim_cd_") catch { _ => { assert(false); return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = canon_dir_test(tmp.path())
+        let home_dir = std.path.join(base, "home_user")
+        let proj_dir = std.path.join(home_dir, "projects")
+        let sub_dir = std.path.join(proj_dir, "alpha")
+        let other_dir = std.path.join(base, "other")
+        let plain_file = std.path.join(sub_dir, "notes.txt")
+        std.sys.Fs.make_dir_all(sub_dir) catch { _ => assert(false) }
+        std.sys.Fs.make_dir_all(other_dir) catch { _ => assert(false) }
+        std.sys.Fs.write(plain_file, std.bytes.of_str("hello\n")) catch { _ => assert(false) }
+
+        let env_map = make_home_env(home_dir)
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let ed = editor_new(proj_dir, default_config())
+            tree_refresh(mut ed.tree)
+
+            // :pwd prints active working directory
+            exec_ex_command(mut ed, "pwd")
+            assert(!ed.status_is_error)
+            assert(ed.status_msg == proj_dir)
+
+            // :cd - before any cd reports clear error
+            exec_ex_command(mut ed, "cd -")
+            assert(ed.status_is_error)
+            assert(ed.status_msg.contains("No previous directory"))
+            assert(ed.cwd == proj_dir)
+
+            // :cd relative path
+            exec_ex_command(mut ed, "cd alpha")
+            assert(!ed.status_is_error)
+            assert(ed.cwd == sub_dir)
+            assert(ed.tree.root == sub_dir)
+            assert(ed.prev_cwd == .Some(proj_dir.clone()))
+            assert(ed.status_msg == "~/projects/alpha")
+
+            // :cd ..
+            exec_ex_command(mut ed, "cd ..")
+            assert(!ed.status_is_error)
+            assert(ed.cwd == proj_dir)
+            assert(ed.prev_cwd == .Some(sub_dir.clone()))
+
+            // :cd - swaps back to previous dir
+            exec_ex_command(mut ed, "cd -")
+            assert(!ed.status_is_error)
+            assert(ed.cwd == sub_dir)
+            assert(ed.prev_cwd == .Some(proj_dir.clone()))
+
+            // :cd with no args goes to $HOME
+            exec_ex_command(mut ed, "cd")
+            assert(!ed.status_is_error)
+            assert(ed.cwd == home_dir)
+            assert(ed.status_msg == "~")
+
+            // :cd ~/... expands tilde cleanly
+            exec_ex_command(mut ed, "cd ~/projects/alpha")
+            assert(!ed.status_is_error)
+            assert(ed.cwd == sub_dir)
+
+            // :cd absolute path
+            exec_ex_command(mut ed, "cd ${other_dir}")
+            assert(!ed.status_is_error)
+            assert(ed.cwd == other_dir)
+
+            // :cd nonexistent directory gives error without changing cwd
+            exec_ex_command(mut ed, "cd does_not_exist")
+            assert(ed.status_is_error)
+            assert(ed.status_msg.contains("Directory not found"))
+            assert(ed.cwd == other_dir)
+
+            // :cd onto regular file gives error without changing cwd
+            exec_ex_command(mut ed, "cd ${plain_file}")
+            assert(ed.status_is_error)
+            assert(ed.status_msg.contains("Not a directory"))
+            assert(ed.cwd == other_dir)
+        }
+    }
+}
+
+test "vim :lcd, :tcd, and split-local relative path resolution" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bim_lcd_") catch { _ => { assert(false); return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = canon_dir_test(tmp.path())
+        let dir_a = std.path.join(base, "dir_a")
+        let dir_b = std.path.join(base, "dir_b")
+        let home_dir = std.path.join(base, "home")
+        std.sys.Fs.make_dir_all(dir_a) catch { _ => assert(false) }
+        std.sys.Fs.make_dir_all(dir_b) catch { _ => assert(false) }
+        std.sys.Fs.make_dir_all(home_dir) catch { _ => assert(false) }
+        let file_b = std.path.join(dir_b, "b.txt")
+        let file_home = std.path.join(home_dir, "h.txt")
+        std.sys.Fs.write(file_b, std.bytes.of_str("from b\n")) catch { _ => assert(false) }
+        std.sys.Fs.write(file_home, std.bytes.of_str("from home\n")) catch { _ => assert(false) }
+
+        let env_map = make_home_env(home_dir)
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let ed = editor_new(dir_a, default_config())
+            exec_ex_command(mut ed, "vsp")
+            assert(ed.splits.len() == 2u64)
+            assert(ed.active_split == 1u64)
+
+            // :lcd sets local cwd on split 1 without modifying global cwd or split 0
+            exec_ex_command(mut ed, "lcd ${dir_b}")
+            assert(!ed.status_is_error)
+            assert(ed.cwd == dir_a)
+            assert(ed.tree.root == dir_a)
+            assert(editor_active_cwd(ed) == dir_b)
+            assert(ed.splits[0u64].local_cwd is .None)
+            assert(ed.splits[1u64].local_cwd == .Some(dir_b.clone()))
+
+            // :pwd reports local cwd for split 1
+            exec_ex_command(mut ed, "pwd")
+            assert(ed.status_msg == dir_b)
+
+            // :e resolves relative to split 1's local cwd
+            exec_ex_command(mut ed, "e b.txt")
+            let .Some(bi) = editor_active_buffer_idx(ed) else { assert(false); return }
+            assert(ed.buffers[bi].path == .Some(file_b.clone()))
+            assert(buffer_line_cached(ed.buffers[bi], 0u64) == "from b")
+
+            // :sp ~/h.txt expands ~ and opens in split
+            exec_ex_command(mut ed, "sp ~/h.txt")
+            assert(ed.splits.len() == 3u64)
+            let .Some(bi_h) = editor_active_buffer_idx(ed) else { assert(false); return }
+            assert(ed.buffers[bi_h].path == .Some(file_home.clone()))
+
+            // Switch back to split 1 and test :lcd -
+            ed.active_split = 1u64
+            exec_ex_command(mut ed, "lcd -")
+            assert(!ed.status_is_error)
+            assert(editor_active_cwd(ed) == dir_a)
+
+            // :tcd updates workspace root and clears active split's local_cwd
+            exec_ex_command(mut ed, "tcd ${dir_b}")
+            assert(!ed.status_is_error)
+            assert(ed.cwd == dir_b)
+            assert(ed.tree.root == dir_b)
+            assert(ed.splits[1u64].local_cwd is .None)
+
+            // :w ~/saved.txt writes using ~ expansion
+            exec_ex_command(mut ed, "w ~/saved.txt")
+            assert(!ed.status_is_error)
+            let saved_path = std.path.join(home_dir, "saved.txt")
+            let exists = std.sys.Fs.exists(saved_path) catch { std.sys.IoError { .. } => false }
+            assert(exists)
+        }
+    }
+}
+
+test "vim :e <dir>, :Ex [dir], sidebar root/git/picker refresh and sidebar navigation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bim_explore_") catch { _ => { assert(false); return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = canon_dir_test(tmp.path())
+        let repo_dir = std.path.join(base, "repo")
+        let sub_dir = std.path.join(repo_dir, "src")
+        let plain_dir = std.path.join(base, "non_git")
+        std.sys.Fs.make_dir_all(sub_dir) catch { _ => assert(false) }
+        std.sys.Fs.make_dir_all(plain_dir) catch { _ => assert(false) }
+        std.sys.Fs.write(std.path.join(sub_dir, "main.blood"), std.bytes.of_str("fn main() {}\n")) catch { _ => assert(false) }
+        std.sys.Fs.write(std.path.join(plain_dir, "readme.md"), std.bytes.of_str("# Hi\n")) catch { _ => assert(false) }
+
+        let env_map = make_home_env(base)
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let ed = editor_new(repo_dir, default_config())
+            ed.tree.visible = false
+            tree_refresh(mut ed.tree)
+            // Seed stale git & picker state as if repo_dir was a git repo with cached files
+            ed.git_branch = .Some("main")
+            ed.tree.git_status.insert(std.path.join(sub_dir, "main.blood"), .Modified)
+            ed.picker.all_files.push(PickerFile { path: std.path.join(sub_dir, "main.blood"), rel: "src/main.blood" })
+            ed.picker.files_cache = .Ready { root: repo_dir.clone(), respect_gitignore: true }
+            let gen_before = ed.picker.files_gen
+
+            // :e <dir> opens directory in sidebar tree instead of failing as a text buffer
+            exec_ex_command(mut ed, "e ${plain_dir}")
+            assert(!ed.status_is_error)
+            assert(ed.cwd == plain_dir)
+            assert(ed.tree.root == plain_dir)
+            assert(ed.tree.visible)
+            assert(ed.focus == Focus.Tree)
+            assert(ed.tree.entries.len() == 1u64)
+            assert(ed.tree.entries[0u64].name == "readme.md")
+            // Git indicators cleared & refresh requested; picker cache invalidated
+            assert(ed.git_branch is .None)
+            assert(ed.tree.git_status.is_empty())
+            assert(ed.git_refresh == GitRefreshState.Force)
+            assert(ed.picker.all_files.is_empty())
+            assert(ed.picker.files_cache == PickerFilesCache.Empty)
+            assert(ed.picker.files_gen > gen_before)
+
+            // Synchronous git refresh on non-git dir stays clean (no branch, empty statuses)
+            editor_refresh_git(mut ed)
+            assert(ed.git_branch is .None)
+            assert(ed.tree.git_status.is_empty())
+
+            // Sidebar '-' goes up to parent directory and selects previous dir ("non_git")
+            handle_key(mut ed, ui.KeyIn.Char { ch: '-' }, ui.Mods {}, .None)
+            assert(ed.cwd == base)
+            assert(ed.tree.root == base)
+            assert(ed.focus == Focus.Tree)
+            assert(ed.tree.selected < ed.tree.entries.len())
+            assert(ed.tree.entries[ed.tree.selected].name == "non_git")
+
+            // Sidebar 'C' cds into currently selected directory
+            handle_key(mut ed, ui.KeyIn.Char { ch: 'C' }, ui.Mods {}, .None)
+            assert(ed.cwd == plain_dir)
+            assert(ed.tree.root == plain_dir)
+
+            // Sidebar Backspace also goes up to parent directory
+            handle_key(mut ed, ui.KeyIn.Backspace, ui.Mods {}, .None)
+            assert(ed.cwd == base)
+
+            // :Ex src opens repo/src via relative path from repo
+            exec_ex_command(mut ed, "cd repo")
+            ed.tree.visible = false
+            ed.focus = .Editor
+            exec_ex_command(mut ed, "Ex src")
+            assert(!ed.status_is_error)
+            assert(ed.cwd == sub_dir)
+            assert(ed.tree.visible)
+            assert(ed.focus == Focus.Tree)
+            assert(ed.tree.entries.len() == 1u64)
+            assert(ed.tree.entries[0u64].name == "main.blood")
+
+            // Stale GitResp.Workspace from an old cwd is ignored
+            let git_resp_ch = std.sync.Channel.unbounded<GitResp>()
+            let idx_resp_ch = std.sync.Channel.unbounded<IndexResp>()
+            defer std.sync.Channel.release(move git_resp_ch)
+            defer std.sync.Channel.release(move idx_resp_ch)
+            let in_flight: Map<BufferId, u64> = Map.new()
+            let _ = git_resp_ch.try_send(GitResp.Workspace {
+                cwd: repo_dir.clone(),
+                branch: .Some("stale-branch"),
+                status: .None,
+                head_changed: false,
+            })
+            let _ = drain_bg_responses(mut ed, mut in_flight, git_resp_ch, idx_resp_ch)
+            assert(ed.git_branch is .None)
+        }
+    }
+}
+
+test "cmdline path and directory completion with Tab, Shift+Tab, ~, dotfiles, Enter, and Esc" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bim_comp_") catch { _ => { assert(false); return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = canon_dir_test(tmp.path())
+        let home_dir = std.path.join(base, "home")
+        let work_dir = std.path.join(base, "work")
+        std.sys.Fs.make_dir_all(std.path.join(home_dir, "docs")) catch { _ => assert(false) }
+        std.sys.Fs.make_dir_all(std.path.join(home_dir, ".config")) catch { _ => assert(false) }
+        std.sys.Fs.write(std.path.join(home_dir, "diary.md"), std.bytes.of_str("hi\n")) catch { _ => assert(false) }
+
+        std.sys.Fs.make_dir_all(std.path.join(work_dir, "alpha")) catch { _ => assert(false) }
+        std.sys.Fs.make_dir_all(std.path.join(work_dir, "assets")) catch { _ => assert(false) }
+        std.sys.Fs.make_dir_all(std.path.join(work_dir, ".hidden_dir")) catch { _ => assert(false) }
+        std.sys.Fs.write(std.path.join(work_dir, "app.blood"), std.bytes.of_str("fn a() {}\n")) catch { _ => assert(false) }
+        std.sys.Fs.write(std.path.join(work_dir, ".env"), std.bytes.of_str("X=1\n")) catch { _ => assert(false) }
+
+        let env_map = make_home_env(home_dir)
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let ed = editor_new(work_dir, default_config())
+            let shift_mods = ui.Mods { shift: true }
+
+            // 1. :cd filters to directories ONLY (excludes app.blood and hidden .hidden_dir)
+            handle_key(mut ed, ui.KeyIn.Char { ch: ':' }, ui.Mods {}, .None)
+            type_cmdline_str(mut ed, "cd a")
+            handle_key(mut ed, ui.KeyIn.Tab, ui.Mods {}, .None)
+            assert(ed.cmd_comp.active)
+            assert(ed.cmd_comp.items.len() == 2u64)
+            assert(ed.cmd_comp.items[0u64].label == "alpha/")
+            assert(ed.cmd_comp.items[1u64].label == "assets/")
+            assert(ed.cmdline == "cd alpha/")
+
+            // Tab cycles forward to assets/
+            handle_key(mut ed, ui.KeyIn.Tab, ui.Mods {}, .None)
+            assert(ed.cmd_comp.selected == 1u64)
+            assert(ed.cmdline == "cd assets/")
+
+            // Shift+Tab cycles backward to alpha/
+            handle_key(mut ed, ui.KeyIn.Tab, shift_mods, .None)
+            assert(ed.cmd_comp.selected == 0u64)
+            assert(ed.cmdline == "cd alpha/")
+
+            // Shift+Tab wraps around to assets/
+            handle_key(mut ed, ui.KeyIn.Tab, shift_mods, .None)
+            assert(ed.cmd_comp.selected == 1u64)
+            assert(ed.cmdline == "cd assets/")
+
+            // First Esc cancels active completion and restores original cmdline
+            handle_key(mut ed, ui.KeyIn.Escape, ui.Mods {}, .None)
+            assert(ed.mode == Mode.Command)
+            assert(!ed.cmd_comp.active)
+            assert(ed.cmdline == "cd a")
+
+            // Second Esc exits command mode cleanly
+            handle_key(mut ed, ui.KeyIn.Escape, ui.Mods {}, .None)
+            assert(ed.mode == Mode.Normal)
+            assert(ed.cmdline.is_empty())
+
+            // 2. :e includes BOTH directories (first) and files
+            handle_key(mut ed, ui.KeyIn.Char { ch: ':' }, ui.Mods {}, .None)
+            type_cmdline_str(mut ed, "e a")
+            handle_key(mut ed, ui.KeyIn.Tab, ui.Mods {}, .None)
+            assert(ed.cmd_comp.active)
+            assert(ed.cmd_comp.items.len() == 3u64)
+            assert(ed.cmd_comp.items[0u64].label == "alpha/")
+            assert(ed.cmd_comp.items[1u64].label == "assets/")
+            assert(ed.cmd_comp.items[2u64].label == "app.blood")
+            // Cycle to app.blood and accept with Enter
+            handle_key(mut ed, ui.KeyIn.Tab, ui.Mods {}, .None)
+            handle_key(mut ed, ui.KeyIn.Tab, ui.Mods {}, .None)
+            assert(ed.cmdline == "e app.blood")
+            handle_key(mut ed, ui.KeyIn.Enter, ui.Mods {}, .None)
+            assert(ed.mode == Mode.Normal)
+            assert(!ed.cmd_comp.active)
+            let .Some(bi) = editor_active_buffer_idx(ed) else { assert(false); return }
+            assert(ed.buffers[bi].path == .Some(std.path.join(work_dir, "app.blood")))
+
+            // 3. Dot-directories and dotfiles complete when prefix starts with '.'
+            handle_key(mut ed, ui.KeyIn.Char { ch: ':' }, ui.Mods {}, .None)
+            type_cmdline_str(mut ed, "cd .")
+            handle_key(mut ed, ui.KeyIn.Tab, ui.Mods {}, .None)
+            // Single matching dot-dir (.hidden_dir/) completes immediately without strip
+            assert(!ed.cmd_comp.active)
+            assert(ed.cmdline == "cd .hidden_dir/")
+            handle_key(mut ed, ui.KeyIn.Enter, ui.Mods {}, .None)
+            assert(ed.cwd == std.path.join(work_dir, ".hidden_dir"))
+
+            // 4. ~ expansion in cmdline completion (:cd ~ -> ~/ -> ~/docs/ and :cd ~/. -> ~/.config/)
+            handle_key(mut ed, ui.KeyIn.Char { ch: ':' }, ui.Mods {}, .None)
+            type_cmdline_str(mut ed, "cd ~")
+            handle_key(mut ed, ui.KeyIn.Tab, ui.Mods {}, .None)
+            assert(ed.cmdline == "cd ~/")
+            // Next Tab completes dirs inside $HOME (only docs/, since .config is hidden and diary.md is a file)
+            handle_key(mut ed, ui.KeyIn.Tab, ui.Mods {}, .None)
+            assert(ed.cmdline == "cd ~/docs/")
+            handle_key(mut ed, ui.KeyIn.Enter, ui.Mods {}, .None)
+            assert(ed.cwd == std.path.join(home_dir, "docs"))
+
+            // Hidden dir inside ~/
+            handle_key(mut ed, ui.KeyIn.Char { ch: ':' }, ui.Mods {}, .None)
+            type_cmdline_str(mut ed, "cd ~/.")
+            handle_key(mut ed, ui.KeyIn.Tab, ui.Mods {}, .None)
+            assert(ed.cmdline == "cd ~/.config/")
+            handle_key(mut ed, ui.KeyIn.Escape, ui.Mods {}, .None)
+
+            // Layout geometry accounts for completion strip height when active
+            let m = Metrics { vp_w: 1280.0, vp_h: 800.0 }
+            let h_normal = workspace_body_h(ed, m)
+            handle_key(mut ed, ui.KeyIn.Char { ch: ':' }, ui.Mods {}, .None)
+            type_cmdline_str(mut ed, "e ~/d")
+            let h_cmd = workspace_body_h(ed, m)
+            assert(h_normal - h_cmd == CMDLINE_H)
+            handle_key(mut ed, ui.KeyIn.Tab, ui.Mods {}, .None)
+            assert(ed.cmd_comp.active)
+            assert(ed.cmd_comp.items.len() == 2u64)
+            let h_comp = workspace_body_h(ed, m)
+            assert(h_cmd - h_comp == CMDCOMP_H)
+            handle_key(mut ed, ui.KeyIn.Escape, ui.Mods {}, .None)
+            handle_key(mut ed, ui.KeyIn.Escape, ui.Mods {}, .None)
+        }
+    }
+}

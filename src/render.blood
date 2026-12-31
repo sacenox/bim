@@ -138,6 +138,20 @@ priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
         font: ui.Font.sized(chrome_pt - 2.0, FACE_CHROME),
     })
     let root_name = std.path.file_name(ed.tree.root) catch { std.NotFound { .. } => ed.tree.root.clone() }
+    let root_label = if root_name == "/" { "/" } else { "${root_name}/" }
+    let has_parent = match try std.path.parent(std.path.normalize(ed.tree.root)) {
+        .Ok(p) => !p.is_empty() && std.path.normalize(p) != std.path.normalize(ed.tree.root)
+        .Err(_) => false
+    }
+    let up_btn_st = v.style(ui.Style {
+        hover_bg: .Some(t.raised),
+        radius: t.radius,
+        pad: ui.Insets.xy(5.0, 2.0),
+    })
+    let up_txt = v.style(ui.Style {
+        color: .Some(t.muted),
+        font: ui.Font.sized(chrome_pt - 1.5, FACE_CODE),
+    })
     let norm_active = match editor_active_buffer_idx(ed) {
         .Some(bi) => ed.buffers[bi].norm_path.clone()
         .None => match editor_active_preview_buffer_idx(ed) {
@@ -154,9 +168,17 @@ priv fn draw_sidebar(ed: Editor, m: Metrics, body_h: f32, mut v: ui.View<Msg>) {
 
     v.col("sidebar", ui.Box { w: .Fixed { pt: sw }, h: .Fill, style: side_st }) { mut v =>
         v.row("tree_hdr", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, justify: .SpaceBetween, style: hdr_st }) { mut v =>
-            v.text("root_lbl", "${root_name}/", hdr_txt)
-            if !ed.tree.respect_gitignore {
-                v.text("ig_lbl", "all", tag_txt)
+            v.text("root_lbl", root_label, hdr_txt)
+            v.row("tree_hdr_r", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                if !ed.tree.respect_gitignore {
+                    v.text("ig_lbl", "all", tag_txt)
+                }
+                if has_parent {
+                    v.row("tree_up", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: up_btn_st }) { mut v =>
+                        v.on_click(Msg.TreeGoUp)
+                        v.text("tree_up_t", "..", up_txt)
+                    }
+                }
             }
         }
 
@@ -1819,8 +1841,95 @@ priv fn draw_statusline(ed: Editor, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_cmdline(ed: Editor, mut v: ui.View<Msg>) {
+priv fn draw_cmdline_completion(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
+    if ed.mode != Mode.Command || !ed.cmd_comp.active || ed.cmd_comp.items.len() <= 1u64 { return }
+    let t = ed.theme
+    let sep_st = v.style(ui.Style { bg: .Some(t.line) })
+    v.rect("cmd_comp_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
+    let strip_st = v.style(ui.Style {
+        bg: .Some(t.bg),
+        pad: ui.Insets.xy(16.0, 0.0),
+        clip_children: true,
+    })
+    let comp_pt = ed.config.chrome_font_size.to_f32() - 1.0
+    let item_sel_st = v.style(ui.Style {
+        bg: .Some(t.selection),
+        radius: if t.radius > 3.0 { 3.0 } else { t.radius },
+        pad: ui.Insets.xy(6.0, 2.0),
+    })
+    let item_plain_st = v.style(ui.Style {
+        hover_bg: .Some(t.raised),
+        radius: if t.radius > 3.0 { 3.0 } else { t.radius },
+        pad: ui.Insets.xy(6.0, 2.0),
+    })
+    let txt_sel = v.style(ui.Style {
+        color: .Some(t.fg),
+        font: ui.Font.sized(comp_pt, FACE_CODE),
+    })
+    let txt_dir = v.style(ui.Style {
+        color: .Some(t.accent),
+        font: ui.Font.sized(comp_pt, FACE_CODE),
+    })
+    let txt_file = v.style(ui.Style {
+        color: .Some(t.muted),
+        font: ui.Font.sized(comp_pt, FACE_CODE),
+    })
+    let cnt_st = v.style(ui.Style {
+        color: .Some(t.faint),
+        font: ui.Font.sized(comp_pt - 0.5, FACE_CODE),
+    })
+
+    let n = ed.cmd_comp.items.len()
+    let sel = if ed.cmd_comp.selected < n { ed.cmd_comp.selected } else { 0u64 }
+    let approx_cw = if m.cell_w > 5.0 { m.cell_w * 0.92 } else { 8.0 }
+    let budget_w = if m.vp_w > 140.0 { m.vp_w - 110.0 } else { 80.0 }
+    // Anchor window so selected item is always visible.
+    let start = sel
+    let used_w = char_count(ed.cmd_comp.items[sel].label).to_f32() * approx_cw + 18.0
+    while start > 0u64 {
+        let prev_w = char_count(ed.cmd_comp.items[start - 1u64].label).to_f32() * approx_cw + 18.0
+        if used_w + prev_w > budget_w * 0.55 { break }
+        start -= 1u64
+        used_w += prev_w
+    }
+    let end = sel + 1u64
+    while end < n {
+        let next_w = char_count(ed.cmd_comp.items[end].label).to_f32() * approx_cw + 18.0
+        if used_w + next_w > budget_w { break }
+        used_w += next_w
+        end += 1u64
+    }
+    while start > 0u64 {
+        let prev_w = char_count(ed.cmd_comp.items[start - 1u64].label).to_f32() * approx_cw + 18.0
+        if used_w + prev_w > budget_w { break }
+        start -= 1u64
+        used_w += prev_w
+    }
+
+    v.row("cmd_comp", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, justify: .SpaceBetween, gap: 12.0, style: strip_st }) { mut v =>
+        v.row("cmd_comp_list", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+            for idx in start..end {
+                let is_sel = idx == sel
+                let is_dir = ed.cmd_comp.items[idx].is_dir
+                let t_st = if is_sel { txt_sel } else if is_dir { txt_dir } else { txt_file }
+                v.row_ix(idx, ui.Box {
+                    w: .Hug,
+                    h: .Hug,
+                    align: .Center,
+                    style: if is_sel { item_sel_st } else { item_plain_st },
+                }) { mut v =>
+                    v.on_click(Msg.ClickCmdComp { idx })
+                    v.text("c", ed.cmd_comp.items[idx].label, t_st)
+                }
+            }
+        }
+        v.text("cmd_comp_cnt", "${sel + 1u64}/${n}", cnt_st)
+    }
+}
+
+priv fn draw_cmdline(ed: Editor, m: Metrics, mut v: ui.View<Msg>) {
     if ed.mode != Mode.Command && ed.mode != Mode.Search { return }
+    draw_cmdline_completion(ed, m, mut v)
     let t = ed.theme
     let sep_st = v.style(ui.Style { bg: .Some(t.line) })
     v.rect("cmd_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
@@ -2868,7 +2977,7 @@ pub fn draw_bim(app: AppView, mut v: ui.View<Msg>) {
                 }
             }
             draw_statusline(ed, mut v)
-            draw_cmdline(ed, mut v)
+            draw_cmdline(ed, m, mut v)
         }
         if ed.focus == Focus.Picker {
             draw_picker_overlay(ed, m, mut v)
