@@ -1,6 +1,6 @@
 namespace bim
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct IconAtlas {
     pub fg_hex: u32 = 0u32,
     pub muted_hex: u32 = 0u32,
@@ -29,6 +29,12 @@ pub struct IconAtlas {
     pub vid_mute: ui.ImageId = ui.ImageId.none(),
     pub vid_loop: ui.ImageId = ui.ImageId.none(),
     pub vid_loop_active: ui.ImageId = ui.ImageId.none(),
+    pub close: ui.ImageId = ui.ImageId.none(),
+    pub close_fg: ui.ImageId = ui.ImageId.none(),
+    pub plus: ui.ImageId = ui.ImageId.none(),
+    pub plus_fg: ui.ImageId = ui.ImageId.none(),
+    pub chev_left: ui.ImageId = ui.ImageId.none(),
+    pub check_add: ui.ImageId = ui.ImageId.none(),
 }
 
 pub fn svg_gear(color: str) -> str {
@@ -135,6 +141,41 @@ pub fn svg_vid_loop(color: str) -> str {
     s
 }
 
+pub fn svg_close(color: str) -> str {
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\" width=\"24\" height=\"24\">"
+    s.push("<path d=\"M4 4 L12 12 M12 4 L4 12\" fill=\"none\" stroke=\"${color}\" stroke-width=\"1.65\" stroke-linecap=\"round\"/>")
+    s.push("</svg>")
+    s
+}
+
+pub fn svg_plus(color: str) -> str {
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\" width=\"24\" height=\"24\">"
+    s.push("<path d=\"M8 3.2 V12.8 M3.2 8 H12.8\" fill=\"none\" stroke=\"${color}\" stroke-width=\"1.65\" stroke-linecap=\"round\"/>")
+    s.push("</svg>")
+    s
+}
+
+pub fn svg_chev_left(color: str) -> str {
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\" width=\"24\" height=\"24\">"
+    s.push("<path d=\"M10 3.5 L5.5 8 L10 12.5\" fill=\"none\" stroke=\"${color}\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>")
+    s.push("</svg>")
+    s
+}
+
+pub fn svg_check(color: str) -> str {
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\" width=\"24\" height=\"24\">"
+    s.push("<path d=\"M3.2 8.4 L6.4 11.6 L12.8 4.8\" fill=\"none\" stroke=\"${color}\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>")
+    s.push("</svg>")
+    s
+}
+
+priv fn color_to_hex_u32(c: ui.Color) -> u32 {
+    let r = if c.r <= 0.0 { 0u32 } else if c.r >= 1.0 { 255u32 } else { (c.r * 255.0 + 0.5).to_u32() }
+    let g = if c.g <= 0.0 { 0u32 } else if c.g >= 1.0 { 255u32 } else { (c.g * 255.0 + 0.5).to_u32() }
+    let b = if c.b <= 0.0 { 0u32 } else if c.b >= 1.0 { 255u32 } else { (c.b * 255.0 + 0.5).to_u32() }
+    (r << 16u32) | (g << 8u32) | b
+}
+
 priv fn upload_svg_icon(cur: ui.ImageId, markup: str, w: u64, h: u64, mut sh: ui.Window) -> ui.ImageId needs { ui.WindowHost } {
     let raw = std.bytes.of_str(markup)
     let surf_r = try svg.render(raw.view_of(), w, h)
@@ -182,6 +223,13 @@ pub fn sync_icon_atlas(mut atlas: IconAtlas, theme: Theme, mut sh: ui.Window) ne
     atlas.vid_mute = upload_svg_icon(atlas.vid_mute, svg_vid_mute(muted), 28u64, 28u64, mut sh)
     atlas.vid_loop = upload_svg_icon(atlas.vid_loop, svg_vid_loop(muted), 28u64, 28u64, mut sh)
     atlas.vid_loop_active = upload_svg_icon(atlas.vid_loop_active, svg_vid_loop(accent), 28u64, 28u64, mut sh)
+    let add_hex = hex_color_str(color_to_hex_u32(theme.git_add))
+    atlas.close = upload_svg_icon(atlas.close, svg_close(muted), 24u64, 24u64, mut sh)
+    atlas.close_fg = upload_svg_icon(atlas.close_fg, svg_close(fg), 24u64, 24u64, mut sh)
+    atlas.plus = upload_svg_icon(atlas.plus, svg_plus(muted), 24u64, 24u64, mut sh)
+    atlas.plus_fg = upload_svg_icon(atlas.plus_fg, svg_plus(fg), 24u64, 24u64, mut sh)
+    atlas.chev_left = upload_svg_icon(atlas.chev_left, svg_chev_left(muted), 24u64, 24u64, mut sh)
+    atlas.check_add = upload_svg_icon(atlas.check_add, svg_check(add_hex), 24u64, 24u64, mut sh)
     atlas.fg_hex = theme.fg_hex
     atlas.muted_hex = theme.muted_hex
     atlas.faint_hex = theme.faint_hex
