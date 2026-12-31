@@ -110,6 +110,7 @@ pub enum AcpWorkerEvent {
 @derive(Copy, Eq)
 priv enum AcpSessionPhase {
     InitPending,
+    AuthPending,
     SessionNewPending,
     Ready,
 }
@@ -122,6 +123,8 @@ priv struct LiveAcpSession {
     pub phase: AcpSessionPhase = .InitPending,
     pub next_rpc_id: u64 = 2u64,
     pub init_rpc_id: u64 = 1u64,
+    pub auth_rpc_id: u64 = 0u64,
+    pub auth_attempted: bool = false,
     pub session_new_rpc_id: u64 = 0u64,
     pub prompt_rpc_id: u64 = 0u64,
     pub config_rpc_id: u64 = 0u64,
@@ -132,7 +135,7 @@ priv struct LiveAcpSession {
     pub init_info: Option<AcpInitResult> = .None,
     pub remote_session_id: str = "",
     pub queued_prompt: Option<str> = .None,
-    pub pending_perm_rpc_id: Option<AcpRpcId> = .None,
+    pub pending_perm_rpc_ids: Vec<AcpRpcId> = [],
     pub out_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
     pub err_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
 }
@@ -196,12 +199,18 @@ priv fn acp_command_needs_shell(cmd: str) -> bool {
         || cmd.contains("$")
 }
 
-priv fn acp_append_ring_output(mut buf: std.bytes.Bytes, chunk: [u8], limit: u64, mut truncated: bool) {
+pub fn acp_append_ring_output(mut buf: std.bytes.Bytes, chunk: [u8], limit: u64, mut truncated: bool) {
     if chunk.is_empty() { return }
     buf.push_bytes(chunk)
     let cur_len = buf.view_of().len()
-    if limit > 0u64 && cur_len > limit {
-        buf.consume(cur_len - limit)
+    if cur_len > limit {
+        let view = buf.view_of()
+        let drop = cur_len - limit
+        // Per ACP CreateTerminalRequest.outputByteLimit: truncation MUST occur on a UTF-8 character boundary.
+        while drop < cur_len && (view[drop] & 0xC0u8) == 0x80u8 {
+            drop += 1u64
+        }
+        buf.consume(drop)
         truncated = true
     }
 }
@@ -402,6 +411,24 @@ priv fn handle_session_inbound(
                 }
                 return
             }
+            if sessions[si].auth_rpc_id != 0u64
+                && id == (AcpRpcId.Int { v: sessions[si].auth_rpc_id.to_i64() })
+                && sessions[si].phase == AcpSessionPhase.AuthPending
+            {
+                sessions[si].auth_rpc_id = 0u64
+                sessions[si].phase = .SessionNewPending
+                let new_id = sessions[si].next_rpc_id
+                sessions[si].next_rpc_id += 1u64
+                sessions[si].session_new_rpc_id = new_id
+                let req = acp_encode_session_new_request(new_id, sessions[si].cwd)
+                if !acp_write_json_line(mut sessions[si].child, req) {
+                    let _ = ev_ch.try_send(AcpWorkerEvent.SessionError {
+                        session_id: sid,
+                        message: "Failed sending session/new after authenticate",
+                    })
+                }
+                return
+            }
             if id == (AcpRpcId.Int { v: sessions[si].session_new_rpc_id.to_i64() }) && sessions[si].phase == AcpSessionPhase.SessionNewPending {
                 let sess_res = acp_parse_session_new_result(result)
                 sessions[si].remote_session_id = sess_res.remote_session_id.clone()
@@ -431,7 +458,7 @@ priv fn handle_session_inbound(
             }
             if sessions[si].prompt_rpc_id != 0u64 && id == (AcpRpcId.Int { v: sessions[si].prompt_rpc_id.to_i64() }) {
                 sessions[si].prompt_rpc_id = 0u64
-                sessions[si].pending_perm_rpc_id = .None
+                sessions[si].pending_perm_rpc_ids.clear()
                 let stop_reason = acp_json_str(result, "stopReason")
                 let reason = if stop_reason.is_empty() { "end_turn" } else { stop_reason }
                 let _ = ev_ch.try_send(AcpWorkerEvent.TurnDone {
@@ -468,7 +495,33 @@ priv fn handle_session_inbound(
         }
         .ResponseErr { id, code, message } => {
             let err_text = if message.is_empty() { "ACP error (${code})" } else { message }
+            if id == (AcpRpcId.Int { v: sessions[si].session_new_rpc_id.to_i64() })
+                && sessions[si].phase == AcpSessionPhase.SessionNewPending
+                && code == -32000
+                && !sessions[si].auth_attempted
+            {
+                let auth_method_opt: Option<str> = match sessions[si].init_info.clone() {
+                    .Some(info) => if !info.auth_methods.is_empty() { .Some(info.auth_methods[0u64].clone()) } else { .None }
+                    .None => .None
+                }
+                if auth_method_opt is .Some(mid) {
+                    sessions[si].auth_attempted = true
+                    sessions[si].phase = .AuthPending
+                    let aid = sessions[si].next_rpc_id
+                    sessions[si].next_rpc_id += 1u64
+                    sessions[si].auth_rpc_id = aid
+                    let areq = acp_encode_authenticate_request(aid, mid)
+                    if !acp_write_json_line(mut sessions[si].child, areq) {
+                        let _ = ev_ch.try_send(AcpWorkerEvent.SessionError {
+                            session_id: sid,
+                            message: "Failed sending authenticate request",
+                        })
+                    }
+                    return
+                }
+            }
             if id == (AcpRpcId.Int { v: sessions[si].init_rpc_id.to_i64() })
+                || (sessions[si].auth_rpc_id != 0u64 && id == (AcpRpcId.Int { v: sessions[si].auth_rpc_id.to_i64() }))
                 || id == (AcpRpcId.Int { v: sessions[si].session_new_rpc_id.to_i64() })
             {
                 let _ = ev_ch.try_send(AcpWorkerEvent.SessionError {
@@ -479,7 +532,7 @@ priv fn handle_session_inbound(
             }
             if sessions[si].prompt_rpc_id != 0u64 && id == (AcpRpcId.Int { v: sessions[si].prompt_rpc_id.to_i64() }) {
                 sessions[si].prompt_rpc_id = 0u64
-                sessions[si].pending_perm_rpc_id = .None
+                sessions[si].pending_perm_rpc_ids.clear()
                 let _ = ev_ch.try_send(AcpWorkerEvent.TurnError {
                     session_id: sid,
                     message: err_text,
@@ -526,7 +579,7 @@ priv fn handle_session_inbound(
                 }
                 let _ = acp_write_json_line(mut sessions[si].child, resp)
             } else {
-                sessions[si].pending_perm_rpc_id = .Some(req.rpc_id.clone())
+                sessions[si].pending_perm_rpc_ids.push(req.rpc_id.clone())
                 let _ = ev_ch.try_send(AcpWorkerEvent.PermissionReq {
                     session_id: sid,
                     req,
@@ -552,12 +605,28 @@ priv fn handle_session_inbound(
         }
         .TerminalCreate { id, command, args, cwd, env, output_byte_limit } => {
             let eff_cwd = if !cwd.is_empty() { cwd } else { sessions[si].cwd.clone() }
-            let cmd_obj = if args.is_empty() && acp_command_needs_shell(command) {
+            let use_shell = args.is_empty() && acp_command_needs_shell(command)
+            let cmd_obj = if !env.is_empty() {
+                let env_args: Vec<str> = []
+                for ei in 0u64..env.len() {
+                    env_args.push(env[ei].clone())
+                }
+                if use_shell {
+                    env_args.push("/bin/sh")
+                    env_args.push("-c")
+                    env_args.push(command)
+                } else {
+                    env_args.push(command)
+                    for ai in 0u64..args.len() {
+                        env_args.push(args[ai].clone())
+                    }
+                }
+                acp_build_command("/usr/bin/env", env_args.view_of(), .None, eff_cwd)
+            } else if use_shell {
                 let sh_args: Vec<str> = ["-c", command]
                 acp_build_command("/bin/sh", sh_args.view_of(), .None, eff_cwd)
             } else {
-                let env_opt: Option<Vec<str>> = if env.is_empty() { .None } else { .Some(env) }
-                acp_build_command(command, args.view_of(), env_opt, eff_cwd)
+                acp_build_command(command, args.view_of(), .None, eff_cwd)
             }
             let opts = std.sys.SpawnOptions.piped()
             opts.stderr = .MergeStdout
@@ -578,7 +647,7 @@ priv fn handle_session_inbound(
                     let _ = acp_write_json_line(mut sessions[si].child, resp)
                 }
                 .Err(_) => {
-                    let resp = acp_encode_error_response(id, -32000, "Failed to spawn terminal command")
+                    let resp = acp_encode_error_response(id, -32603, "Failed to spawn terminal command")
                     let _ = acp_write_json_line(mut sessions[si].child, resp)
                 }
             }
@@ -638,6 +707,21 @@ priv fn handle_session_inbound(
         }
         .TerminalRelease { id, terminal_id } => {
             if find_terminal_idx(terms, terminal_id) is .Some(ti) {
+                if terms[ti].child.is_some() && !terms[ti].waiters.is_empty() {
+                    let c_opt = std.mem.replace(mut terms[ti].child, .None)
+                    match move c_opt {
+                        .Some(c) => {
+                            c.abort()
+                            terms[ti].exit_signal = .Some("SIGKILL")
+                        }
+                        .None => ()
+                    }
+                    let waiters = std.mem.replace(mut terms[ti].waiters, [])
+                    for wi in 0u64..waiters.len() {
+                        let wresp = acp_encode_terminal_wait_response(waiters[wi].clone(), terms[ti].exit_code, terms[ti].exit_signal)
+                        let _ = acp_write_json_line(mut sessions[si].child, wresp)
+                    }
+                }
                 remove_terminal_at(mut terms, ti)
             }
             let resp = acp_encode_empty_ok_response(id)
@@ -716,8 +800,9 @@ priv fn handle_worker_cmd(
         }
         .CancelTurn { session_id } => {
             if find_session_idx(sessions, session_id) is .Some(si) {
-                if std.mem.replace(mut sessions[si].pending_perm_rpc_id, .None) is .Some(prpc) {
-                    let presp = acp_encode_permission_cancelled_response(prpc)
+                let pending = std.mem.replace(mut sessions[si].pending_perm_rpc_ids, [])
+                for pi in 0u64..pending.len() {
+                    let presp = acp_encode_permission_cancelled_response(pending[pi].clone())
                     let _ = acp_write_json_line(mut sessions[si].child, presp)
                 }
                 if !sessions[si].remote_session_id.is_empty() {
@@ -748,7 +833,13 @@ priv fn handle_worker_cmd(
         }
         .PermissionResp { session_id, rpc_id, option_id } => {
             if find_session_idx(sessions, session_id) is .Some(si) {
-                sessions[si].pending_perm_rpc_id = .None
+                let keep: Vec<AcpRpcId> = []
+                for pi in 0u64..sessions[si].pending_perm_rpc_ids.len() {
+                    if sessions[si].pending_perm_rpc_ids[pi] != rpc_id {
+                        keep.push(sessions[si].pending_perm_rpc_ids[pi].clone())
+                    }
+                }
+                sessions[si].pending_perm_rpc_ids = keep
                 let resp = match option_id {
                     .Some(oid) => acp_encode_permission_selected_response(rpc_id, oid)
                     .None => acp_encode_permission_cancelled_response(rpc_id)
@@ -761,7 +852,7 @@ priv fn handle_worker_cmd(
                 let resp = if ok {
                     acp_encode_fs_read_response(rpc_id, content)
                 } else {
-                    acp_encode_error_response(rpc_id, -32000, error)
+                    acp_encode_error_response(rpc_id, -32002, error)
                 }
                 let _ = acp_write_json_line(mut sessions[si].child, resp)
             }
@@ -771,7 +862,7 @@ priv fn handle_worker_cmd(
                 let resp = if ok {
                     acp_encode_empty_ok_response(rpc_id)
                 } else {
-                    acp_encode_error_response(rpc_id, -32000, error)
+                    acp_encode_error_response(rpc_id, -32603, error)
                 }
                 let _ = acp_write_json_line(mut sessions[si].child, resp)
             }
@@ -880,6 +971,9 @@ pub fn run_acp_worker(
 }
 
 pub fn acp_slice_text_lines(text: str, line_opt: Option<u64>, limit_opt: Option<u64>) -> str {
+    if limit_opt == .Some(0u64) {
+        return ""
+    }
     if line_opt.is_none() && limit_opt.is_none() {
         return text.clone()
     }
@@ -887,7 +981,6 @@ pub fn acp_slice_text_lines(text: str, line_opt: Option<u64>, limit_opt: Option<
         .Some(l) => if l > 0u64 { l - 1u64 } else { 0u64 }
         .None => 0u64
     }
-    let limit = limit_opt.unwrap_or(1_000_000u64)
     let bytes: [u8] = text
     let n = bytes.len()
     let cur_line = 0u64
@@ -907,9 +1000,13 @@ pub fn acp_slice_text_lines(text: str, line_opt: Option<u64>, limit_opt: Option<
             if !found_start && cur_line == start_line {
                 start_byte = i + 1u64
                 found_start = true
-            } else if found_start && cur_line >= start_line + limit {
-                end_byte = i + 1u64
-                break
+            } else if found_start {
+                if limit_opt is .Some(limit) {
+                    if cur_line >= start_line + limit {
+                        end_byte = i + 1u64
+                        break
+                    }
+                }
             }
         }
         i += 1u64

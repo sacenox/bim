@@ -16,6 +16,7 @@ pub enum AcpToolKind {
     Execute,
     Think,
     Fetch,
+    SwitchMode,
     Other,
 }
 
@@ -29,6 +30,7 @@ pub fn acp_tool_kind_from_str(s: str) -> AcpToolKind {
     if lo == "execute" || lo == "exec" || lo == "command" || lo == "shell" || lo == "terminal" { return .Execute }
     if lo == "think" { return .Think }
     if lo == "fetch" || lo == "web" { return .Fetch }
+    if lo == "switch_mode" { return .SwitchMode }
     .Other
 }
 
@@ -42,6 +44,7 @@ pub fn acp_tool_kind_label(k: AcpToolKind) -> str {
         .Execute => "exec"
         .Think => "think"
         .Fetch => "fetch"
+        .SwitchMode => "mode"
         .Other => "tool"
     }
 }
@@ -632,6 +635,8 @@ pub fn acp_parse_init_result(result: std.json.Value) -> AcpInitResult {
     if acp_json_arr(result, "authMethods") is .Some(arr) {
         for i in 0u64..arr.len() {
             if (try arr.at(i)) is .Ok(item) {
+                let auth_ty = acp_json_str(item, "type")
+                if auth_ty == "terminal" { continue }
                 let id = acp_json_str(item, "id")
                 if !id.is_empty() {
                     auth_methods.push(id)

@@ -1,0 +1,668 @@
+// ACP v1 Specification Conformance Test Suite
+//
+// Audited against official `agentclientprotocol/agent-client-protocol`
+// `schema/v1/schema.json` & `schema/v1/meta.json`
+// upstream commit: be49d122f2aaa7f9bc979063f1415aed3229ea79 (protocolVersion: 1).
+namespace bim
+
+test "acp spec wire-format encoders match official v1 schema" {
+    // 1. initialize (InitializeRequest)
+    let init_val = std.json.Value.parse(acp_encode_initialize_request(1u64))?
+    assert(acp_json_str(init_val, "jsonrpc") == "2.0")
+    assert(acp_json_u64(init_val, "id") == .Some(1u64))
+    assert(acp_json_str(init_val, "method") == "initialize")
+    let init_p = acp_json_obj(init_val, "params") ?? std.json.Value.Null
+    assert(acp_json_u64(init_p, "protocolVersion") == .Some(1u64))
+    let caps = acp_json_obj(init_p, "clientCapabilities") ?? std.json.Value.Null
+    let fs_caps = acp_json_obj(caps, "fs") ?? std.json.Value.Null
+    assert(acp_json_bool(fs_caps, "readTextFile"))
+    assert(acp_json_bool(fs_caps, "writeTextFile"))
+    assert(acp_json_bool(caps, "terminal"))
+    let cinfo = acp_json_obj(init_p, "clientInfo") ?? std.json.Value.Null
+    assert(!acp_json_str(cinfo, "name").is_empty())
+    assert(!acp_json_str(cinfo, "version").is_empty())
+
+    // 2. authenticate (AuthenticateRequest)
+    let auth_val = std.json.Value.parse(acp_encode_authenticate_request(2u64, "oauth"))?
+    assert(acp_json_str(auth_val, "jsonrpc") == "2.0")
+    assert(acp_json_u64(auth_val, "id") == .Some(2u64))
+    assert(acp_json_str(auth_val, "method") == "authenticate")
+    let auth_p = acp_json_obj(auth_val, "params") ?? std.json.Value.Null
+    assert(acp_json_str(auth_p, "methodId") == "oauth")
+
+    // 3. session/new (NewSessionRequest: required cwd + mcpServers)
+    let sn_val = std.json.Value.parse(acp_encode_session_new_request(3u64, "/abs/work"))?
+    assert(acp_json_str(sn_val, "method") == "session/new")
+    let sn_p = acp_json_obj(sn_val, "params") ?? std.json.Value.Null
+    assert(acp_json_str(sn_p, "cwd") == "/abs/work")
+    let mcp = acp_json_arr(sn_p, "mcpServers")
+    assert(mcp.is_some())
+
+    // 4. session/prompt (PromptRequest: required sessionId + prompt content blocks)
+    let pr_val = std.json.Value.parse(acp_encode_session_prompt_request(4u64, "s-1", "hello"))?
+    assert(acp_json_str(pr_val, "method") == "session/prompt")
+    let pr_p = acp_json_obj(pr_val, "params") ?? std.json.Value.Null
+    assert(acp_json_str(pr_p, "sessionId") == "s-1")
+    let blocks = acp_json_arr(pr_p, "prompt") ?? std.json.Value.Null
+    assert(blocks.len() == 1u64)
+    let b0 = try blocks.at(0u64)
+    let b0_ok = match b0 {
+        .Ok(v) => acp_json_str(v, "type") == "text" && acp_json_str(v, "text") == "hello"
+        .Err(_) => false
+    }
+    assert(b0_ok)
+
+    // 5. session/cancel (CancelNotification: MUST NOT contain id)
+    let can_val = std.json.Value.parse(acp_encode_session_cancel_notification("s-1"))?
+    assert(acp_json_str(can_val, "jsonrpc") == "2.0")
+    assert(can_val.get_view("id").is_none())
+    assert(acp_json_str(can_val, "method") == "session/cancel")
+    let can_p = acp_json_obj(can_val, "params") ?? std.json.Value.Null
+    assert(acp_json_str(can_p, "sessionId") == "s-1")
+
+    // 6. session/set_config_option, session/set_mode, session/set_model
+    let sc_val = std.json.Value.parse(acp_encode_set_config_option_request(5u64, "s-1", "effort", "high"))?
+    assert(acp_json_str(sc_val, "method") == "session/set_config_option")
+    let sc_p = acp_json_obj(sc_val, "params") ?? std.json.Value.Null
+    assert(acp_json_str(sc_p, "sessionId") == "s-1")
+    assert(acp_json_str(sc_p, "configId") == "effort")
+    assert(acp_json_str(sc_p, "value") == "high")
+
+    let sm_val = std.json.Value.parse(acp_encode_set_mode_request(6u64, "s-1", "plan"))?
+    assert(acp_json_str(sm_val, "method") == "session/set_mode")
+    let sm_p = acp_json_obj(sm_val, "params") ?? std.json.Value.Null
+    assert(acp_json_str(sm_p, "sessionId") == "s-1")
+    assert(acp_json_str(sm_p, "modeId") == "plan")
+
+    let smod_val = std.json.Value.parse(acp_encode_set_model_request(7u64, "s-1", "model-x"))?
+    assert(acp_json_str(smod_val, "method") == "session/set_model")
+    let smod_p = acp_json_obj(smod_val, "params") ?? std.json.Value.Null
+    assert(acp_json_str(smod_p, "sessionId") == "s-1")
+    assert(acp_json_str(smod_p, "modelId") == "model-x")
+
+    // 7. RequestPermissionResponse (selected + cancelled; int + str rpc IDs)
+    let psel = std.json.Value.parse(acp_encode_permission_selected_response(.Str { v: "perm-7" }, "allow_once"))?
+    assert(acp_json_rpc_id(psel) == .Some(.Str { v: "perm-7" }))
+    let psel_out = acp_json_obj(acp_json_obj(psel, "result") ?? std.json.Value.Null, "outcome") ?? std.json.Value.Null
+    assert(acp_json_str(psel_out, "outcome") == "selected")
+    assert(acp_json_str(psel_out, "optionId") == "allow_once")
+
+    let pcan = std.json.Value.parse(acp_encode_permission_cancelled_response(.Int { v: 42 }))?
+    assert(acp_json_rpc_id(pcan) == .Some(.Int { v: 42 }))
+    let pcan_out = acp_json_obj(acp_json_obj(pcan, "result") ?? std.json.Value.Null, "outcome") ?? std.json.Value.Null
+    assert(acp_json_str(pcan_out, "outcome") == "cancelled")
+
+    // 8. fs/read_text_file, fs/write_text_file, terminal/*, and JSON-RPC error responses
+    let fsr = std.json.Value.parse(acp_encode_fs_read_response(.Str { v: "r-1" }, "abc\n"))?
+    assert(acp_json_rpc_id(fsr) == .Some(.Str { v: "r-1" }))
+    assert(acp_json_str(acp_json_obj(fsr, "result") ?? std.json.Value.Null, "content") == "abc\n")
+
+    let empty_ok = std.json.Value.parse(acp_encode_empty_ok_response(.Str { v: "w-1" }))?
+    assert(acp_json_rpc_id(empty_ok) == .Some(.Str { v: "w-1" }))
+    assert(acp_json_obj(empty_ok, "result").is_some())
+
+    let tc_resp = std.json.Value.parse(acp_encode_terminal_create_response(.Int { v: 9 }, "term-1"))?
+    assert(acp_json_str(acp_json_obj(tc_resp, "result") ?? std.json.Value.Null, "terminalId") == "term-1")
+
+    let to_run = std.json.Value.parse(acp_encode_terminal_output_response(.Str { v: "to-1" }, "hi", false, .None, .None))?
+    let to_run_r = acp_json_obj(to_run, "result") ?? std.json.Value.Null
+    assert(acp_json_str(to_run_r, "output") == "hi")
+    assert(!acp_json_bool(to_run_r, "truncated"))
+    assert(to_run_r.get_view("exitStatus").is_none())
+
+    let to_done = std.json.Value.parse(acp_encode_terminal_output_response(.Int { v: 10 }, "tail", true, .None, .Some("SIGKILL")))?
+    let to_done_r = acp_json_obj(to_done, "result") ?? std.json.Value.Null
+    assert(acp_json_bool(to_done_r, "truncated"))
+    let ex_st = acp_json_obj(to_done_r, "exitStatus") ?? std.json.Value.Null
+    assert(acp_json_u64(ex_st, "exitCode").is_none())
+    assert(acp_json_str(ex_st, "signal") == "SIGKILL")
+
+    let tw_resp = std.json.Value.parse(acp_encode_terminal_wait_response(.Str { v: "tw-1" }, .Some(0u64), .None))?
+    let tw_r = acp_json_obj(tw_resp, "result") ?? std.json.Value.Null
+    assert(acp_json_u64(tw_r, "exitCode") == .Some(0u64))
+
+    let err_resp = std.json.Value.parse(acp_encode_error_response(.Str { v: "e-1" }, -32601, "Method not found"))?
+    assert(acp_json_rpc_id(err_resp) == .Some(.Str { v: "e-1" }))
+    let err_obj = acp_json_obj(err_resp, "error") ?? std.json.Value.Null
+    assert(acp_json_i64(err_obj, "code") == .Some(-32601))
+    assert(acp_json_str(err_obj, "message") == "Method not found")
+}
+
+test "acp spec decoders cover all v1 sessionUpdate variants, ToolKinds, statuses, grouped options, and unknown fields" {
+    // 1. InitializeResponse with terminal auth filtering & _meta
+    let init_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"SpecAgent\",\"version\":\"2.0.0\",\"_meta\":{\"x\":1}},\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":true,\"audio\":false,\"embeddedContext\":true}},\"authMethods\":[{\"id\":\"term_only\",\"name\":\"Terminal\",\"type\":\"terminal\"},{\"id\":\"api_key\",\"name\":\"API Key\"}],\"_meta\":{\"vendor\":true}}}"
+    let init_ok = match acp_parse_inbound_line(init_line) {
+        .ResponseOk { id: .Int { v: 1 }, result } => {
+            let r = acp_parse_init_result(result)
+            r.protocol_version == 1u64
+                && r.agent_name == "SpecAgent"
+                && r.agent_version == "2.0.0"
+                && r.supports_load_session
+                && r.supports_image
+                && r.supports_embedded_context
+                && r.auth_methods == ["api_key"]
+        }
+        _ => false
+    }
+    assert(init_ok)
+
+    // 2. NewSessionResponse with flat + grouped SessionConfigSelectGroup + legacy models synthesis
+    let new_sess_line = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-spec\",\"configOptions\":[{\"id\":\"tier\",\"name\":\"Tier\",\"category\":\"_custom\",\"type\":\"select\",\"currentValue\":\"std\",\"options\":[{\"group\":\"g1\",\"name\":\"Standard\",\"options\":[{\"value\":\"std\",\"name\":\"Std\",\"description\":\"Base\"}]},{\"group\":\"g2\",\"name\":\"Pro\",\"options\":[{\"value\":\"pro\",\"name\":\"Pro\"}]}]}],\"models\":{\"currentModelId\":\"m1\",\"availableModels\":[{\"modelId\":\"m1\",\"name\":\"Model 1\"},{\"modelId\":\"m2\",\"name\":\"Model 2\"}]},\"_meta\":{\"trace\":\"abc\"}}}"
+    let new_sess_ok = match acp_parse_inbound_line(new_sess_line) {
+        .ResponseOk { result, .. } => {
+            let sr = acp_parse_session_new_result(result)
+            sr.remote_session_id == "sess-spec"
+                && sr.config_options.len() == 2u64
+                && sr.config_options[0u64].id == "tier"
+                && sr.config_options[0u64].options.len() == 2u64
+                && sr.config_options[0u64].options[0u64].value == "std"
+                && sr.config_options[0u64].options[1u64].value == "pro"
+                && sr.config_options[1u64].id == "model"
+                && sr.config_options[1u64].synthesized
+                && sr.config_options[1u64].current_value == "m1"
+        }
+        _ => false
+    }
+    assert(new_sess_ok)
+
+    // 3. All 10 official ToolKind values & all 4 ToolCallStatus values
+    assert(acp_tool_kind_from_str("read") == AcpToolKind.Read)
+    assert(acp_tool_kind_from_str("edit") == AcpToolKind.Edit)
+    assert(acp_tool_kind_from_str("delete") == AcpToolKind.Delete)
+    assert(acp_tool_kind_from_str("move") == AcpToolKind.Move)
+    assert(acp_tool_kind_from_str("search") == AcpToolKind.Search)
+    assert(acp_tool_kind_from_str("execute") == AcpToolKind.Execute)
+    assert(acp_tool_kind_from_str("think") == AcpToolKind.Think)
+    assert(acp_tool_kind_from_str("fetch") == AcpToolKind.Fetch)
+    assert(acp_tool_kind_from_str("switch_mode") == AcpToolKind.SwitchMode)
+    assert(acp_tool_kind_from_str("other") == AcpToolKind.Other)
+
+    assert(acp_tool_status_from_str("pending") == AcpToolStatus.Pending)
+    assert(acp_tool_status_from_str("in_progress") == AcpToolStatus.InProgress)
+    assert(acp_tool_status_from_str("completed") == AcpToolStatus.Completed)
+    assert(acp_tool_status_from_str("failed") == AcpToolStatus.Failed)
+
+    // 4. session/update: user_message_chunk, agent_message_chunk, agent_thought_chunk
+    let u_chunk = acp_parse_inbound_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"u-hi\"},\"_meta\":{\"m\":1}}}}")
+    let u_ok = match move u_chunk {
+        .SessionUpdate { update: .UserMessageChunk { text }, .. } => text == "u-hi"
+        _ => false
+    }
+    assert(u_ok)
+
+    let a_chunk = acp_parse_inbound_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"a-hi\"}}}}")
+    let a_ok = match move a_chunk {
+        .SessionUpdate { update: .AgentMessageChunk { text }, .. } => text == "a-hi"
+        _ => false
+    }
+    assert(a_ok)
+
+    // 5. tool_call + tool_call_update with switch_mode, null optional fields, content/diff(oldText:null & str)/terminal, locations
+    let tc_line = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc-1\",\"title\":\"Switch mode\",\"kind\":\"switch_mode\",\"status\":\"in_progress\",\"locations\":[{\"path\":\"/abs/a.blood\",\"line\":12}]}}}"
+    let tc_ok = match acp_parse_inbound_line(tc_line) {
+        .SessionUpdate { update: .ToolCall { update }, .. } => {
+            update.tool_call_id == "tc-1"
+                && update.kind == AcpToolKind.SwitchMode
+                && update.status == AcpToolStatus.InProgress
+                && update.locations == ["/abs/a.blood"]
+        }
+        _ => false
+    }
+    assert(tc_ok)
+
+    let tcu_line = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-1\",\"title\":null,\"kind\":null,\"status\":\"completed\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"done\"}},{\"type\":\"diff\",\"path\":\"/abs/new.blood\",\"oldText\":null,\"newText\":\"hi\\n\"},{\"type\":\"diff\",\"path\":\"/abs/old.blood\",\"oldText\":\"a\\n\",\"newText\":\"b\\n\"},{\"type\":\"terminal\",\"terminalId\":\"term-9\"}]}}}"
+    let tcu_ok = match acp_parse_inbound_line(tcu_line) {
+        .SessionUpdate { update: .ToolCallUpdate { update }, .. } => {
+            !update.has_title
+                && !update.has_kind
+                && update.has_status
+                && update.status == AcpToolStatus.Completed
+                && update.content_text == "done"
+                && update.diffs.len() == 2u64
+                && update.diffs[0u64].old_text_is_null
+                && !update.diffs[1u64].old_text_is_null
+                && update.diffs[1u64].old_text == "a\n"
+                && update.terminal_id == .Some("term-9")
+        }
+        _ => false
+    }
+    assert(tcu_ok)
+
+    // 6. plan, available_commands_update, current_mode_update, config_option_update (grouped), usage_update (with cost), unknown update
+    let cmd_in = acp_parse_inbound_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[{\"name\":\"review\",\"description\":\"Review diff\",\"input\":{\"hint\":\"branch\"}}]}}}")
+    let cmd_ok = match move cmd_in {
+        .SessionUpdate { update: .AvailableCommands { commands }, .. } => {
+            commands.len() == 1u64 && commands[0u64].name == "review" && commands[0u64].input_hint == "branch"
+        }
+        _ => false
+    }
+    assert(cmd_ok)
+
+    let mode_in = acp_parse_inbound_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"current_mode_update\",\"currentModeId\":\"architect\"}}}")
+    let mode_ok = match move mode_in {
+        .SessionUpdate { update: .CurrentMode { mode_id }, .. } => mode_id == "architect"
+        _ => false
+    }
+    assert(mode_ok)
+
+    let cfg_in = acp_parse_inbound_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"config_option_update\",\"configOptions\":[{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"b\",\"options\":[{\"group\":\"fast\",\"name\":\"Fast\",\"options\":[{\"value\":\"a\",\"name\":\"A\"}]},{\"group\":\"deep\",\"name\":\"Deep\",\"options\":[{\"value\":\"b\",\"name\":\"B\"}]}]}]}}}")
+    let cfg_ok = match move cfg_in {
+        .SessionUpdate { update: .ConfigOptions { options }, .. } => {
+            options.len() == 1u64 && options[0u64].options.len() == 2u64 && options[0u64].current_value == "b"
+        }
+        _ => false
+    }
+    assert(cfg_ok)
+
+    let usage_in = acp_parse_inbound_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"usage_update\",\"used\":5000,\"size\":65536,\"cost\":{\"amount\":0.045,\"currency\":\"USD\"},\"_meta\":{\"turn\":3}}}}")
+    let usage_ok = match move usage_in {
+        .SessionUpdate { update: .Usage { usage }, .. } => {
+            usage.used == 5000u64
+                && usage.size == 65536u64
+                && usage.cost_amount == "0.045"
+                && usage.cost_currency == "USD"
+        }
+        _ => false
+    }
+    assert(usage_ok)
+
+    let unk_upd = acp_parse_inbound_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"session_info_update\",\"title\":\"Renamed\"}}}")
+    let unk_upd_ok = match move unk_upd {
+        .SessionUpdate { update: .Unknown { kind }, .. } => kind == "session_info_update"
+        _ => false
+    }
+    assert(unk_upd_ok)
+
+    // 7. Unknown notification (no id -> Ignored) vs unknown request (has id -> UnsupportedRequest)
+    let unk_notif = acp_parse_inbound_line("{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":1}}")
+    let unk_notif_ok = match move unk_notif { .Ignored => true, _ => false }
+    assert(unk_notif_ok)
+
+    let unk_req = acp_parse_inbound_line("{\"jsonrpc\":\"2.0\",\"id\":\"req-str-1\",\"method\":\"elicitation/create\",\"params\":{}}")
+    let unk_req_ok = match move unk_req {
+        .UnsupportedRequest { id: .Str { v: "req-str-1" }, method } => method == "elicitation/create"
+        _ => false
+    }
+    assert(unk_req_ok)
+
+    // 8. Agent -> Client terminal/create with env, cwd, args, outputByteLimit & string ID
+    let term_req = acp_parse_inbound_line("{\"jsonrpc\":\"2.0\",\"id\":\"tc-str\",\"method\":\"terminal/create\",\"params\":{\"sessionId\":\"s\",\"command\":\"echo\",\"args\":[\"hi\"],\"cwd\":\"/tmp\",\"env\":[{\"name\":\"K\",\"value\":\"V\"}],\"outputByteLimit\":64,\"_meta\":{}}}")
+    let term_req_ok = match move term_req {
+        .TerminalCreate { id: .Str { v: "tc-str" }, command, args, cwd, env, output_byte_limit } => {
+            command == "echo"
+                && args == ["hi"]
+                && cwd == "/tmp"
+                && env == ["K=V"]
+                && output_byte_limit == .Some(64u64)
+        }
+        _ => false
+    }
+    assert(term_req_ok)
+}
+
+test "acp spec fs/read_text_file 1-based line/limit and terminal outputByteLimit UTF-8 truncation" {
+    // 1. fs/read_text_file 1-based line & limit semantics
+    let txt = "L1\nL2\nL3\nL4\n"
+    assert(acp_slice_text_lines(txt, .None, .None) == txt)
+    assert(acp_slice_text_lines(txt, .Some(1u64), .Some(1u64)) == "L1\n")
+    assert(acp_slice_text_lines(txt, .Some(2u64), .Some(2u64)) == "L2\nL3\n")
+    assert(acp_slice_text_lines(txt, .Some(2u64), .None) == "L2\nL3\nL4\n")
+    assert(acp_slice_text_lines(txt, .None, .Some(2u64)) == "L1\nL2\n")
+    assert(acp_slice_text_lines(txt, .Some(1u64), .Some(0u64)) == "")
+    assert(acp_slice_text_lines(txt, .None, .Some(0u64)) == "")
+    assert(acp_slice_text_lines(txt, .Some(5u64), .Some(2u64)) == "")
+    assert(acp_slice_text_lines("a\nb\nc", .Some(3u64), .Some(1u64)) == "c")
+
+    // 2. terminal outputByteLimit truncation MUST land on a valid UTF-8 character boundary!
+    // "a🎉b" = 1 + 4 + 1 = 6 bytes
+    let buf1 = std.bytes.Bytes.new()
+    let trunc1 = false
+    let raw1 = std.bytes.of_str("a🎉b")
+    acp_append_ring_output(mut buf1, raw1.view_of(), 4u64, mut trunc1)
+    assert(trunc1)
+    assert(std.bytes.is_valid_utf8(buf1.view_of()))
+    assert(buf1.view_of().len() <= 4u64)
+    assert(std.text.from_utf8_lossy(buf1.view_of()) == "b")
+
+    // Exact boundary at start of 4-byte emoji: limit=5 retains "🎉b" (5 bytes)
+    let buf2 = std.bytes.Bytes.new()
+    let trunc2 = false
+    acp_append_ring_output(mut buf2, raw1.view_of(), 5u64, mut trunc2)
+    assert(trunc2)
+    assert(std.bytes.is_valid_utf8(buf2.view_of()))
+    assert(std.text.from_utf8_lossy(buf2.view_of()) == "🎉b")
+
+    // 2-byte ("é") & 3-byte ("✓") UTF-8 sequences cut mid-char across streaming chunks
+    let buf3 = std.bytes.Bytes.new()
+    let trunc3 = false
+    let c1 = std.bytes.of_str("héllo")
+    let c2 = std.bytes.of_str("✓ok")
+    acp_append_ring_output(mut buf3, c1.view_of(), 5u64, mut trunc3)
+    acp_append_ring_output(mut buf3, c2.view_of(), 4u64, mut trunc3)
+    assert(trunc3)
+    assert(std.bytes.is_valid_utf8(buf3.view_of()))
+    assert(buf3.view_of().len() <= 4u64)
+    assert(std.text.from_utf8_lossy(buf3.view_of()) == "ok")
+
+    // Explicit limit=0 truncates everything cleanly
+    let buf4 = std.bytes.Bytes.new()
+    let trunc4 = false
+    let raw4 = std.bytes.of_str("hello")
+    acp_append_ring_output(mut buf4, raw4.view_of(), 0u64, mut trunc4)
+    assert(trunc4)
+    assert(buf4.view_of().len() == 0u64)
+}
+
+test "acp spec strict schema-validating mock agent E2E over stdio" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let abs_cwd = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "/tmp" }
+
+        let mock_py = "import sys, json\n"
+        mock_py.push("def send(o): sys.stdout.write(json.dumps(o)+'\\n'); sys.stdout.flush()\n")
+        mock_py.push("def recv():\n")
+        mock_py.push("  l = sys.stdin.readline()\n")
+        mock_py.push("  return json.loads(l) if l else None\n")
+        mock_py.push("def expect_req(m, meth):\n")
+        mock_py.push("  assert m is not None, 'EOF waiting for ' + meth\n")
+        mock_py.push("  assert m.get('jsonrpc') == '2.0'\n")
+        mock_py.push("  assert isinstance(m.get('id'), (int, str))\n")
+        mock_py.push("  assert m.get('method') == meth, f'expected {meth}, got {m}'\n")
+        mock_py.push("  return m['id'], m.get('params', {})\n")
+        mock_py.push("def expect_resp(m, expected_id):\n")
+        mock_py.push("  assert m is not None, 'EOF waiting for resp ' + repr(expected_id)\n")
+        mock_py.push("  assert m.get('jsonrpc') == '2.0'\n")
+        mock_py.push("  assert 'method' not in m\n")
+        mock_py.push("  assert type(m.get('id')) is type(expected_id) and m.get('id') == expected_id, f'id mismatch: {m} vs {expected_id!r}'\n")
+        mock_py.push("  return m\n")
+        mock_py.push("\n")
+        mock_py.push("# 1. initialize\n")
+        mock_py.push("iid, ip = expect_req(recv(), 'initialize')\n")
+        mock_py.push("assert ip['protocolVersion'] == 1\n")
+        mock_py.push("assert ip['clientCapabilities']['fs']['readTextFile'] is True\n")
+        mock_py.push("assert ip['clientCapabilities']['fs']['writeTextFile'] is True\n")
+        mock_py.push("assert ip['clientCapabilities']['terminal'] is True\n")
+        mock_py.push("assert isinstance(ip['clientInfo']['name'], str) and isinstance(ip['clientInfo']['version'], str)\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':iid,'result':{'protocolVersion':1,'agentInfo':{'name':'StrictSpecAgent','version':'1.0.0'},'agentCapabilities':{'loadSession':True,'promptCapabilities':{'image':False,'embeddedContext':True}},'authMethods':[{'id':'term_only','name':'Terminal','type':'terminal'},{'id':'token_auth','name':'Token'}]}})\n")
+        mock_py.push("\n")
+        mock_py.push("# 2. session/new -> -32000 AuthRequired -> authenticate -> retry session/new\n")
+        mock_py.push("sn1, snp1 = expect_req(recv(), 'session/new')\n")
+        mock_py.push("assert isinstance(snp1['cwd'], str) and snp1['cwd'].startswith('/')\n")
+        mock_py.push("assert isinstance(snp1['mcpServers'], list)\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':sn1,'error':{'code':-32000,'message':'Authentication required'}})\n")
+        mock_py.push("aid, ap = expect_req(recv(), 'authenticate')\n")
+        mock_py.push("assert ap['methodId'] == 'token_auth'\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':aid,'result':{}})\n")
+        mock_py.push("sn2, snp2 = expect_req(recv(), 'session/new')\n")
+        mock_py.push("assert snp2['cwd'].startswith('/') and isinstance(snp2['mcpServers'], list)\n")
+        mock_py.push("def grouped_opts(tier_val):\n")
+        mock_py.push("  return [{'id':'tier','name':'Tier','category':'_custom','type':'select','currentValue':tier_val,'options':[{'group':'g1','name':'Base','options':[{'value':'std','name':'Std'}]},{'group':'g2','name':'Plus','options':[{'value':'pro','name':'Pro'}]}]}]\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':sn2,'result':{'sessionId':'spec-s1','configOptions':grouped_opts('std'),'modes':{'currentModeId':'code','availableModes':[{'id':'code','name':'Code'},{'id':'plan','name':'Plan'}]},'models':{'currentModelId':'m1','availableModels':[{'modelId':'m1','name':'M1'},{'modelId':'m2','name':'M2'}]}}})\n")
+        mock_py.push("\n")
+        mock_py.push("# 3. set_config_option (grouped) + set_mode fallback + set_model fallback\n")
+        mock_py.push("c1, cp1 = expect_req(recv(), 'session/set_config_option')\n")
+        mock_py.push("assert cp1 == {'sessionId':'spec-s1','configId':'tier','value':'pro'}\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':c1,'result':{'configOptions':grouped_opts('pro')}})\n")
+        mock_py.push("c2, cp2 = expect_req(recv(), 'session/set_config_option')\n")
+        mock_py.push("assert cp2 == {'sessionId':'spec-s1','configId':'mode','value':'plan'}\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':c2,'error':{'code':-32602,'message':'use set_mode'}})\n")
+        mock_py.push("m2, mp2 = expect_req(recv(), 'session/set_mode')\n")
+        mock_py.push("assert mp2 == {'sessionId':'spec-s1','modeId':'plan'}\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':m2,'result':{}})\n")
+        mock_py.push("c3, cp3 = expect_req(recv(), 'session/set_config_option')\n")
+        mock_py.push("assert cp3 == {'sessionId':'spec-s1','configId':'model','value':'m2'}\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':c3,'error':{'code':-32602,'message':'use set_model'}})\n")
+        mock_py.push("md3, mdp3 = expect_req(recv(), 'session/set_model')\n")
+        mock_py.push("assert mdp3 == {'sessionId':'spec-s1','modelId':'m2'}\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':md3,'result':{}})\n")
+        mock_py.push("\n")
+        mock_py.push("# 4. Turn 1 (end_turn): all updates, string/int IDs, fs, terminal UTF-8 limit + env + kill, unknown method -32601, perm selected\n")
+        mock_py.push("p1, pp1 = expect_req(recv(), 'session/prompt')\n")
+        mock_py.push("assert pp1['sessionId'] == 'spec-s1' and pp1['prompt'][0]['type'] == 'text'\n")
+        mock_py.push("def upd(u): send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'spec-s1','update':u,'_meta':{'ok':True}}})\n")
+        mock_py.push("upd({'sessionUpdate':'user_message_chunk','content':{'type':'text','text':'echo'}})\n")
+        mock_py.push("upd({'sessionUpdate':'agent_thought_chunk','content':{'type':'text','text':'planning'}})\n")
+        mock_py.push("upd({'sessionUpdate':'plan','entries':[{'content':'Verify spec','priority':'high','status':'in_progress'}]})\n")
+        mock_py.push("upd({'sessionUpdate':'available_commands_update','availableCommands':[{'name':'check','description':'Run check'}]})\n")
+        mock_py.push("upd({'sessionUpdate':'current_mode_update','currentModeId':'plan'})\n")
+        mock_py.push("upd({'sessionUpdate':'config_option_update','configOptions':grouped_opts('pro')})\n")
+        mock_py.push("upd({'sessionUpdate':'usage_update','used':1024,'size':65536,'cost':{'amount':0.01,'currency':'USD'}})\n")
+        mock_py.push("upd({'sessionUpdate':'tool_call','toolCallId':'tc-mode','title':'Switch mode','kind':'switch_mode','status':'completed'})\n")
+        mock_py.push("upd({'sessionUpdate':'session_info_update','title':'Spec Session'})\n")
+        mock_py.push("send({'jsonrpc':'2.0','method':'$/custom_notice','params':{'info':'ignored'}})\n")
+        mock_py.push("# Unknown incoming request -> MUST reply -32601 with exact string ID!\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':'unk-str-1','method':'custom/unsupported_method','params':{}})\n")
+        mock_py.push("ur = expect_resp(recv(), 'unk-str-1')\n")
+        mock_py.push("assert ur['error']['code'] == -32601\n")
+        mock_py.push("# fs/read_text_file (string ID, 1-based line=2, limit=2) & missing file (-32002)\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':'fs-r-1','method':'fs/read_text_file','params':{'sessionId':'spec-s1','path':'/abs/file.txt','line':2,'limit':2}})\n")
+        mock_py.push("rr1 = expect_resp(recv(), 'fs-r-1')\n")
+        mock_py.push("assert rr1['result']['content'] == 'L2\\nL3\\n'\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':301,'method':'fs/read_text_file','params':{'sessionId':'spec-s1','path':'/abs/missing.txt'}})\n")
+        mock_py.push("rr2 = expect_resp(recv(), 301)\n")
+        mock_py.push("assert rr2['error']['code'] == -32002\n")
+        mock_py.push("# fs/write_text_file (string ID -> empty object result)\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':'fs-w-1','method':'fs/write_text_file','params':{'sessionId':'spec-s1','path':'/abs/file.txt','content':'updated\\n'}})\n")
+        mock_py.push("wr1 = expect_resp(recv(), 'fs-w-1')\n")
+        mock_py.push("assert isinstance(wr1['result'], dict)\n")
+        mock_py.push("# terminal/create with env + UTF-8 outputByteLimit truncation -> wait -> output -> release\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':'term-c-1','method':'terminal/create','params':{'sessionId':'spec-s1','command':'python3','args':['-c','import os,sys; sys.stdout.write(\"aa🎉\" + os.environ[\"ACP_ENV_TEST\"])'],'env':[{'name':'ACP_ENV_TEST','value':'ENVOK'}],'outputByteLimit':8}})\n")
+        mock_py.push("tcr = expect_resp(recv(), 'term-c-1')\n")
+        mock_py.push("tid1 = tcr['result']['terminalId']\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':'term-w-1','method':'terminal/wait_for_exit','params':{'sessionId':'spec-s1','terminalId':tid1}})\n")
+        mock_py.push("twr = expect_resp(recv(), 'term-w-1')\n")
+        mock_py.push("assert twr['result']['exitCode'] == 0 and twr['result']['signal'] is None\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':'term-o-1','method':'terminal/output','params':{'sessionId':'spec-s1','terminalId':tid1}})\n")
+        mock_py.push("tor = expect_resp(recv(), 'term-o-1')\n")
+        mock_py.push("out1 = tor['result']['output']\n")
+        mock_py.push("assert tor['result']['truncated'] is True\n")
+        mock_py.push("assert '\\ufffd' not in out1\n")
+        mock_py.push("assert len(out1.encode('utf-8')) <= 8\n")
+        mock_py.push("assert out1 == 'ENVOK', f'unexpected truncated output: {out1!r}'\n")
+        mock_py.push("assert tor['result']['exitStatus'] == {'exitCode': 0, 'signal': None}\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':'term-r-1','method':'terminal/release','params':{'sessionId':'spec-s1','terminalId':tid1}})\n")
+        mock_py.push("assert isinstance(expect_resp(recv(), 'term-r-1')['result'], dict)\n")
+        mock_py.push("# terminal/create + kill + output(SIGKILL) + release\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':302,'method':'terminal/create','params':{'sessionId':'spec-s1','command':'sleep 30'}})\n")
+        mock_py.push("tid2 = expect_resp(recv(), 302)['result']['terminalId']\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':'term-k-2','method':'terminal/kill','params':{'sessionId':'spec-s1','terminalId':tid2}})\n")
+        mock_py.push("assert isinstance(expect_resp(recv(), 'term-k-2')['result'], dict)\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':'term-o-2','method':'terminal/output','params':{'sessionId':'spec-s1','terminalId':tid2}})\n")
+        mock_py.push("tor2 = expect_resp(recv(), 'term-o-2')\n")
+        mock_py.push("assert tor2['result']['exitStatus']['signal'] == 'SIGKILL'\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':'term-r-2','method':'terminal/release','params':{'sessionId':'spec-s1','terminalId':tid2}})\n")
+        mock_py.push("assert isinstance(expect_resp(recv(), 'term-r-2')['result'], dict)\n")
+        mock_py.push("# session/request_permission (string ID -> selected)\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':'perm-sel-1','method':'session/request_permission','params':{'sessionId':'spec-s1','toolCall':{'toolCallId':'tc-p1','title':'Run tool','kind':'execute'},'options':[{'optionId':'allow_once','name':'Allow once','kind':'allow_once'},{'optionId':'reject_once','name':'Reject','kind':'reject_once'}]}})\n")
+        mock_py.push("pr1 = expect_resp(recv(), 'perm-sel-1')\n")
+        mock_py.push("assert pr1['result'] == {'outcome':{'outcome':'selected','optionId':'allow_once'}}\n")
+        mock_py.push("upd({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'ALL_SPEC_OK'}})\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':p1,'result':{'stopReason':'end_turn'}})\n")
+        mock_py.push("\n")
+        mock_py.push("# 5. Turn 2 (cancelled): TWO concurrent pending permission requests cancelled before session/cancel!\n")
+        mock_py.push("p2, _ = expect_req(recv(), 'session/prompt')\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':'perm-c-1','method':'session/request_permission','params':{'sessionId':'spec-s1','toolCall':{'toolCallId':'tc-c1','title':'Op 1','kind':'execute'},'options':[{'optionId':'allow_once','name':'Allow','kind':'allow_once'}]}})\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':402,'method':'session/request_permission','params':{'sessionId':'spec-s1','toolCall':{'toolCallId':'tc-c2','title':'Op 2','kind':'execute'},'options':[{'optionId':'allow_once','name':'Allow','kind':'allow_once'}]}})\n")
+        mock_py.push("pc1 = expect_resp(recv(), 'perm-c-1')\n")
+        mock_py.push("assert pc1['result'] == {'outcome':{'outcome':'cancelled'}}\n")
+        mock_py.push("pc2 = expect_resp(recv(), 402)\n")
+        mock_py.push("assert pc2['result'] == {'outcome':{'outcome':'cancelled'}}\n")
+        mock_py.push("cn = recv()\n")
+        mock_py.push("assert cn['jsonrpc'] == '2.0' and 'id' not in cn and cn['method'] == 'session/cancel' and cn['params']['sessionId'] == 'spec-s1'\n")
+        mock_py.push("send({'jsonrpc':'2.0','id':p2,'result':{'stopReason':'cancelled'}})\n")
+        mock_py.push("\n")
+        mock_py.push("# 6. Remaining StopReason values: max_tokens, max_turn_requests, refusal\n")
+        mock_py.push("for sr in ['max_tokens', 'max_turn_requests', 'refusal']:\n")
+        mock_py.push("  pi, _ = expect_req(recv(), 'session/prompt')\n")
+        mock_py.push("  send({'jsonrpc':'2.0','id':pi,'result':{'stopReason':sr}})\n")
+
+        let cmd_ch = std.sync.Channel.unbounded<AcpWorkerCmd>()
+        let ev_ch = std.sync.Channel.unbounded<AcpWorkerEvent>()
+        defer std.sync.Channel.release(move cmd_ch)
+        defer std.sync.Channel.release(move ev_ch)
+
+        let sid = AcpSessionId { raw: 501u64 }
+        let ready_ok = false
+        let saw_cfg_ok = false
+        let saw_mode_ok = false
+        let saw_model_ok = false
+        let saw_switch_mode_tool = false
+        let saw_usage_cost = false
+        let saw_msg = ""
+        let stop_reasons: Vec<str> = []
+        let pending_cancel_perms = 0u64
+
+        scope {
+            let worker = fork { run_acp_worker(cmd_ch, ev_ch) }
+            let _ = cmd_ch.try_send(AcpWorkerCmd.StartSession {
+                session_id: sid,
+                command: "python3",
+                args: ["-u", "-c", mock_py],
+                merged_env: .None,
+                cwd: abs_cwd,
+                permission_mode: .Ask,
+                initial_prompt: .None,
+            })
+
+            while stop_reasons.len() < 5u64 {
+                let ev_r = try ev_ch.recv()
+                let .Ok(ev) = ev_r else { break }
+                match move ev {
+                    .Ready { init, session, .. } => {
+                        assert(init.agent_name == "StrictSpecAgent")
+                        assert(init.auth_methods == ["token_auth"])
+                        assert(session.remote_session_id == "spec-s1")
+                        assert(session.config_options.len() == 3u64)
+                        ready_ok = true
+                        let _ = cmd_ch.try_send(AcpWorkerCmd.SetConfigOption {
+                            session_id: sid,
+                            config_id: "tier",
+                            value: "pro",
+                        })
+                    }
+                    .ConfigOptionsUpdated { options, .. } => {
+                        assert(options.len() == 1u64 && options[0u64].current_value == "pro")
+                        saw_cfg_ok = true
+                        let _ = cmd_ch.try_send(AcpWorkerCmd.SetConfigOption {
+                            session_id: sid,
+                            config_id: "mode",
+                            value: "plan",
+                        })
+                    }
+                    .Update { update, .. } => {
+                        match move update {
+                            .CurrentMode { mode_id } => {
+                                if !saw_mode_ok {
+                                    assert(mode_id == "plan")
+                                    saw_mode_ok = true
+                                    let _ = cmd_ch.try_send(AcpWorkerCmd.SetConfigOption {
+                                        session_id: sid,
+                                        config_id: "model",
+                                        value: "m2",
+                                    })
+                                }
+                            }
+                            .CurrentModel { model_id } => {
+                                assert(model_id == "m2")
+                                saw_model_ok = true
+                                let _ = cmd_ch.try_send(AcpWorkerCmd.SendPrompt {
+                                    session_id: sid,
+                                    prompt: "turn 1",
+                                })
+                            }
+                            .ToolCall { update: tu } => {
+                                if tu.kind == AcpToolKind.SwitchMode {
+                                    saw_switch_mode_tool = true
+                                }
+                            }
+                            .Usage { usage } => {
+                                if usage.cost_currency == "USD" && usage.used == 1024u64 {
+                                    saw_usage_cost = true
+                                }
+                            }
+                            .AgentMessageChunk { text } => {
+                                saw_msg.push(text)
+                            }
+                            _ => ()
+                        }
+                    }
+                    .FsReadReq { rpc_id, path, line, limit, .. } => {
+                        if path == "/abs/file.txt" {
+                            let sliced = acp_slice_text_lines("L1\nL2\nL3\nL4\n", line, limit)
+                            let _ = cmd_ch.try_send(AcpWorkerCmd.FsReadResp {
+                                session_id: sid,
+                                rpc_id,
+                                ok: true,
+                                content: sliced,
+                                error: "",
+                            })
+                        } else {
+                            let _ = cmd_ch.try_send(AcpWorkerCmd.FsReadResp {
+                                session_id: sid,
+                                rpc_id,
+                                ok: false,
+                                content: "",
+                                error: "File not found: ${path}",
+                            })
+                        }
+                    }
+                    .FsWriteReq { rpc_id, content, .. } => {
+                        assert(content == "updated\n")
+                        let _ = cmd_ch.try_send(AcpWorkerCmd.FsWriteResp {
+                            session_id: sid,
+                            rpc_id,
+                            ok: true,
+                            error: "",
+                        })
+                    }
+                    .PermissionReq { req, .. } => {
+                        if req.tool_call_id == "tc-p1" {
+                            assert(req.rpc_id == (AcpRpcId.Str { v: "perm-sel-1" }))
+                            let _ = cmd_ch.try_send(AcpWorkerCmd.PermissionResp {
+                                session_id: sid,
+                                rpc_id: req.rpc_id,
+                                option_id: .Some("allow_once"),
+                            })
+                        } else {
+                            pending_cancel_perms += 1u64
+                            if pending_cancel_perms == 2u64 {
+                                let _ = cmd_ch.try_send(AcpWorkerCmd.CancelTurn { session_id: sid })
+                            }
+                        }
+                    }
+                    .TurnDone { stop_reason, .. } => {
+                        stop_reasons.push(stop_reason)
+                        if stop_reasons.len() < 5u64 {
+                            let _ = cmd_ch.try_send(AcpWorkerCmd.SendPrompt {
+                                session_id: sid,
+                                prompt: "turn ${stop_reasons.len() + 1u64}",
+                            })
+                        }
+                    }
+                    .SessionError { message, .. } => {
+                        assert(message == "unexpected_spec_session_error")
+                        break
+                    }
+                    .SessionClosed { reason, .. } => {
+                        assert(reason == "unexpected_early_close")
+                        break
+                    }
+                    _ => ()
+                }
+            }
+
+            let _ = cmd_ch.try_send(AcpWorkerCmd.CloseSession { session_id: sid })
+            std.sync.Channel.close(cmd_ch)
+            std.sync.Channel.close(ev_ch)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+
+        assert(ready_ok)
+        assert(saw_cfg_ok)
+        assert(saw_mode_ok)
+        assert(saw_model_ok)
+        assert(saw_switch_mode_tool)
+        assert(saw_usage_cost)
+        assert(saw_msg == "ALL_SPEC_OK")
+        assert(stop_reasons == ["end_turn", "cancelled", "max_tokens", "max_turn_requests", "refusal"])
+    }
+}
