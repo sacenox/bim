@@ -2515,15 +2515,13 @@ pub fn editor_handle_acp_fs_write(
         .None => (0u64, 0u64)
     }
     if editor_find_acp_session_idx(ed, sid) is .Some(si) {
-        let updated = false
-        for fi in 0u64..ed.acp_sessions[si].edited_files.len() {
+        let updated = for fi in 0u64..ed.acp_sessions[si].edited_files.len() {
             if ed.acp_sessions[si].edited_files[fi].buffer_id == bid {
                 ed.acp_sessions[si].edited_files[fi].added = added
                 ed.acp_sessions[si].edited_files[fi].deleted = deleted
-                updated = true
-                break
+                break true
             }
-        }
+        } else { false }
         if !updated {
             ed.acp_sessions[si].edited_files.push(AcpEditedFile {
                 path: full,

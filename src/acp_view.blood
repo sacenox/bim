@@ -633,8 +633,7 @@ pub fn draw_agent_split(
                                         if in_code {
                                             in_code = false
                                             if !code_buf.is_empty() {
-                                                let cb = code_buf.clone()
-                                                code_buf.clear()
+                                                let cb = std.mem.replace(mut code_buf, [])
                                                 v.col("acb_${li}", ui.Box { h: .Hug, gap: 1.0, style: code_box_st }) { mut v =>
                                                     let cmax = if cb.len() > 8u64 { 8u64 } else { cb.len() }
                                                     for ci in 0u64..cmax {

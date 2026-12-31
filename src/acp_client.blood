@@ -352,7 +352,7 @@ priv fn poll_terminal_step(
             if find_session_idx(sessions, term.owner) is .Some(si) {
                 let waiters = std.mem.replace(mut term.waiters, [])
                 for wi in 0u64..waiters.len() {
-                    let resp = acp_encode_terminal_wait_response(waiters[wi].clone(), term.exit_code, term.exit_signal.clone())
+                    let resp = acp_encode_terminal_wait_response(waiters[wi].clone(), term.exit_code, term.exit_signal)
                     let _ = acp_write_json_line(mut sessions[si].child, resp)
                 }
             }
@@ -596,7 +596,7 @@ priv fn handle_session_inbound(
                 }
                 let waiters = std.mem.replace(mut terms[ti].waiters, [])
                 for wi in 0u64..waiters.len() {
-                    let wresp = acp_encode_terminal_wait_response(waiters[wi].clone(), terms[ti].exit_code, terms[ti].exit_signal.clone())
+                    let wresp = acp_encode_terminal_wait_response(waiters[wi].clone(), terms[ti].exit_code, terms[ti].exit_signal)
                     let _ = acp_write_json_line(mut sessions[si].child, wresp)
                 }
                 let resp = acp_encode_empty_ok_response(id)

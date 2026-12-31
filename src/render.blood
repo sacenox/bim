@@ -2504,8 +2504,8 @@ priv fn draw_config_acp_tab(
 
             let probe = editor_acp_probe_state(ed, ag.id)
             let (probe_msg, probe_color) = match probe {
-                .Idle => ("Press t to test initialize handshake", t.muted)
-                .Testing => ("Testing \"${acp_agent_command_preview(ag)}\" initialize...", t.git_mod)
+                .Idle => ("Press t to test handshake", t.muted)
+                .Testing => ("Testing \"${acp_agent_command_preview(ag)}\"...", t.git_mod)
                 .Ok { summary } => (summary, t.git_add)
                 .Err { message } => (message, t.danger)
             }

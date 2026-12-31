@@ -2,22 +2,22 @@ namespace bim
 
 test "acp protocol encodes and parses core json-rpc messages" {
     let init_json = acp_encode_initialize_request(1u64)
-    let init_val = std.json.Value.parse(init_json) catch { _ => std.json.Value.Null }
+    let init_val = std.json.Value.parse(init_json)?
     assert(acp_json_str(init_val, "jsonrpc") == "2.0")
     assert(acp_json_str(init_val, "method") == "initialize")
     assert(acp_json_u64(init_val, "id") == .Some(1u64))
 
     let prompt_json = acp_encode_session_prompt_request(3u64, "sess-1", "Hello ACP")
-    let prompt_val = std.json.Value.parse(prompt_json) catch { _ => std.json.Value.Null }
+    let prompt_val = std.json.Value.parse(prompt_json)?
     assert(acp_json_str(prompt_val, "method") == "session/prompt")
 
     let cancel_json = acp_encode_session_cancel_notification("sess-1")
-    let cancel_val = std.json.Value.parse(cancel_json) catch { _ => std.json.Value.Null }
+    let cancel_val = std.json.Value.parse(cancel_json)?
     assert(acp_json_str(cancel_val, "method") == "session/cancel")
     assert(acp_json_rpc_id(cancel_val).is_none())
 
     let perm_ok = acp_encode_permission_selected_response(.Str { v: "req-9" }, "allow_once")
-    let perm_val = std.json.Value.parse(perm_ok) catch { _ => std.json.Value.Null }
+    let perm_val = std.json.Value.parse(perm_ok)?
     assert(acp_json_rpc_id(perm_val) == .Some(.Str { v: "req-9" }))
 
     // Parse session/new with agy-style configOptions
@@ -153,74 +153,68 @@ test "acp worker end-to-end with mock stdio server exercises protocol, fs, perm,
                 initial_prompt: .Some("Test turn"),
             })
 
-            let deadline = std.perf.now_ns() + 10_000_000_000u64
-            while !got_done && std.perf.now_ns() < deadline {
-                match ev_ch.try_recv() {
-                    .Ok(ev) => {
-                        match move ev {
-                            .Ready { init, session, .. } => {
-                                assert(init.agent_name == "MockACP")
-                                assert(session.remote_session_id == "mock-s1")
-                                got_ready = true
+            while !got_done {
+                let ev_r = try ev_ch.recv()
+                let .Ok(ev) = ev_r else { break }
+                match move ev {
+                    .Ready { init, session, .. } => {
+                        assert(init.agent_name == "MockACP")
+                        assert(session.remote_session_id == "mock-s1")
+                        got_ready = true
+                    }
+                    .Update { update, .. } => {
+                        match move update {
+                            .AgentThoughtChunk { text } => {
+                                if text == "analyzing" { got_thought = true }
                             }
-                            .Update { update, .. } => {
-                                match move update {
-                                    .AgentThoughtChunk { text } => {
-                                        if text == "analyzing" { got_thought = true }
-                                    }
-                                    .AgentMessageChunk { text } => {
-                                        assistant_msg.push(text)
-                                    }
-                                    .Plan { entries } => {
-                                        if entries.len() == 2u64 { got_plan = true }
-                                    }
-                                    _ => ()
-                                }
+                            .AgentMessageChunk { text } => {
+                                assistant_msg.push(text)
                             }
-                            .FsReadReq { rpc_id, path, .. } => {
-                                assert(path == "/work/unsaved.txt")
-                                got_fs_read = true
-                                let _ = cmd_ch.try_send(AcpWorkerCmd.FsReadResp {
-                                    session_id: sid,
-                                    rpc_id,
-                                    ok: true,
-                                    content: "unsaved_buf",
-                                    error: "",
-                                })
-                            }
-                            .PermissionReq { req, .. } => {
-                                assert(req.title == "Run echo")
-                                got_perm = true
-                                let _ = cmd_ch.try_send(AcpWorkerCmd.PermissionResp {
-                                    session_id: sid,
-                                    rpc_id: req.rpc_id,
-                                    option_id: .Some("allow_once"),
-                                })
-                            }
-                            .FsWriteReq { rpc_id, content, .. } => {
-                                got_fs_write = true
-                                written_content = content
-                                let _ = cmd_ch.try_send(AcpWorkerCmd.FsWriteResp {
-                                    session_id: sid,
-                                    rpc_id,
-                                    ok: true,
-                                    error: "",
-                                })
-                            }
-                            .TurnDone { stop_reason, .. } => {
-                                assert(stop_reason == "end_turn")
-                                got_done = true
-                            }
-                            .SessionError { message, .. } => {
-                                assert(message == "unexpected_error_never_reached")
-                                break
+                            .Plan { entries } => {
+                                if entries.len() == 2u64 { got_plan = true }
                             }
                             _ => ()
                         }
                     }
-                    .Err(_) => {
-                        std.sys.Clock.sleep(std.time.millis(5))
+                    .FsReadReq { rpc_id, path, .. } => {
+                        assert(path == "/work/unsaved.txt")
+                        got_fs_read = true
+                        let _ = cmd_ch.try_send(AcpWorkerCmd.FsReadResp {
+                            session_id: sid,
+                            rpc_id,
+                            ok: true,
+                            content: "unsaved_buf",
+                            error: "",
+                        })
                     }
+                    .PermissionReq { req, .. } => {
+                        assert(req.title == "Run echo")
+                        got_perm = true
+                        let _ = cmd_ch.try_send(AcpWorkerCmd.PermissionResp {
+                            session_id: sid,
+                            rpc_id: req.rpc_id,
+                            option_id: .Some("allow_once"),
+                        })
+                    }
+                    .FsWriteReq { rpc_id, content, .. } => {
+                        got_fs_write = true
+                        written_content = content
+                        let _ = cmd_ch.try_send(AcpWorkerCmd.FsWriteResp {
+                            session_id: sid,
+                            rpc_id,
+                            ok: true,
+                            error: "",
+                        })
+                    }
+                    .TurnDone { stop_reason, .. } => {
+                        assert(stop_reason == "end_turn")
+                        got_done = true
+                    }
+                    .SessionError { message, .. } => {
+                        assert(message == "unexpected_error_never_reached")
+                        break
+                    }
+                    _ => ()
                 }
             }
 
@@ -289,24 +283,21 @@ test "acp worker auto-read allows read permissions and cancel aborts pending per
                 permission_mode: .AutoRead,
                 initial_prompt: .Some("Trigger cancel"),
             })
-            let deadline = std.perf.now_ns() + 8_000_000_000u64
-            while stop_reason_got.is_empty() && std.perf.now_ns() < deadline {
-                match ev_ch.try_recv() {
-                    .Ok(ev) => {
-                        match move ev {
-                            .PermissionReq { req, .. } => {
-                                // Only execute permission should reach UI; read was auto-allowed!
-                                assert(req.kind == AcpToolKind.Execute)
-                                saw_exec_perm = true
-                                let _ = cmd_ch.try_send(AcpWorkerCmd.CancelTurn { session_id: sid })
-                            }
-                            .TurnDone { stop_reason, .. } => {
-                                stop_reason_got = stop_reason
-                            }
-                            _ => ()
-                        }
+            while stop_reason_got.is_empty() {
+                let ev_r = try ev_ch.recv()
+                let .Ok(ev) = ev_r else { break }
+                match move ev {
+                    .PermissionReq { req, .. } => {
+                        // Only execute permission should reach UI; read was auto-allowed!
+                        assert(req.kind == AcpToolKind.Execute)
+                        saw_exec_perm = true
+                        let _ = cmd_ch.try_send(AcpWorkerCmd.CancelTurn { session_id: sid })
                     }
-                    .Err(_) => std.sys.Clock.sleep(std.time.millis(5))
+                    .TurnDone { stop_reason, .. } => {
+                        stop_reason_got = stop_reason
+                    }
+                    .SessionClosed { .. } => break
+                    _ => ()
                 }
             }
             let _ = cmd_ch.try_send(AcpWorkerCmd.CloseSession { session_id: sid })
@@ -577,5 +568,73 @@ test "agent split visual attach, streaming updates, permission, fs write rollup,
         assert(ed.splits.len() == 1u64)
         assert(ed.acp_sessions.is_empty())
         assert(ed.acp_outbox.len() == 1u64)
+    }
+}
+
+test "acp live smoke test completes initialize and session/new against agy acp" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let agy_bin = "/home/xonecas/.local/bin/agy"
+        let has_agy = std.sys.Fs.exists(agy_bin) catch { std.sys.IoError { .. } => false }
+        if !has_agy { return }
+
+        let probe_res = acp_probe_once(AcpProbeReq {
+            gen: 1u64,
+            agent_id: "agy",
+            command: agy_bin.clone(),
+            args: ["acp"],
+            merged_env: .None,
+            cwd: ".",
+        })
+        let probe_ok = match probe_res {
+            .Ok { summary } => summary.contains("ACP v1")
+            _ => false
+        }
+        assert(probe_ok)
+
+        let cmd_ch = std.sync.Channel.unbounded<AcpWorkerCmd>()
+        let ev_ch = std.sync.Channel.unbounded<AcpWorkerEvent>()
+        defer std.sync.Channel.release(move cmd_ch)
+        defer std.sync.Channel.release(move ev_ch)
+
+        let sid = AcpSessionId { raw: 99u64 }
+        let ready_ok = false
+        let sess_id_nonempty = false
+        let has_config_opts = false
+
+        scope {
+            let worker = fork { run_acp_worker(cmd_ch, ev_ch) }
+            let _ = cmd_ch.try_send(AcpWorkerCmd.StartSession {
+                session_id: sid,
+                command: agy_bin,
+                args: ["acp"],
+                merged_env: .None,
+                cwd: ".",
+                permission_mode: .Ask,
+                initial_prompt: .None,
+            })
+            loop {
+                let ev_r = try ev_ch.recv()
+                let .Ok(ev) = ev_r else { break }
+                match move ev {
+                    .Ready { init, session, .. } => {
+                        assert(init.protocol_version == 1u64)
+                        assert(!init.agent_name.is_empty())
+                        ready_ok = true
+                        sess_id_nonempty = !session.remote_session_id.is_empty()
+                        has_config_opts = !session.config_options.is_empty()
+                        break
+                    }
+                    .SessionError { .. } | .SessionClosed { .. } => break
+                    _ => ()
+                }
+            }
+            let _ = cmd_ch.try_send(AcpWorkerCmd.CloseSession { session_id: sid })
+            std.sync.Channel.close(cmd_ch)
+            std.sync.Channel.close(ev_ch)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+        assert(ready_ok)
+        assert(sess_id_nonempty)
+        assert(has_config_opts)
     }
 }
