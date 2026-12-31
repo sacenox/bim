@@ -66,6 +66,7 @@ pub fn acp_tool_status_from_str(s: str) -> AcpToolStatus {
 pub struct AcpToolDiff {
     pub path: str = "",
     pub old_text: str = "",
+    pub old_text_is_null: bool = false,
     pub new_text: str = "",
 }
 
@@ -128,6 +129,7 @@ pub struct AcpConfigOption {
     pub category: str = "",
     pub current_value: str = "",
     pub options: Vec<AcpConfigChoice> = [],
+    pub synthesized: bool = false,
 }
 
 @derive(Eq, Show)
@@ -184,6 +186,7 @@ pub enum AcpUpdate {
     AvailableCommands { pub commands: Vec<AcpSlashCommand> },
     ConfigOptions { pub options: Vec<AcpConfigOption> },
     CurrentMode { pub mode_id: str },
+    CurrentModel { pub model_id: str },
     Usage { pub usage: AcpUsageInfo },
     Unknown { pub kind: str },
 }
@@ -435,6 +438,22 @@ pub fn acp_encode_set_mode_request(id: u64, remote_session_id: str, mode_id: str
     w.begin_object()
     w.field_str("sessionId", remote_session_id)
     w.field_str("modeId", mode_id)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn acp_encode_set_model_request(id: u64, remote_session_id: str, model_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.key("id")
+    w.u64(id)
+    w.field_str("method", "session/set_model")
+    w.key("params")
+    w.begin_object()
+    w.field_str("sessionId", remote_session_id)
+    w.field_str("modelId", model_id)
     w.end_object()
     w.end_object()
     w.finish()
@@ -717,6 +736,7 @@ pub fn acp_parse_session_new_result(result: std.json.Value) -> AcpSessionNewResu
                         category: "mode",
                         current_value: current_mode.clone(),
                         options: choices,
+                        synthesized: true,
                     })
                 }
             }
@@ -749,6 +769,7 @@ pub fn acp_parse_session_new_result(result: std.json.Value) -> AcpSessionNewResu
                         category: "model",
                         current_value: cur_model,
                         options: choices,
+                        synthesized: true,
                     })
                 }
             }
@@ -782,9 +803,11 @@ priv fn acp_parse_tool_call_update(upd: std.json.Value) -> AcpToolCallUpdate {
             let .Ok(item) = try arr.at(i) else { continue }
             let ty = acp_json_str(item, "type")
             if ty == "diff" {
+                let old_opt = acp_json_str_opt(item, "oldText")
                 diffs.push(AcpToolDiff {
                     path: acp_json_str(item, "path"),
-                    old_text: acp_json_str(item, "oldText"),
+                    old_text: old_opt.clone().unwrap_or(""),
+                    old_text_is_null: old_opt.is_none(),
                     new_text: acp_json_str(item, "newText"),
                 })
             } else if ty == "terminal" {
@@ -908,6 +931,11 @@ priv fn acp_parse_session_update_obj(upd: std.json.Value) -> AcpUpdate {
     }
     if kind == "current_mode_update" {
         return .CurrentMode { mode_id: acp_json_str(upd, "currentModeId") }
+    }
+    if kind == "current_model_update" {
+        let mid = acp_json_str(upd, "currentModelId")
+        let eff = if !mid.is_empty() { mid } else { acp_json_str(upd, "modelId") }
+        return .CurrentModel { model_id: eff }
     }
     if kind == "usage_update" {
         let used = acp_json_u64(upd, "used").unwrap_or(0u64)

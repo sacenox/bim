@@ -14,6 +14,7 @@ pub struct AiDiffHunk {
 pub struct BufferAiReview {
     pub buffer_id: BufferId,
     pub baseline_text: str = "",
+    pub created_file: bool = false,
     pub agent_label: str = "",
     pub source_prompt: str = "",
     pub source_range: Option<(u64, u64)> = .None,

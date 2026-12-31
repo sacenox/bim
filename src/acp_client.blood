@@ -126,6 +126,9 @@ priv struct LiveAcpSession {
     pub prompt_rpc_id: u64 = 0u64,
     pub config_rpc_id: u64 = 0u64,
     pub config_fallback_mode: Option<str> = .None,
+    pub config_fallback_model: Option<str> = .None,
+    pub pending_mode_id: Option<str> = .None,
+    pub pending_model_id: Option<str> = .None,
     pub init_info: Option<AcpInitResult> = .None,
     pub remote_session_id: str = "",
     pub queued_prompt: Option<str> = .None,
@@ -440,11 +443,24 @@ priv fn handle_session_inbound(
             if sessions[si].config_rpc_id != 0u64 && id == (AcpRpcId.Int { v: sessions[si].config_rpc_id.to_i64() }) {
                 sessions[si].config_rpc_id = 0u64
                 sessions[si].config_fallback_mode = .None
+                sessions[si].config_fallback_model = .None
+                let pend_mode = std.mem.replace(mut sessions[si].pending_mode_id, .None)
+                let pend_model = std.mem.replace(mut sessions[si].pending_model_id, .None)
                 if acp_json_arr(result, "configOptions") is .Some(arr) {
                     let options = acp_parse_config_options_array(arr)
                     let _ = ev_ch.try_send(AcpWorkerEvent.ConfigOptionsUpdated {
                         session_id: sid,
                         options,
+                    })
+                } else if pend_model is .Some(model_id) {
+                    let _ = ev_ch.try_send(AcpWorkerEvent.Update {
+                        session_id: sid,
+                        update: .CurrentModel { model_id },
+                    })
+                } else if pend_mode is .Some(mode_id) {
+                    let _ = ev_ch.try_send(AcpWorkerEvent.Update {
+                        session_id: sid,
+                        update: .CurrentMode { mode_id },
                     })
                 }
                 return
@@ -473,11 +489,25 @@ priv fn handle_session_inbound(
             if sessions[si].config_rpc_id != 0u64 && id == (AcpRpcId.Int { v: sessions[si].config_rpc_id.to_i64() }) {
                 sessions[si].config_rpc_id = 0u64
                 if std.mem.replace(mut sessions[si].config_fallback_mode, .None) is .Some(mode_val) {
+                    sessions[si].config_fallback_model = .None
+                    sessions[si].pending_mode_id = .Some(mode_val.clone())
+                    sessions[si].pending_model_id = .None
                     let fid = sessions[si].next_rpc_id
                     sessions[si].next_rpc_id += 1u64
                     sessions[si].config_rpc_id = fid
                     let freq = acp_encode_set_mode_request(fid, sessions[si].remote_session_id, mode_val)
                     let _ = acp_write_json_line(mut sessions[si].child, freq)
+                } else if std.mem.replace(mut sessions[si].config_fallback_model, .None) is .Some(model_val) {
+                    sessions[si].pending_mode_id = .None
+                    sessions[si].pending_model_id = .Some(model_val.clone())
+                    let fid = sessions[si].next_rpc_id
+                    sessions[si].next_rpc_id += 1u64
+                    sessions[si].config_rpc_id = fid
+                    let freq = acp_encode_set_model_request(fid, sessions[si].remote_session_id, model_val)
+                    let _ = acp_write_json_line(mut sessions[si].child, freq)
+                } else {
+                    sessions[si].pending_mode_id = .None
+                    sessions[si].pending_model_id = .None
                 }
                 return
             }
@@ -703,6 +733,9 @@ priv fn handle_worker_cmd(
                     sessions[si].next_rpc_id += 1u64
                     sessions[si].config_rpc_id = cid
                     sessions[si].config_fallback_mode = if config_id == "mode" { .Some(value.clone()) } else { .None }
+                    sessions[si].config_fallback_model = if config_id == "model" { .Some(value.clone()) } else { .None }
+                    sessions[si].pending_mode_id = if config_id == "mode" { .Some(value.clone()) } else { .None }
+                    sessions[si].pending_model_id = if config_id == "model" { .Some(value.clone()) } else { .None }
                     let req = acp_encode_set_config_option_request(cid, sessions[si].remote_session_id, config_id, value)
                     let _ = acp_write_json_line(mut sessions[si].child, req)
                 }

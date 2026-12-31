@@ -2867,6 +2867,7 @@ pub fn editor_refresh_ai_review(mut ed: Editor, bid: BufferId) {
 
 pub struct AiReviewMeta {
     pub baseline_text: str,
+    pub created_file: bool = false,
     pub agent_label: str,
     pub source_prompt: str,
     pub source_range: Option<(u64, u64)> = .None,
@@ -2884,6 +2885,7 @@ pub fn editor_set_ai_review(mut ed: Editor, bid: BufferId, move meta: AiReviewMe
     match editor_find_ai_review_idx(ed, bid) {
         .Some(ri) => {
             ed.ai_reviews[ri].baseline_text = meta.baseline_text
+            ed.ai_reviews[ri].created_file = meta.created_file
             ed.ai_reviews[ri].agent_label = meta.agent_label
             ed.ai_reviews[ri].source_prompt = meta.source_prompt
             ed.ai_reviews[ri].source_range = meta.source_range
@@ -2894,6 +2896,7 @@ pub fn editor_set_ai_review(mut ed: Editor, bid: BufferId, move meta: AiReviewMe
             ed.ai_reviews.push(BufferAiReview {
                 buffer_id: bid,
                 baseline_text: meta.baseline_text,
+                created_file: meta.created_file,
                 agent_label: meta.agent_label,
                 source_prompt: meta.source_prompt,
                 source_range: meta.source_range,
@@ -2965,14 +2968,25 @@ pub fn editor_ai_accept_all_hunks(mut ed: Editor, bid: BufferId) {
 pub fn editor_ai_reject_all_hunks(mut ed: Editor, bid: BufferId, write_disk: bool) needs { std.sys.Fs } {
     let .Some(ri) = editor_find_ai_review_idx(ed, bid) else { return }
     let base = ed.ai_reviews[ri].baseline_text.clone()
+    let was_created = ed.ai_reviews[ri].created_file
     editor_remove_ai_review(mut ed, bid)
     let .Some(bi) = editor_find_buffer_idx(ed, bid) else { return }
     let target_sp = editor_find_split_for_buffer(ed, bid).unwrap_or(ed.active_split)
     let cur_pos = ed.splits[target_sp].cursor
     buffer_replace_all_text(mut ed.buffers[bi], base, cur_pos)
-    if write_disk && ed.buffers[bi].path.is_some() {
-        let saved: Option<()> = try buffer_save(mut ed.buffers[bi])
-        let _ = saved
+    if write_disk {
+        if ed.buffers[bi].path.clone() is .Some(p) {
+            if was_created {
+                let removed: Option<()> = try std.sys.Fs.remove(p)
+                let _ = removed
+                ed.buffers[bi].dirty = false
+                ed.buffers[bi].disk_state = .Missing
+                tree_refresh(mut ed.tree)
+            } else {
+                let saved: Option<()> = try buffer_save(mut ed.buffers[bi])
+                let _ = saved
+            }
+        }
     }
     ed.splits[target_sp].cursor = clamp_pos_io(mut ed.buffers[bi], cur_pos, false)
     ed.buffers[bi].git_diff_dirty = true
@@ -3540,6 +3554,7 @@ pub fn editor_agent_send_prompt(mut ed: Editor, sid: AcpSessionId) {
     ed.acp_sessions[si].popup_dismissed = false
     ed.acp_sessions[si].context_refs.clear()
     ed.acp_sessions[si].edited_files.clear()
+    ed.acp_sessions[si].fs_written_paths = Set.new()
     ed.acp_sessions[si].plan.clear()
     ed.acp_sessions[si].pending_perm = .None
     ed.acp_sessions[si].auto_follow = true
@@ -3702,6 +3717,7 @@ pub fn editor_agent_keep_all_edits(mut ed: Editor, sid: AcpSessionId) {
         editor_ai_accept_all_hunks(mut ed, files[fi].buffer_id)
     }
     ed.acp_sessions[si].edited_files.clear()
+    ed.acp_sessions[si].fs_written_paths = Set.new()
     editor_set_status(mut ed, "Kept all agent edits (${files.len()} file(s))", false)
 }
 
@@ -3712,6 +3728,7 @@ pub fn editor_agent_revert_all_edits(mut ed: Editor, sid: AcpSessionId) needs { 
         editor_ai_reject_all_hunks(mut ed, files[fi].buffer_id, true)
     }
     ed.acp_sessions[si].edited_files.clear()
+    ed.acp_sessions[si].fs_written_paths = Set.new()
     editor_request_git_refresh(mut ed, false)
     editor_set_status(mut ed, "Reverted all agent edits (${files.len()} file(s))", false)
 }
@@ -3831,22 +3848,8 @@ pub fn editor_handle_acp_fs_write(
         .None => (0u64, 0u64)
     }
     if editor_find_acp_session_idx(ed, sid) is .Some(si) {
-        let updated = for fi in 0u64..ed.acp_sessions[si].edited_files.len() {
-            if ed.acp_sessions[si].edited_files[fi].buffer_id == bid {
-                ed.acp_sessions[si].edited_files[fi].added = added
-                ed.acp_sessions[si].edited_files[fi].deleted = deleted
-                break true
-            }
-        } else { false }
-        if !updated {
-            ed.acp_sessions[si].edited_files.push(AcpEditedFile {
-                path: full,
-                rel_path: rel_disp,
-                buffer_id: bid,
-                added,
-                deleted,
-            })
-        }
+        let _ = ed.acp_sessions[si].fs_written_paths.insert(full.clone())
+        editor_upsert_acp_edited_file(mut ed, si, full, rel_disp, bid, added, deleted)
     }
 
     ed.acp_outbox.push(AcpWorkerCmd.FsWriteResp {
@@ -3855,6 +3858,144 @@ pub fn editor_handle_acp_fs_write(
         ok: true,
         error: "",
     })
+}
+
+priv fn editor_upsert_acp_edited_file(
+    mut ed: Editor,
+    si: u64,
+    full: str,
+    rel_disp: str,
+    bid: BufferId,
+    added: u64,
+    deleted: u64,
+) {
+    for fi in 0u64..ed.acp_sessions[si].edited_files.len() {
+        let same = ed.acp_sessions[si].edited_files[fi].path == full
+            || (bid.raw > 0u64 && ed.acp_sessions[si].edited_files[fi].buffer_id == bid)
+        if same {
+            if bid.raw > 0u64 {
+                ed.acp_sessions[si].edited_files[fi].buffer_id = bid
+            }
+            ed.acp_sessions[si].edited_files[fi].added = added
+            ed.acp_sessions[si].edited_files[fi].deleted = deleted
+            return
+        }
+    }
+    ed.acp_sessions[si].edited_files.push(AcpEditedFile {
+        path: full.clone(),
+        rel_path: rel_disp.clone(),
+        buffer_id: bid,
+        added,
+        deleted,
+    })
+}
+
+priv fn editor_find_buffer_by_norm_path(ed: Editor, full: str) -> Option<u64> {
+    for i in 0u64..ed.buffers.len() {
+        if !ed.buffers[i].norm_path.is_empty() && ed.buffers[i].norm_path == full {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn editor_apply_acp_tool_diffs(mut ed: Editor, si: u64, update: AcpToolCallUpdate) needs { std.sys.Fs } {
+    if update.status == AcpToolStatus.Failed { return }
+    let agent_lbl = ed.acp_sessions[si].agent_cmd_preview.clone()
+    if agent_lbl.is_empty() { agent_lbl = "acp" }
+    let fallback_loc = if !update.locations.is_empty() { update.locations[0u64].clone() } else { "" }
+
+    for di in 0u64..update.diffs.len() {
+        let d = update.diffs[di].clone()
+        let raw_path = if !d.path.is_empty() { d.path.clone() } else { "" }
+        let use_path = if !raw_path.is_empty() { raw_path } else { fallback_loc }
+        if use_path.is_empty() { continue }
+        let full = editor_resolve_path(ed.cwd, use_path)
+        if ed.acp_sessions[si].fs_written_paths.contains(full) { continue }
+
+        let rel = std.path.relative(ed.cwd, full)
+        let rel_disp = if !rel.is_empty() && !rel.starts_with("..") { rel } else { use_path.clone() }
+
+        // Refresh open clean buffer or silently load modified file from disk (never stealing focus).
+        let buf_is_dirty = false
+        let loaded_bi: Option<u64> = match editor_find_buffer_by_norm_path(ed, full) {
+            .Some(bi) => {
+                if ed.buffers[bi].dirty {
+                    buf_is_dirty = true
+                } else {
+                    let _ = sync_buffer_from_disk(mut ed, bi, true)
+                    ed.buffers[bi].git_diff_dirty = true
+                    ed.buffers[bi].git_diff_immediate = true
+                    ed.git_edit_seq += 1u64
+                    editor_request_git_refresh(mut ed, false)
+                }
+                .Some(bi)
+            }
+            .None => {
+                let opened_bi: Option<u64> = .None
+                if read_disk_stamp(full) is .Some(stamp) {
+                    if stamp.len < LARGE_FILE_THRESHOLD {
+                        let bid = BufferId { raw: ed.next_buffer_id }
+                        ed.next_buffer_id += 1u64
+                        let opened: Option<Buffer> = try buffer_open_file(bid, full, .Eager)
+                        if opened is .Some(ob) {
+                            ed.buffers.push(ob)
+                            let new_bi = ed.buffers.len() - 1u64
+                            ed.buffers[new_bi].git_diff_dirty = true
+                            ed.buffers[new_bi].git_diff_immediate = true
+                            ed.git_edit_seq += 1u64
+                            editor_request_git_refresh(mut ed, false)
+                            opened_bi = .Some(new_bi)
+                        }
+                    }
+                }
+                opened_bi
+            }
+        }
+
+        if buf_is_dirty {
+            let dirty_bid = match loaded_bi {
+                .Some(bi) => ed.buffers[bi].id
+                .None => BufferId { raw: 0u64 }
+            }
+            let (da, dd) = ai_hunk_totals(compute_ai_diff_hunks(d.old_text, d.new_text).view_of())
+            editor_upsert_acp_edited_file(mut ed, si, full, rel_disp, dirty_bid, da, dd)
+            continue
+        }
+
+        let .Some(bi) = loaded_bi else {
+            let (da, dd) = ai_hunk_totals(compute_ai_diff_hunks(d.old_text, d.new_text).view_of())
+            editor_upsert_acp_edited_file(mut ed, si, full, rel_disp, BufferId { raw: 0u64 }, da, dd)
+            continue
+        }
+
+        let bid = ed.buffers[bi].id
+        if ed.buffers[bi].store.total_bytes >= LARGE_FILE_THRESHOLD {
+            let (da, dd) = ai_hunk_totals(compute_ai_diff_hunks(d.old_text, d.new_text).view_of())
+            editor_upsert_acp_edited_file(mut ed, si, full, rel_disp, bid, da, dd)
+            continue
+        }
+
+        // Preserve first pre-edit baseline snapshot across multiple edits to the same path in this turn.
+        let (baseline, created_file) = match editor_find_ai_review_idx(ed, bid) {
+            .Some(ri) => (ed.ai_reviews[ri].baseline_text.clone(), ed.ai_reviews[ri].created_file)
+            .None => (d.old_text.clone(), d.old_text_is_null)
+        }
+        editor_set_ai_review(mut ed, bid, AiReviewMeta {
+            baseline_text: baseline,
+            created_file,
+            agent_label: agent_lbl.clone(),
+            source_prompt: "",
+            source_range: .None,
+            is_visual_edit: false,
+        })
+
+        let (added, deleted) = match editor_find_ai_review_idx(ed, bid) {
+            .Some(ri) => ai_hunk_totals(ed.ai_reviews[ri].hunks.view_of())
+            .None => (0u64, 0u64)
+        }
+        editor_upsert_acp_edited_file(mut ed, si, full, rel_disp, bid, added, deleted)
+    }
 }
 
 pub fn editor_handle_acp_event(mut ed: Editor, move ev: AcpWorkerEvent) -> bool needs { std.sys.Fs } {
@@ -3928,7 +4069,16 @@ pub fn editor_handle_acp_event(mut ed: Editor, move ev: AcpWorkerEvent) -> bool 
                 return false
             }
             if editor_find_acp_session_idx(ed, session_id) is .Some(si) {
+                let tool_upd_opt: Option<AcpToolCallUpdate> = match update {
+                    .ToolCall { update: tu } | .ToolCallUpdate { update: tu } => .Some(tu.clone())
+                    _ => .None
+                }
                 acp_session_apply_update(mut ed.acp_sessions[si], move update, std.perf.now_ns())
+                if tool_upd_opt is .Some(tu) {
+                    if !tu.diffs.is_empty() {
+                        editor_apply_acp_tool_diffs(mut ed, si, tu)
+                    }
+                }
                 if !ed.acp_sessions[si].items.is_empty() && ed.acp_sessions[si].auto_follow {
                     ed.acp_sessions[si].selected_item = ed.acp_sessions[si].items.len() - 1u64
                 }
@@ -3938,7 +4088,7 @@ pub fn editor_handle_acp_event(mut ed: Editor, move ev: AcpWorkerEvent) -> bool 
         }
         .ConfigOptionsUpdated { session_id, options } => {
             if editor_find_acp_session_idx(ed, session_id) is .Some(si) {
-                ed.acp_sessions[si].config_options = options
+                ed.acp_sessions[si].config_options = acp_merge_config_options(ed.acp_sessions[si].config_options, options)
                 return true
             }
             return false

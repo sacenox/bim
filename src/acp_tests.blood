@@ -982,3 +982,402 @@ test "inline prompt and diff hunk in split 1 with vertical scroll and clicks" {
         assert(app.ed.inline_prompt.buffer_id == bid_b)
     }
 }
+
+test "acp session/set_model fallback and synthesized option preservation across config_option_update" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let mock_py = "import sys, json\n"
+        mock_py.push("def send(o): sys.stdout.write(json.dumps(o)+'\\n'); sys.stdout.flush()\n")
+        mock_py.push("def recv():\n")
+        mock_py.push("  l = sys.stdin.readline()\n")
+        mock_py.push("  return json.loads(l) if l else None\n")
+        mock_py.push("cur_effort = '0.7'\n")
+        mock_py.push("cur_edit_mode = 'hashline'\n")
+        mock_py.push("cur_model = 'Custom-Model'\n")
+        mock_py.push("def cfg_opts():\n")
+        mock_py.push("  return [\n")
+        mock_py.push("    {'id':'speed','name':'Reasoning Effort','category':'thought_level','type':'select','currentValue':cur_effort,'options':[{'value':'0.7','name':'Default (0.7)'},{'value':'0.9','name':'Deep (0.9)'}]},\n")
+        mock_py.push("    {'id':'edit_mode','name':'Edit Mode','category':'mode','type':'select','currentValue':cur_edit_mode,'options':[{'value':'hashline','name':'Hashline'},{'value':'str_replace','name':'String Replace'}]}\n")
+        mock_py.push("  ]\n")
+        mock_py.push("while True:\n")
+        mock_py.push("  m = recv()\n")
+        mock_py.push("  if not m: break\n")
+        mock_py.push("  meth = m.get('method')\n")
+        mock_py.push("  if meth == 'initialize':\n")
+        mock_py.push("    send({'jsonrpc':'2.0','id':m['id'],'result':{'protocolVersion':1,'agentInfo':{'name':'MockModelsACP','version':'0.1.0'},'agentCapabilities':{'loadSession':True}}})\n")
+        mock_py.push("  elif meth == 'session/new':\n")
+        mock_py.push("    send({'jsonrpc':'2.0','id':m['id'],'result':{'sessionId':'rq-s1','modes':{'currentModeId':cur_edit_mode,'availableModes':[{'id':'hashline','name':'Hashline'},{'id':'str_replace','name':'String Replace'}]},'models':{'currentModelId':cur_model,'availableModels':[{'modelId':'Custom-Model','name':'Custom-Model'},{'modelId':'Inkling-2-Mini','name':'Inkling 2 Mini'}]},'configOptions':cfg_opts()}})\n")
+        mock_py.push("  elif meth == 'session/set_config_option':\n")
+        mock_py.push("    p = m['params']\n")
+        mock_py.push("    cid = p['configId']\n")
+        mock_py.push("    val = p['value']\n")
+        mock_py.push("    if cid == 'speed':\n")
+        mock_py.push("      cur_effort = val\n")
+        mock_py.push("      opts = cfg_opts()\n")
+        mock_py.push("      send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'rq-s1','update':{'sessionUpdate':'config_option_update','configOptions':opts}}})\n")
+        mock_py.push("      send({'jsonrpc':'2.0','id':m['id'],'result':{'configOptions':opts}})\n")
+        mock_py.push("    else:\n")
+        mock_py.push("      send({'jsonrpc':'2.0','id':m['id'],'error':{'code':-32602,'message':'unknown configId ' + cid}})\n")
+        mock_py.push("  elif meth == 'session/set_model':\n")
+        mock_py.push("    p = m['params']\n")
+        mock_py.push("    assert p['sessionId'] == 'rq-s1'\n")
+        mock_py.push("    cur_model = p['modelId']\n")
+        mock_py.push("    send({'jsonrpc':'2.0','id':m['id'],'result':{}})\n")
+        mock_py.push("  elif meth == 'session/prompt':\n")
+        mock_py.push("    send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'rq-s1','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'MODEL:' + cur_model + '|EFFORT:' + cur_effort}}}})\n")
+        mock_py.push("    send({'jsonrpc':'2.0','id':m['id'],'result':{'stopReason':'end_turn'}})\n")
+
+        let cmd_ch = std.sync.Channel.unbounded<AcpWorkerCmd>()
+        let ev_ch = std.sync.Channel.unbounded<AcpWorkerEvent>()
+        defer std.sync.Channel.release(move cmd_ch)
+        defer std.sync.Channel.release(move ev_ch)
+
+        let ed = editor_new(".", default_config())
+        let sid = AcpSessionId { raw: 77u64 }
+        ed.acp_sessions.push(AcpSession {
+            id: sid,
+            agent_id: "mock-models",
+            agent_name: "MockModelsACP",
+            status: .Connecting,
+        })
+
+        let got_ready = false
+        let got_cfg_resp = false
+        let got_model_upd = false
+        let got_done = false
+        let reply_text = ""
+
+        scope {
+            let worker = fork { run_acp_worker(cmd_ch, ev_ch) }
+            let _ = cmd_ch.try_send(AcpWorkerCmd.StartSession {
+                session_id: sid,
+                command: "python3",
+                args: ["-u", "-c", mock_py],
+                merged_env: .None,
+                cwd: ".",
+                permission_mode: .Ask,
+                initial_prompt: .None,
+            })
+
+            while !got_done {
+                let ev_r = try ev_ch.recv()
+                let .Ok(ev) = ev_r else { break }
+                match ev {
+                    .Ready { .. } => {
+                        let _ = editor_handle_acp_event(mut ed, move ev)
+                        got_ready = true
+                        assert(ed.acp_sessions[0u64].config_options.len() == 3u64)
+                        assert(ed.acp_sessions[0u64].config_options[2u64].id == "model")
+                        assert(ed.acp_sessions[0u64].config_options[2u64].synthesized)
+                        assert(ed.acp_sessions[0u64].config_options[2u64].current_value == "Custom-Model")
+                        // Cycle speed -> triggers config_option_update + response omitting model
+                        ed.acp_outbox.clear()
+                        editor_agent_cycle_config_option(mut ed, sid, 0u64)
+                        for oi in 0u64..ed.acp_outbox.len() {
+                            let _ = cmd_ch.try_send(ed.acp_outbox[oi].clone())
+                        }
+                    }
+                    .ConfigOptionsUpdated { .. } => {
+                        let _ = editor_handle_acp_event(mut ed, move ev)
+                        got_cfg_resp = true
+                        assert(ed.acp_sessions[0u64].config_options.len() == 3u64)
+                        assert(ed.acp_sessions[0u64].config_options[0u64].current_value == "0.9")
+                        assert(ed.acp_sessions[0u64].config_options[2u64].id == "model")
+                        assert(ed.acp_sessions[0u64].config_options[2u64].current_value == "Custom-Model")
+                        // Cycle synthesized model -> -32602 fallback -> session/set_model
+                        ed.acp_outbox.clear()
+                        editor_agent_cycle_config_option(mut ed, sid, 2u64)
+                        for oi in 0u64..ed.acp_outbox.len() {
+                            let _ = cmd_ch.try_send(ed.acp_outbox[oi].clone())
+                        }
+                    }
+                    .Update { update: .CurrentModel { model_id }, .. } => {
+                        assert(model_id == "Inkling-2-Mini")
+                        let _ = editor_handle_acp_event(mut ed, move ev)
+                        got_model_upd = true
+                        assert(ed.acp_sessions[0u64].config_options[2u64].current_value == "Inkling-2-Mini")
+                        let _ = cmd_ch.try_send(AcpWorkerCmd.SendPrompt {
+                            session_id: sid,
+                            prompt: "check",
+                        })
+                    }
+                    .Update { update: .AgentMessageChunk { text }, .. } => {
+                        reply_text.push(text)
+                        let _ = editor_handle_acp_event(mut ed, move ev)
+                    }
+                    .Update { .. } => {
+                        let _ = editor_handle_acp_event(mut ed, move ev)
+                        assert(ed.acp_sessions[0u64].config_options.len() == 3u64)
+                    }
+                    .TurnDone { .. } => {
+                        let _ = editor_handle_acp_event(mut ed, move ev)
+                        got_done = true
+                    }
+                    .SessionError { message, .. } => {
+                        assert(message == "unexpected_session_error")
+                        break
+                    }
+                    _ => {
+                        let _ = editor_handle_acp_event(mut ed, move ev)
+                    }
+                }
+            }
+
+            let _ = cmd_ch.try_send(AcpWorkerCmd.CloseSession { session_id: sid })
+            std.sync.Channel.close(cmd_ch)
+            std.sync.Channel.close(ev_ch)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+
+        assert(got_ready)
+        assert(got_cfg_resp)
+        assert(got_model_upd)
+        assert(got_done)
+        assert(reply_text == "MODEL:Inkling-2-Mini|EFFORT:0.9")
+
+        // Also verify legacy synthesized mode preservation & explicit server model replacement (no dup)
+        let synth_sess = AcpSession {
+            id: AcpSessionId { raw: 78u64 },
+            config_options: [
+                AcpConfigOption {
+                    id: "mode",
+                    name: "Mode",
+                    category: "mode",
+                    current_value: "code",
+                    options: [AcpConfigChoice { value: "code", name: "Code", description: "" }],
+                    synthesized: true,
+                },
+                AcpConfigOption {
+                    id: "model",
+                    name: "Model",
+                    category: "model",
+                    current_value: "m1",
+                    options: [AcpConfigChoice { value: "m1", name: "M1", description: "" }],
+                    synthesized: true,
+                },
+            ],
+        }
+        acp_session_apply_update(mut synth_sess, .ConfigOptions {
+            options: [
+                AcpConfigOption {
+                    id: "speed",
+                    name: "Speed",
+                    category: "thought_level",
+                    current_value: "fast",
+                    options: [AcpConfigChoice { value: "fast", name: "Fast", description: "" }],
+                },
+            ],
+        }, 0u64)
+        assert(synth_sess.config_options.len() == 3u64)
+        assert(synth_sess.config_options[1u64].id == "mode")
+        assert(synth_sess.config_options[2u64].id == "model")
+
+        // When server later supplies explicit category:"model", do not duplicate synthesized model
+        acp_session_apply_update(mut synth_sess, .ConfigOptions {
+            options: [
+                AcpConfigOption {
+                    id: "llm_model",
+                    name: "LLM Model",
+                    category: "model",
+                    current_value: "m2",
+                    options: [AcpConfigChoice { value: "m2", name: "M2", description: "" }],
+                },
+            ],
+        }, 0u64)
+        assert(synth_sess.config_options.len() == 2u64)
+        assert(synth_sess.config_options[0u64].id == "llm_model")
+        assert(synth_sess.config_options[1u64].id == "mode")
+    }
+}
+
+test "acp spec ToolCallContent::Diff tracks edited_files, refreshes buffers, and reverts cleanly" {
+    // Verify JSON parsing distinguishes oldText: null (new file) from oldText: "" (empty existing file)
+    let null_diff_in = acp_parse_inbound_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s-1\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-new\",\"status\":\"completed\",\"content\":[{\"type\":\"diff\",\"path\":\"created.blood\",\"oldText\":null,\"newText\":\"pub fn hi() {}\\n\"}]}}}")
+    let parsed_null_ok = match move null_diff_in {
+        .SessionUpdate { update: .ToolCallUpdate { update }, .. } => {
+            update.diffs.len() == 1u64
+                && update.diffs[0u64].old_text_is_null
+                && update.diffs[0u64].old_text == ""
+                && update.diffs[0u64].new_text == "pub fn hi() {}\n"
+        }
+        _ => false
+    }
+    assert(parsed_null_ok)
+
+    let empty_diff_in = acp_parse_inbound_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s-1\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-emp\",\"status\":\"completed\",\"content\":[{\"type\":\"diff\",\"path\":\"empty.blood\",\"oldText\":\"\",\"newText\":\"a\\n\"}]}}}")
+    let parsed_empty_ok = match move empty_diff_in {
+        .SessionUpdate { update: .ToolCallUpdate { update }, .. } => {
+            update.diffs.len() == 1u64
+                && !update.diffs[0u64].old_text_is_null
+                && update.diffs[0u64].old_text == ""
+        }
+        _ => false
+    }
+    assert(parsed_empty_ok)
+
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ed = editor_new("/work", default_config())
+        let orig = "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\n"
+        let _ = try std.sys.Fs.make_dir_all("/work")
+        let _ = try std.sys.Fs.write_atomic("/work/app.blood", std.bytes.of_str(orig).view_of())
+        let bi = 0u64
+        let bid = ed.buffers[bi].id
+        let opened_app: Option<Buffer> = try buffer_open_file(bid, "/work/app.blood", .Eager)
+        ed.buffers[bi] = opened_app ?? buffer_from_text(bid, .Some("/work/app.blood"), orig)
+
+        editor_open_or_toggle_agent(mut ed, .None)
+        let sid = editor_active_agent_session_id(ed) ?? AcpSessionId { raw: 0u64 }
+        assert(sid.raw > 0u64)
+        ed.acp_sessions[0u64].status = .Running
+
+        // 1. Direct-disk edit #1 on open clean buffer with spec full-file ToolCallContent::Diff
+        let mod1 = "fn a() {}\nfn b_v1() {}\nfn c() {}\nfn d() {}\n"
+        let _ = try std.sys.Fs.write_atomic("/work/app.blood", std.bytes.of_str(mod1).view_of())
+        let _ = editor_handle_acp_event(mut ed, AcpWorkerEvent.Update {
+            session_id: sid,
+            update: .ToolCallUpdate {
+                update: AcpToolCallUpdate {
+                    tool_call_id: "tc-edit-1",
+                    title: "Edit app.blood",
+                    has_title: true,
+                    kind: .Edit,
+                    has_kind: true,
+                    status: .Completed,
+                    has_status: true,
+                    diffs: [
+                        AcpToolDiff {
+                            path: "app.blood",
+                            old_text: orig.clone(),
+                            new_text: mod1.clone(),
+                        },
+                    ],
+                    locations: ["app.blood"],
+                },
+            },
+        })
+
+        // Open buffer refreshed promptly, edited_files & inline hunks populated
+        assert(buffer_to_text(ed.buffers[bi]) == mod1)
+        assert(ed.acp_sessions[0u64].edited_files.len() == 1u64)
+        assert(ed.acp_sessions[0u64].edited_files[0u64].rel_path == "app.blood")
+        assert(ed.acp_sessions[0u64].edited_files[0u64].added == 1u64)
+        assert(ed.acp_sessions[0u64].edited_files[0u64].deleted == 1u64)
+        assert(ed.ai_reviews.len() == 1u64)
+        assert(ed.ai_reviews[0u64].baseline_text == orig)
+        assert(ed.ai_reviews[0u64].hunks.len() == 1u64)
+
+        // 2. Second edit to the same file in same turn -> deduplicated & preserves first baseline!
+        let mod2 = "fn a() {}\nfn b_v1() {}\nfn c() {}\nfn d_v2() {}\n"
+        let _ = try std.sys.Fs.write_atomic("/work/app.blood", std.bytes.of_str(mod2).view_of())
+        let _ = editor_handle_acp_event(mut ed, AcpWorkerEvent.Update {
+            session_id: sid,
+            update: .ToolCallUpdate {
+                update: AcpToolCallUpdate {
+                    tool_call_id: "tc-edit-2",
+                    status: .Completed,
+                    has_status: true,
+                    diffs: [
+                        AcpToolDiff {
+                            path: "app.blood",
+                            old_text: mod1.clone(),
+                            new_text: mod2.clone(),
+                        },
+                    ],
+                    locations: ["app.blood"],
+                },
+            },
+        })
+        assert(buffer_to_text(ed.buffers[bi]) == mod2)
+        assert(ed.acp_sessions[0u64].edited_files.len() == 1u64)
+        assert(ed.acp_sessions[0u64].edited_files[0u64].added == 2u64)
+        assert(ed.acp_sessions[0u64].edited_files[0u64].deleted == 2u64)
+        assert(ed.ai_reviews[0u64].baseline_text == orig)
+        assert(ed.ai_reviews[0u64].hunks.len() == 2u64)
+
+        // Clicking edited file jumps to hunk 0 (line 1) and per-hunk 'n' reverts just hunk 0
+        editor_agent_open_edited_file(mut ed, sid, 0u64)
+        assert(ed.active_split == 0u64)
+        assert(ed.splits[0u64].cursor.line == 1u64)
+        handle_key(mut ed, .Char { ch: 'n' }, ui.Mods {}, .None)
+        assert(buffer_to_text(ed.buffers[bi]) == "fn a() {}\nfn b() {}\nfn c() {}\nfn d_v2() {}\n")
+        assert(ed.ai_reviews[0u64].hunks.len() == 1u64)
+
+        // 3. Newly created file with oldText: null -> loaded silently, tracked in edited_files, deleted on Revert all!
+        let created_text = "pub fn created() -> u64 {\n    7u64\n}\n"
+        let _ = try std.sys.Fs.write_atomic("/work/created.blood", std.bytes.of_str(created_text).view_of())
+        let _ = editor_handle_acp_event(mut ed, AcpWorkerEvent.Update {
+            session_id: sid,
+            update: .ToolCallUpdate {
+                update: AcpToolCallUpdate {
+                    tool_call_id: "tc-create-1",
+                    status: .Completed,
+                    has_status: true,
+                    diffs: [
+                        AcpToolDiff {
+                            path: "created.blood",
+                            old_text: "",
+                            old_text_is_null: true,
+                            new_text: created_text.clone(),
+                        },
+                    ],
+                    locations: ["created.blood"],
+                },
+            },
+        })
+        assert(ed.acp_sessions[0u64].edited_files.len() == 2u64)
+        assert(ed.acp_sessions[0u64].edited_files[1u64].rel_path == "created.blood")
+        assert(ed.acp_sessions[0u64].edited_files[1u64].added == 3u64)
+        assert(ed.acp_sessions[0u64].edited_files[1u64].deleted == 0u64)
+        let created_bid = ed.acp_sessions[0u64].edited_files[1u64].buffer_id
+        let created_ri = editor_find_ai_review_idx(ed, created_bid) ?? 99u64
+        assert(created_ri < ed.ai_reviews.len())
+        assert(ed.ai_reviews[created_ri].created_file)
+
+        // TurnDone -> Revert all restores app.blood to orig AND deletes newly created created.blood!
+        let _ = editor_handle_acp_event(mut ed, AcpWorkerEvent.TurnDone {
+            session_id: sid,
+            stop_reason: "end_turn",
+        })
+        assert(ed.acp_sessions[0u64].status == AcpSessionStatus.Idle)
+        editor_agent_revert_all_edits(mut ed, sid)
+        assert(ed.acp_sessions[0u64].edited_files.is_empty())
+        assert(ed.ai_reviews.is_empty())
+        assert(buffer_to_text(ed.buffers[bi]) == orig)
+        let disk_app: Option<str> = try std.sys.Fs.read_text("/work/app.blood")
+        assert(disk_app == .Some(orig.clone()))
+        let created_exists = std.sys.Fs.exists("/work/created.blood") catch { std.sys.IoError { .. } => true }
+        assert(!created_exists)
+
+        // 4. Path already snapshotted by fs/write_text_file ignores redundant tool_call_update diff
+        ed.acp_sessions[0u64].status = .Running
+        let fs_mod = "fn a_fs() {}\nfn b() {}\nfn c() {}\nfn d() {}\n"
+        let _ = editor_handle_acp_event(mut ed, AcpWorkerEvent.FsWriteReq {
+            session_id: sid,
+            rpc_id: .Int { v: 90 },
+            path: "/work/app.blood",
+            content: fs_mod.clone(),
+        })
+        let _ = editor_handle_acp_event(mut ed, AcpWorkerEvent.Update {
+            session_id: sid,
+            update: .ToolCallUpdate {
+                update: AcpToolCallUpdate {
+                    tool_call_id: "tc-fs-dup",
+                    status: .Completed,
+                    has_status: true,
+                    diffs: [
+                        AcpToolDiff {
+                            path: "app.blood",
+                            old_text: "something_else\n",
+                            new_text: fs_mod,
+                        },
+                    ],
+                    locations: ["app.blood"],
+                },
+            },
+        })
+        assert(ed.acp_sessions[0u64].edited_files.len() == 1u64)
+        assert(ed.acp_sessions[0u64].edited_files[0u64].added == 1u64)
+        assert(ed.acp_sessions[0u64].edited_files[0u64].deleted == 1u64)
+        assert(ed.ai_reviews.len() == 1u64)
+        assert(ed.ai_reviews[0u64].baseline_text == orig)
+    }
+}

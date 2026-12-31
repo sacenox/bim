@@ -71,6 +71,7 @@ pub struct AcpSession {
     pub plan: Vec<AcpPlanEntry> = [],
     pub pending_perm: Option<AcpPermissionReq> = .None,
     pub edited_files: Vec<AcpEditedFile> = [],
+    pub fs_written_paths: Set<str> = Set.new(),
     pub config_options: Vec<AcpConfigOption> = [],
     pub available_commands: Vec<AcpSlashCommand> = [],
     pub usage: Option<AcpUsageInfo> = .None,
@@ -106,6 +107,25 @@ pub fn acp_format_elapsed(ms: u64) -> str {
     let mins = ms / 60_000u64
     let secs = (ms % 60_000u64) / 1_000u64
     "${mins}m ${secs}s"
+}
+
+pub fn acp_merge_config_options(existing: Vec<AcpConfigOption>, incoming: Vec<AcpConfigOption>) -> Vec<AcpConfigOption> {
+    let merged = incoming.clone()
+    for i in 0u64..existing.len() {
+        let prev = existing[i].clone()
+        if !prev.synthesized { continue }
+        let has_match = for j in 0u64..merged.len() {
+            if merged[j].id == prev.id
+                || (!prev.category.is_empty() && merged[j].category == prev.category)
+            {
+                break true
+            }
+        } else { false }
+        if !has_match {
+            merged.push(prev)
+        }
+    }
+    merged
 }
 
 priv fn acp_count_diff_lines(diffs: [AcpToolDiff]) -> (u64, u64) {
@@ -260,12 +280,19 @@ pub fn acp_session_apply_update(mut sess: AcpSession, move upd: AcpUpdate, now_n
             sess.available_commands = commands
         }
         .ConfigOptions { options } => {
-            sess.config_options = options
+            sess.config_options = acp_merge_config_options(sess.config_options, options)
         }
         .CurrentMode { mode_id } => {
             for i in 0u64..sess.config_options.len() {
                 if sess.config_options[i].id == "mode" || sess.config_options[i].category == "mode" {
                     sess.config_options[i].current_value = mode_id.clone()
+                }
+            }
+        }
+        .CurrentModel { model_id } => {
+            for i in 0u64..sess.config_options.len() {
+                if sess.config_options[i].id == "model" || sess.config_options[i].category == "model" {
+                    sess.config_options[i].current_value = model_id.clone()
                 }
             }
         }
