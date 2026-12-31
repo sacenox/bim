@@ -638,3 +638,347 @@ test "acp live smoke test completes initialize and session/new against agy acp" 
         assert(has_config_opts)
     }
 }
+
+test "acp composer esc dismisses popup first, handles unknown mention/slash, and guards empty submit" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ed = editor_new("/work", default_config())
+        ed.buffers[0u64] = buffer_from_text(BufferId { raw: 1u64 }, .Some("/work/foo.blood"), "pub fn foo() -> u64 { 1u64 }\n")
+        ed.picker.all_files.push(PickerFile { path: "/work/foo.blood", rel: "foo.blood", is_image: false })
+        editor_open_or_toggle_agent(mut ed, .None)
+        let sid = editor_active_agent_session_id(ed) ?? AcpSessionId { raw: 0u64 }
+        assert(sid.raw > 0u64)
+        ed.acp_sessions[0u64].status = .Idle
+        ed.acp_sessions[0u64].available_commands = [
+            AcpSlashCommand { name: "review", description: "Review diff", input_hint: "" },
+        ]
+
+        // 1. Empty / whitespace-only submit guard
+        ed.acp_sessions[0u64].composer_text = "   \n  \t "
+        ed.acp_outbox.clear()
+        handle_key(mut ed, .Enter, ui.Mods {}, .None)
+        assert(ed.acp_outbox.is_empty())
+        assert(ed.acp_sessions[0u64].items.is_empty())
+
+        // 2. Active @mention popup: first Esc dismisses popup while staying in AGENT · INPUT!
+        ed.acp_sessions[0u64].composer_text = "Check @foo"
+        assert(acp_composer_has_mention_popup(ed, ed.acp_sessions[0u64]))
+        handle_key(mut ed, .Escape, ui.Mods {}, .None)
+        assert(ed.acp_sessions[0u64].composer_focused)
+        assert(ed.acp_sessions[0u64].popup_dismissed)
+        assert(!acp_composer_has_mention_popup(ed, ed.acp_sessions[0u64]))
+
+        // Second Esc leaves AGENT · INPUT mode
+        handle_key(mut ed, .Escape, ui.Mods {}, .None)
+        assert(!ed.acp_sessions[0u64].composer_focused)
+
+        // IME Commit in browse mode (!composer_focused) does NOT trigger leader or edit composer
+        ed.pending = .None
+        handle_key(mut ed, .Space, ui.Mods {}, .Some("z"))
+        assert(ed.pending == PendingOp.None)
+
+        // Re-enter composer, Enter sends "Check @foo" cleanly since popup is dismissed
+        handle_key(mut ed, .Char { ch: 'i' }, ui.Mods {}, .None)
+        assert(ed.acp_sessions[0u64].composer_focused)
+        ed.acp_outbox.clear()
+        handle_key(mut ed, .Enter, ui.Mods {}, .None)
+        assert(ed.acp_outbox.len() == 1u64)
+        assert(ed.acp_sessions[0u64].items.len() == 1u64)
+        assert(!ed.acp_sessions[0u64].popup_dismissed)
+
+        // 3. Active /slash popup: Esc dismisses popup first, keeping composer focused
+        ed.acp_sessions[0u64].status = .Idle
+        ed.acp_sessions[0u64].composer_text = "/rev"
+        assert(acp_composer_has_slash_popup(ed.acp_sessions[0u64]))
+        handle_key(mut ed, .Escape, ui.Mods {}, .None)
+        assert(ed.acp_sessions[0u64].composer_focused)
+        assert(!acp_composer_has_slash_popup(ed.acp_sessions[0u64]))
+
+        // 4. Unknown @mention / /slash with 0 candidates still submits cleanly on Enter!
+        ed.acp_sessions[0u64].popup_dismissed = false
+        ed.acp_sessions[0u64].composer_text = "/doesnotexist"
+        assert(!acp_composer_has_slash_popup(ed.acp_sessions[0u64]))
+        ed.acp_outbox.clear()
+        handle_key(mut ed, .Enter, ui.Mods {}, .None)
+        assert(ed.acp_outbox.len() == 1u64)
+
+        ed.acp_sessions[0u64].status = .Idle
+        ed.acp_sessions[0u64].composer_text = "ping @no_such_file_xyz"
+        assert(!acp_composer_has_mention_popup(ed, ed.acp_sessions[0u64]))
+        ed.acp_outbox.clear()
+        handle_key(mut ed, .Enter, ui.Mods {}, .None)
+        assert(ed.acp_outbox.len() == 1u64)
+
+        // 5. Multiline Shift+Enter growth past 6 lines renders cleanly on narrow split
+        ed.acp_sessions[0u64].composer_text = "line1"
+        for _ in 0u64..8u64 {
+            handle_key(mut ed, .Enter, ui.Mods { shift: true }, .None)
+            handle_key(mut ed, .Char { ch: 'x' }, ui.Mods {}, .None)
+        }
+        assert(split_inline_lines(ed.acp_sessions[0u64].composer_text).len() == 9u64)
+        let m = Metrics { vp_w: 800.0, vp_h: 600.0, cell_w: 9.0, cell_h: 22.0, chrome_h: 18.0 }
+        update_split_geometry(mut ed, m)
+        let app = AppView { ed, m }
+        let sc = ui.Scene.open<Msg>(2048, 800.0, 600.0)
+        let sh = ui.FakeShell {}
+        let _ = sc.step_with(app, mut sh, ui.OutlineText {}, draw_bim)
+    }
+}
+
+test "acp agent split scrolled click hit-testing, j/k scroll, and narrow layout" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ed = editor_new("/work", default_config())
+        ed.tree.visible = false
+        ed.buffers[0u64] = buffer_from_text(BufferId { raw: 1u64 }, .Some("/work/foo.blood"), "pub fn foo() -> u64 {\n    1u64\n}\n")
+        ed.picker.all_files.push(PickerFile { path: "/work/foo.blood", rel: "foo.blood", is_image: false })
+        editor_open_or_toggle_agent(mut ed, .None)
+        let sid = editor_active_agent_session_id(ed) ?? AcpSessionId { raw: 0u64 }
+
+        ed.acp_sessions[0u64].status = .Idle
+        ed.acp_sessions[0u64].composer_focused = false
+        ed.acp_sessions[0u64].items = [
+            .UserMsg { text: "Check https://example.com/very/long/unbreakable/url/path/without/any/spaces/at/all/1234567890", refs: [] },
+            .Thought { text: "Analyzing code structure carefully.", expanded: false, start_ns: 0u64, elapsed_ms: 900u64 },
+            .ToolCall {
+                id: "tc-1",
+                title: "/very/long/path/to/some/deeply/nested/module/file_name_for_truncation_test.blood",
+                kind: .Edit,
+                status: .Completed,
+                expanded: false,
+                content_text: "updated line 2",
+                diffs: [],
+                terminal_id: .None,
+                terminal_tail: "",
+                added_lines: 1u64,
+                deleted_lines: 1u64,
+                locations: [],
+            },
+            .AssistantMsg { text: "Line 1 with `inline_code_token` and **bold text**.\n\n```blood\nlet emoji = \"✓✓✓✓✓✓✓✓✓✓✓✓✓✓✓✓✓✓✓✓\"\nlet x = 42u64\n```\n- Bullet with `env` token that wraps cleanly on narrow splits" },
+            .UserMsg { text: "Second question to ensure stream overflows vertically.", refs: [] },
+            .AssistantMsg { text: "Detailed answer line A.\n\nDetailed answer line B.\n\nDetailed answer line C.\n\nDetailed answer line D.\n\nDetailed answer line E." },
+        ]
+        ed.acp_sessions[0u64].selected_item = 5u64
+        ed.acp_sessions[0u64].auto_follow = true
+        ed.acp_sessions[0u64].config_options = [
+            AcpConfigOption {
+                id: "mode",
+                name: "Mode",
+                category: "mode",
+                current_value: "code",
+                options: [
+                    AcpConfigChoice { value: "code", name: "Code", description: "" },
+                    AcpConfigChoice { value: "plan", name: "Plan", description: "" },
+                ],
+            },
+        ]
+        ed.acp_sessions[0u64].edited_files = [
+            AcpEditedFile { path: "/work/foo.blood", rel_path: "foo.blood", buffer_id: ed.buffers[0u64].id, added: 1u64, deleted: 1u64 },
+        ]
+
+        // Narrow 800x520 window so Agent split is ~300px-380px wide and stream scrolls!
+        let m = Metrics { vp_w: 800.0, vp_h: 520.0, cell_w: 9.0, cell_h: 22.0, chrome_h: 18.0 }
+        update_split_geometry(mut ed, m)
+        assert(acp_max_scroll_y(ed.acp_sessions[0u64]) > 0.0)
+        let bottom_scroll = ed.acp_sessions[0u64].scroll_y
+        assert(bottom_scroll > 0.0)
+
+        // Pressing 'k' moves selected_item UP and scrolls scroll_y upward!
+        for _ in 0u64..4u64 {
+            handle_key(mut ed, .Char { ch: 'k' }, ui.Mods {}, .None)
+        }
+        assert(ed.acp_sessions[0u64].selected_item == 1u64)
+        assert(ed.acp_sessions[0u64].scroll_y < bottom_scroll)
+
+        // Scroll to top (scroll_y = 0 or slightly scrolled) and click Thought & ToolCall rows via Scene!
+        ed.acp_sessions[0u64].scroll_y = 20.0
+        ed.acp_sessions[0u64].auto_follow = false
+        let app = AppView { ed, m }
+        let sc = ui.Scene.open<Msg>(2048, 800.0, 520.0)
+        let sh = ui.FakeShell {}
+        let _ = sc.step_with(app, mut sh, ui.OutlineText {}, draw_bim)
+
+        // Click Thought (idx 1) while scrolled -> toggles expanded!
+        let th_pt = qa_find_click_center(sc, Msg.AgentToggleItem { session_id: sid, idx: 1u64 })
+        assert(th_pt.is_some())
+        if th_pt is .Some((tx, ty)) {
+            qa_click_scene(mut sc, mut app, mut sh, tx, ty)
+        }
+        let th_exp = match app.ed.acp_sessions[0u64].items[1u64] {
+            .Thought { expanded, .. } => expanded
+            _ => false
+        }
+        assert(th_exp)
+
+        // Click ToolCall (idx 2) while scrolled -> toggles expanded!
+        let tc_pt = qa_find_click_center(sc, Msg.AgentToggleItem { session_id: sid, idx: 2u64 })
+        assert(tc_pt.is_some())
+        if tc_pt is .Some((tx, ty)) {
+            qa_click_scene(mut sc, mut app, mut sh, tx, ty)
+        }
+        let tc_exp = match app.ed.acp_sessions[0u64].items[2u64] {
+            .ToolCall { expanded, .. } => expanded
+            _ => false
+        }
+        assert(tc_exp)
+
+        // Click Mode chip -> cycles from "code" to "plan"
+        let mode_pt = qa_find_click_center(sc, Msg.AgentCycleConfigOption { session_id: sid, opt_idx: 0u64 })
+        assert(mode_pt.is_some())
+        if mode_pt is .Some((mx, my)) {
+            qa_click_scene(mut sc, mut app, mut sh, mx, my)
+        }
+        assert(app.ed.acp_sessions[0u64].config_options[0u64].current_value == "plan")
+
+        // Click Edited file row -> switches active split to text buffer
+        let ef_pt = qa_find_click_center(sc, Msg.AgentOpenEditedFile { session_id: sid, file_idx: 0u64 })
+        assert(ef_pt.is_some())
+        if ef_pt is .Some((ex, ey)) {
+            qa_click_scene(mut sc, mut app, mut sh, ex, ey)
+        }
+        assert(app.ed.active_split == 0u64)
+
+        // Add pending permission and click Allow once button!
+        app.ed.active_split = 1u64
+        app.ed.acp_sessions[0u64].status = .WaitingPermission
+        app.ed.acp_sessions[0u64].pending_perm = .Some(AcpPermissionReq {
+            rpc_id: .Int { v: 11 },
+            tool_call_id: "tc-p",
+            title: "Run tests",
+            kind: .Execute,
+            detail: "blood test",
+            options: [
+                AcpPermissionOption { option_id: "allow_once", name: "Allow once", kind: "allow_once" },
+                AcpPermissionOption { option_id: "reject_once", name: "Reject", kind: "reject_once" },
+            ],
+        })
+        sc.invalidate()
+        let _ = sc.step_with(app, mut sh, ui.OutlineText {}, draw_bim)
+        let perm_pt = qa_find_click_center(sc, Msg.AgentPermissionChoice { session_id: sid, kind: 0u8 })
+        assert(perm_pt.is_some())
+        if perm_pt is .Some((px, py)) {
+            qa_click_scene(mut sc, mut app, mut sh, px, py)
+        }
+        assert(app.ed.acp_sessions[0u64].pending_perm.is_none())
+
+        // Click Stop button while Running -> queues CancelTurn
+        app.ed.acp_outbox.clear()
+        let stop_pt = qa_find_click_center(sc, Msg.AgentSendOrStop { session_id: sid })
+        assert(stop_pt.is_some())
+        if stop_pt is .Some((sx, sy)) {
+            qa_click_scene(mut sc, mut app, mut sh, sx, sy)
+        }
+        assert(app.ed.acp_outbox.len() == 1u64)
+
+        // Click @mention popup item -> inserts "@foo.blood "
+        app.ed.acp_sessions[0u64].status = .Idle
+        app.ed.acp_sessions[0u64].composer_focused = true
+        app.ed.acp_sessions[0u64].composer_text = "Fix @foo"
+        sc.invalidate()
+        let _ = sc.step_with(app, mut sh, ui.OutlineText {}, draw_bim)
+        let mp_pt = qa_find_click_center(sc, Msg.AgentPickMention { session_id: sid, idx: 0u64 })
+        assert(mp_pt.is_some())
+        if mp_pt is .Some((px, py)) {
+            qa_click_scene(mut sc, mut app, mut sh, px, py)
+        }
+        assert(app.ed.acp_sessions[0u64].composer_text == "Fix @foo.blood ")
+    }
+}
+
+test "inline prompt and diff hunk in split 1 with vertical scroll and clicks" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ed = editor_new("/work", default_config())
+        ed.tree.visible = false
+        let lines_a = "file A line 0\nfile A line 1\n"
+        let lines_b = ""
+        for i in 0u64..60u64 {
+            lines_b.push("split1 line ${i}\n")
+        }
+        ed.buffers[0u64] = buffer_from_text(BufferId { raw: 1u64 }, .Some("/work/a.blood"), lines_a)
+        let bid_b = BufferId { raw: 2u64 }
+        ed.next_buffer_id = 3u64
+        ed.buffers.push(buffer_from_text(bid_b, .Some("/work/b.blood"), lines_b))
+        ed.splits.push(Split {
+            id: SplitId { raw: 2u64 },
+            content: .Text { buffer_id: bid_b },
+            weight: 1.0,
+        })
+        ed.next_split_id = 3u64
+        ed.active_split = 1u64
+        ed.splits[1u64].scroll = ScrollAnchor { line: 25u64, subrow: 0u64 }
+        ed.splits[1u64].cursor = Pos { line: 38u64, col: 0u64 }
+
+        // Narrow 900x420 window so split 1 is ~450px wide and line 38 is near bottom edge!
+        let m = Metrics { vp_w: 900.0, vp_h: 420.0, cell_w: 9.0, cell_h: 22.0, chrome_h: 18.0 }
+        update_split_geometry(mut ed, m)
+        editor_ensure_wraps(mut ed)
+
+        // Trigger VisualLine + <leader>a in split 1 while scrolled (scroll.line == 25)
+        handle_key(mut ed, .Char { ch: 'V' }, ui.Mods {}, .None)
+        handle_key(mut ed, .Space, ui.Mods {}, .None)
+        handle_key(mut ed, .Char { ch: 'a' }, ui.Mods {}, .None)
+        assert(ed.focus == Focus.InlinePrompt)
+        assert(ed.inline_prompt.split_idx == 1u64)
+        assert(ed.inline_prompt.buffer_id == bid_b)
+        assert(!ed.inline_prompt.running)
+        ed.inline_prompt.input = "Refactor split 1"
+
+        let app = AppView { ed, m }
+        let sc = ui.Scene.open<Msg>(2048, 900.0, 420.0)
+        let sh = ui.FakeShell {}
+        let _ = sc.step_with(app, mut sh, ui.OutlineText {}, draw_bim)
+
+        // Verify Run and Cancel buttons sit INSIDE split 1 (x > 450), and clicking Run submits!
+        let run_pt = qa_find_click_center(sc, Msg.AiInlineSubmit)
+        let can_pt = qa_find_click_center(sc, Msg.AiInlineCancel)
+        assert(run_pt.is_some())
+        assert(can_pt.is_some())
+        if run_pt is .Some((rx, ry)) {
+            assert(rx > 450.0 && rx < 900.0)
+            qa_click_scene(mut sc, mut app, mut sh, rx, ry)
+        }
+        assert(app.ed.inline_prompt.running)
+        // Clicking Cancel in split 1 cancels the running inline turn!
+        let can_pt2 = qa_find_click_center(sc, Msg.AiInlineCancel)
+        assert(can_pt2.is_some())
+        if can_pt2 is .Some((cx, cy)) {
+            assert(cx > 450.0 && cx < 900.0)
+            qa_click_scene(mut sc, mut app, mut sh, cx, cy)
+        }
+        assert(app.ed.focus == Focus.Editor)
+        assert(!app.ed.inline_prompt.active)
+
+        // Now attach AI diff hunk to buffer B in split 1 while active_split == 0!
+        let mod_b = lines_b.replace("split1 line 28", "SPLIT1 LINE TWENTY EIGHT")
+        buffer_replace_all_text(mut app.ed.buffers[1u64], mod_b, Pos { line: 28u64, col: 0u64 })
+        app.ed.splits[1u64].scroll = ScrollAnchor { line: 25u64, subrow: 0u64 }
+        app.ed.splits[1u64].cursor = Pos { line: 28u64, col: 0u64 }
+        app.ed.active_split = 0u64
+        editor_set_ai_review(mut app.ed, bid_b, AiReviewMeta {
+            baseline_text: lines_b,
+            agent_label: "agy acp",
+            source_prompt: "Uppercase line 28",
+            source_range: .Some((28u64, 28u64)),
+            is_visual_edit: true,
+        })
+        // Clear wrap_cache to also test cold-cache fallback in point_in_inline_hunk_bar!
+        app.ed.wrap_cache.clear()
+        update_split_geometry(mut app.ed, m)
+        sc.invalidate()
+        let _ = sc.step_with(app, mut sh, ui.OutlineText {}, draw_bim)
+
+        // Click Retry in split 1 while active_split was 0 -> mouse_down focuses split 1 and opens InlinePrompt in split 1!
+        let retry_pt = qa_find_click_center(sc, Msg.AiRetryInline { buffer_id: bid_b })
+        assert(retry_pt.is_some())
+        if retry_pt is .Some((rx, ry)) {
+            assert(rx > 450.0)
+            assert(point_in_inline_hunk_bar(app.ed, m, 1u64, 1u64, rx, ry))
+            let ms = MouseState {}
+            let rd = mouse_down(mut app.ed, m, mut ms, .Left, ui.Mods {}, rx, ry, 100u64)
+            assert(rd == MouseRoute.ForwardToScene)
+            assert(app.ed.active_split == 1u64)
+            qa_click_scene(mut sc, mut app, mut sh, rx, ry)
+        }
+        assert(app.ed.focus == Focus.InlinePrompt)
+        assert(app.ed.inline_prompt.split_idx == 1u64)
+        assert(app.ed.inline_prompt.buffer_id == bid_b)
+    }
+}

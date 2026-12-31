@@ -7,6 +7,7 @@ pub enum SplitContent {
     Video { pub video_id: VideoId },
     MarkdownPreview { pub source_buffer_id: BufferId },
     Agent { pub session_id: AcpSessionId },
+    Settings,
 }
 
 pub struct Split {
@@ -24,6 +25,8 @@ pub struct Split {
     pub preview_view_h: f32 = 600.0,
     pub local_cwd: Option<str> = .None,
     pub prev_local_cwd: Option<str> = .None,
+    pub settings_scroll_y: f32 = 0.0,
+    pub settings_content_h: f32 = 0.0,
 }
 
 pub struct Tab {
@@ -699,7 +702,7 @@ pub fn editor_active_buffer_idx(ed: Editor) -> Option<u64> {
     if ed.active_split >= ed.splits.len() { return .None }
     match ed.splits[ed.active_split].content {
         .Text { buffer_id } => editor_find_buffer_idx(ed, buffer_id)
-        .Image { .. } | .Video { .. } | .MarkdownPreview { .. } | .Agent { .. } => .None
+        .Image { .. } | .Video { .. } | .MarkdownPreview { .. } | .Agent { .. } | .Settings => .None
     }
 }
 
@@ -707,7 +710,7 @@ pub fn editor_active_image_idx(ed: Editor) -> Option<u64> {
     if ed.active_split >= ed.splits.len() { return .None }
     match ed.splits[ed.active_split].content {
         .Image { image_idx } => if image_idx < ed.images.len() { .Some(image_idx) } else { .None }
-        .Text { .. } | .Video { .. } | .MarkdownPreview { .. } | .Agent { .. } => .None
+        .Text { .. } | .Video { .. } | .MarkdownPreview { .. } | .Agent { .. } | .Settings => .None
     }
 }
 
@@ -722,7 +725,7 @@ pub fn editor_active_video_idx(ed: Editor) -> Option<u64> {
     if ed.active_split >= ed.splits.len() { return .None }
     match ed.splits[ed.active_split].content {
         .Video { video_id } => editor_find_video_idx(ed, video_id)
-        .Text { .. } | .Image { .. } | .MarkdownPreview { .. } | .Agent { .. } => .None
+        .Text { .. } | .Image { .. } | .MarkdownPreview { .. } | .Agent { .. } | .Settings => .None
     }
 }
 
@@ -749,8 +752,190 @@ pub fn editor_active_preview_buffer_idx(ed: Editor) -> Option<u64> {
     if ed.active_split >= ed.splits.len() { return .None }
     match ed.splits[ed.active_split].content {
         .MarkdownPreview { source_buffer_id } => editor_find_buffer_idx(ed, source_buffer_id)
-        .Text { .. } | .Image { .. } | .Video { .. } | .Agent { .. } => .None
+        .Text { .. } | .Image { .. } | .Video { .. } | .Agent { .. } | .Settings => .None
     }
+}
+
+pub fn editor_find_settings_split_idx(ed: Editor) -> Option<u64> {
+    for i in 0u64..ed.splits.len() {
+        if ed.splits[i].content == SplitContent.Settings {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn editor_active_is_settings(ed: Editor) -> bool {
+    if ed.active_split >= ed.splits.len() { return false }
+    ed.splits[ed.active_split].content == SplitContent.Settings
+}
+
+pub fn editor_open_settings(mut ed: Editor, tab: Option<ConfigTab>) {
+    if tab is .Some(t) {
+        ed.config_tab = t
+    }
+    ed.config_mode = .Browse
+    ed.acp_cfg_edit_buf = ""
+    ed.mode = .Normal
+    ed.pending = .None
+    ed.count_buf = 0u64
+    ed.focus = .Editor
+    if editor_find_settings_split_idx(ed) is .Some(si) {
+        ed.active_split = si
+        if tab.is_some() {
+            ed.splits[si].settings_scroll_y = 0.0
+        }
+        return
+    }
+    let sid = SplitId { raw: ed.next_split_id }
+    ed.next_split_id += 1u64
+    ed.splits.push(Split {
+        id: sid,
+        content: .Settings,
+        weight: 0.95,
+    })
+    ed.active_split = ed.splits.len() - 1u64
+}
+
+pub fn editor_close_settings(mut ed: Editor) {
+    ed.config_mode = .Browse
+    ed.acp_cfg_edit_buf = ""
+    ed.mode = .Normal
+    ed.pending = .None
+    ed.count_buf = 0u64
+    let .Some(si) = editor_find_settings_split_idx(ed) else { return }
+    if ed.splits.len() > 1u64 {
+        let next: Vec<Split> = []
+        for i in 0u64..ed.splits.len() {
+            if i != si {
+                next.push(ed.splits[i].clone())
+            }
+        }
+        ed.splits = next
+        if ed.active_split == si {
+            ed.active_split = if si > 0u64 { si - 1u64 } else { 0u64 }
+        } else if ed.active_split > si {
+            ed.active_split -= 1u64
+        }
+        if ed.active_split >= ed.splits.len() {
+            ed.active_split = ed.splits.len() - 1u64
+        }
+    } else if !ed.buffers.is_empty() {
+        ed.splits[0u64].content = .Text { buffer_id: ed.buffers[0u64].id }
+        ed.splits[0u64].cursor = Pos {}
+        ed.splits[0u64].scroll = ScrollAnchor {}
+        ed.splits[0u64].settings_scroll_y = 0.0
+        ed.splits[0u64].weight = 1.0
+        ed.active_split = 0u64
+    } else if !ed.images.is_empty() {
+        ed.splits[0u64].content = .Image { image_idx: 0u64 }
+        ed.splits[0u64].settings_scroll_y = 0.0
+        ed.splits[0u64].weight = 1.0
+        ed.active_split = 0u64
+    } else if !ed.videos.is_empty() {
+        ed.splits[0u64].content = .Video { video_id: ed.videos[0u64].id }
+        ed.splits[0u64].settings_scroll_y = 0.0
+        ed.splits[0u64].weight = 1.0
+        ed.active_split = 0u64
+    } else {
+        let bid = BufferId { raw: ed.next_buffer_id }
+        ed.next_buffer_id += 1u64
+        ed.buffers.push(buffer_empty(bid))
+        ed.splits[0u64].content = .Text { buffer_id: bid }
+        ed.splits[0u64].cursor = Pos {}
+        ed.splits[0u64].scroll = ScrollAnchor {}
+        ed.splits[0u64].settings_scroll_y = 0.0
+        ed.splits[0u64].weight = 1.0
+        ed.active_split = 0u64
+    }
+    ed.focus = .Editor
+}
+
+pub fn editor_toggle_settings(mut ed: Editor) {
+    if editor_active_is_settings(ed) && ed.focus == Focus.Editor {
+        editor_close_settings(mut ed)
+    } else {
+        editor_open_settings(mut ed, .None)
+    }
+}
+
+pub fn settings_max_scroll_y(sp: Split) -> f32 {
+    let view_h = if sp.preview_view_h > 100.0 { sp.preview_view_h - 70.0 } else { 30.0 }
+    if sp.settings_content_h > view_h { sp.settings_content_h - view_h } else { 0.0 }
+}
+
+pub fn clamp_settings_scroll(mut sp: Split) {
+    let max_y = settings_max_scroll_y(sp)
+    if sp.settings_scroll_y < 0.0 {
+        sp.settings_scroll_y = 0.0
+    } else if sp.settings_scroll_y > max_y {
+        sp.settings_scroll_y = max_y
+    }
+}
+
+pub fn scroll_settings_split(mut ed: Editor, split_idx: u64, delta_y: f32) -> bool {
+    if split_idx >= ed.splits.len() { return false }
+    if ed.splits[split_idx].content != SplitContent.Settings { return false }
+    let old = ed.splits[split_idx].settings_scroll_y
+    ed.splits[split_idx].settings_scroll_y = old + delta_y
+    clamp_settings_scroll(mut ed.splits[split_idx])
+    ed.splits[split_idx].settings_scroll_y != old
+}
+
+pub fn settings_ensure_selected_visible(mut ed: Editor) {
+    let .Some(si) = editor_find_settings_split_idx(ed) else { return }
+    let pane_w = ed.splits[si].last_pane_w
+    let col_w = if pane_w > 688.0 { 640.0 } else if pane_w > 88.0 { pane_w - 48.0 } else { 320.0 }
+    let pt = ed.config.chrome_font_size.to_f32()
+    let font_extra = if pt > 14.0 { (pt - 14.0) * 2.5 } else { 0.0 }
+    let view_h = if ed.splits[si].preview_view_h > 100.0 { ed.splits[si].preview_view_h - 70.0 } else { 300.0 }
+    let (row_y, row_h): (f32, f32) = if ed.config_tab == ConfigTab.General {
+        let narrow_th: f32 = if col_w < 520.0 { 44.0 } else { 0.0 }
+        let theme_h: f32 = 200.0 + narrow_th + font_extra * 3.0
+        let has_acc = theme_has_accent_presets(ed.config.theme)
+        let acc_h: f32 = 76.0 + font_extra
+        let acc_off: f32 = if has_acc { acc_h + 14.0 } else { 0.0 }
+        let typo_y = 18.0 + theme_h + 14.0 + acc_off + 15.0 + 24.0
+        let ed_y = typo_y + 4.0 * 42.0 + 14.0 + 15.0 + 24.0
+        match ed.config_row {
+            .Theme => (0.0, theme_h + 24.0)
+            .Accent => (18.0 + theme_h + 14.0, acc_h)
+            .CodeFont => (typo_y, 42.0)
+            .ChromeFont => (typo_y + 42.0, 42.0)
+            .CodeFontSize => (typo_y + 84.0, 42.0)
+            .ChromeFontSize => (typo_y + 126.0, 42.0)
+            .LeaderKey => (ed_y, 44.0)
+            .RespectGitignore => (ed_y + 44.0, 44.0)
+        }
+    } else {
+        let max_per_row: u64 = if col_w > 460.0 { 3u64 } else { 2u64 }
+        let show_ag = if ed.config.acp_agents.len() > 6u64 { 6u64 } else { ed.config.acp_agents.len() }
+        let chip_rows: f32 = if show_ag == 0u64 {
+            1.0
+        } else {
+            ((show_ag + max_per_row) / max_per_row).to_f32()
+        }
+        let prof_h = 54.0 + chip_rows * 36.0 + font_extra
+        let f0 = 18.0 + prof_h + 29.0
+        match ed.acp_cfg_row {
+            .Profiles => (0.0, prof_h + 24.0)
+            .Name => (f0, 44.0)
+            .Command => (f0 + 44.0, 44.0)
+            .Args => (f0 + 88.0, 44.0)
+            .Env => (f0 + 132.0, 44.0)
+            .DefaultAgent => (f0 + 181.0, 44.0)
+            .InlineAgent => (f0 + 225.0, 44.0)
+            .Permissions => (f0 + 269.0, 44.0)
+            .Actions => (f0 + 325.0, 140.0)
+        }
+    }
+    let cur = ed.splits[si].settings_scroll_y
+    if row_y < cur {
+        ed.splits[si].settings_scroll_y = row_y
+    } else if row_y + row_h + 24.0 > cur + view_h {
+        ed.splits[si].settings_scroll_y = row_y + row_h + 24.0 - view_h
+    }
+    clamp_settings_scroll(mut ed.splits[si])
 }
 
 pub fn editor_find_acp_session_idx(ed: Editor, id: AcpSessionId) -> Option<u64> {
@@ -816,6 +1001,9 @@ pub fn editor_open_markdown_preview(mut ed: Editor) {
         }
         .Agent { .. } => {
             editor_set_status(mut ed, "Active pane holds an ACP agent", false)
+        }
+        .Settings => {
+            editor_set_status(mut ed, "Active pane holds Settings", false)
         }
         .Text { buffer_id } => {
             let .Some(bi) = editor_find_buffer_idx(ed, buffer_id) else { return }
@@ -1452,6 +1640,8 @@ pub fn editor_save_active(mut ed: Editor, opt_path: Option<str>) needs { std.sys
             editor_set_status(mut ed, "Active pane holds a video", false)
         } else if editor_active_agent_session_id(ed).is_some() {
             editor_set_status(mut ed, "Active pane holds an ACP agent", false)
+        } else if editor_active_is_settings(ed) {
+            editor_set_status(mut ed, "Settings save automatically to config.toml", false)
         } else {
             editor_set_status(mut ed, "Active pane holds an image", false)
         }
@@ -1519,6 +1709,10 @@ pub fn editor_close_split_or_buffer(mut ed: Editor, force: bool) needs { std.sys
             } else {
                 editor_agent_close(mut ed, session_id)
             }
+            return
+        }
+        if ed.splits[ed.active_split].content == SplitContent.Settings {
+            editor_close_settings(mut ed)
             return
         }
     }
@@ -2366,6 +2560,7 @@ pub fn acp_config_row_step(cur: AcpConfigRow, delta: i64) -> AcpConfigRow {
         .Name,
         .Command,
         .Args,
+        .Env,
         .DefaultAgent,
         .InlineAgent,
         .Permissions,
@@ -2469,6 +2664,10 @@ pub fn editor_acp_remove_profile(mut ed: Editor) needs { std.sys.Env, std.sys.Fs
     }
     if ed.config.acp_agents.is_empty() {
         ed.acp_cfg_selected = 0u64
+        ed.acp_cfg_row = .Profiles
+        if editor_find_settings_split_idx(ed) is .Some(si) {
+            ed.splits[si].settings_scroll_y = 0.0
+        }
     } else if ed.acp_cfg_selected >= ed.config.acp_agents.len() {
         ed.acp_cfg_selected = ed.config.acp_agents.len() - 1u64
     }
@@ -2483,11 +2682,13 @@ pub fn editor_acp_start_edit(mut ed: Editor, field: AcpEditField) {
         .Name => .Name
         .Command => .Command
         .Args => .Args
+        .Env => .Env
     }
     ed.acp_cfg_edit_buf = match field {
         .Name => ed.config.acp_agents[idx].name.clone()
         .Command => ed.config.acp_agents[idx].command.clone()
         .Args => acp_format_args(ed.config.acp_agents[idx].args.view_of())
+        .Env => acp_format_args(ed.config.acp_agents[idx].env.view_of())
     }
     ed.config_mode = .EditAcpField { field }
 }
@@ -2512,6 +2713,11 @@ pub fn editor_acp_commit_edit(mut ed: Editor) needs { std.sys.Env, std.sys.Fs } 
         }
         .Args => {
             ed.config.acp_agents[idx].args = acp_parse_args(val)
+            let aid = ed.config.acp_agents[idx].id.clone()
+            let _ = ed.acp_probe_status.remove(aid)
+        }
+        .Env => {
+            ed.config.acp_agents[idx].env = acp_parse_args(val)
             let aid = ed.config.acp_agents[idx].id.clone()
             let _ = ed.acp_probe_status.remove(aid)
         }
@@ -2699,6 +2905,20 @@ pub fn editor_ai_accept_hunk(mut ed: Editor, bid: BufferId, hunk_idx: u64) {
     }
 }
 
+priv fn editor_find_split_for_buffer(ed: Editor, bid: BufferId) -> Option<u64> {
+    if ed.active_split < ed.splits.len() {
+        if ed.splits[ed.active_split].content == (SplitContent.Text { buffer_id: bid }) {
+            return .Some(ed.active_split)
+        }
+    }
+    for i in 0u64..ed.splits.len() {
+        if ed.splits[i].content == (SplitContent.Text { buffer_id: bid }) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
 pub fn editor_ai_reject_hunk(mut ed: Editor, bid: BufferId, hunk_idx: u64) needs { std.sys.Fs } {
     let .Some(ri) = editor_find_ai_review_idx(ed, bid) else { return }
     let .Some(bi) = editor_find_buffer_idx(ed, bid) else { return }
@@ -2706,9 +2926,10 @@ pub fn editor_ai_reject_hunk(mut ed: Editor, bid: BufferId, hunk_idx: u64) needs
     let hunk = ed.ai_reviews[ri].hunks[hunk_idx].clone()
     let cur_text = buffer_to_text(ed.buffers[bi])
     let next_cur = ai_apply_hunk_reject_to_current(cur_text, hunk)
-    let cur_pos = ed.splits[ed.active_split].cursor
+    let target_sp = editor_find_split_for_buffer(ed, bid).unwrap_or(ed.active_split)
+    let cur_pos = ed.splits[target_sp].cursor
     buffer_replace_all_text(mut ed.buffers[bi], next_cur, cur_pos)
-    ed.splits[ed.active_split].cursor = clamp_pos_io(mut ed.buffers[bi], Pos { line: hunk.new_start_line, col: 0u64 }, false)
+    ed.splits[target_sp].cursor = clamp_pos_io(mut ed.buffers[bi], Pos { line: hunk.new_start_line, col: 0u64 }, false)
     ed.buffers[bi].git_diff_dirty = true
     ed.git_edit_seq += 1u64
     editor_refresh_ai_review(mut ed, bid)
@@ -2727,13 +2948,14 @@ pub fn editor_ai_reject_all_hunks(mut ed: Editor, bid: BufferId, write_disk: boo
     let base = ed.ai_reviews[ri].baseline_text.clone()
     editor_remove_ai_review(mut ed, bid)
     let .Some(bi) = editor_find_buffer_idx(ed, bid) else { return }
-    let cur_pos = ed.splits[ed.active_split].cursor
+    let target_sp = editor_find_split_for_buffer(ed, bid).unwrap_or(ed.active_split)
+    let cur_pos = ed.splits[target_sp].cursor
     buffer_replace_all_text(mut ed.buffers[bi], base, cur_pos)
     if write_disk && ed.buffers[bi].path.is_some() {
         let saved: Option<()> = try buffer_save(mut ed.buffers[bi])
         let _ = saved
     }
-    ed.splits[ed.active_split].cursor = clamp_pos_io(mut ed.buffers[bi], cur_pos, false)
+    ed.splits[target_sp].cursor = clamp_pos_io(mut ed.buffers[bi], cur_pos, false)
     ed.buffers[bi].git_diff_dirty = true
     ed.git_edit_seq += 1u64
     editor_ensure_cursor_visible(mut ed)
@@ -2786,6 +3008,8 @@ pub fn editor_ai_retry_inline(mut ed: Editor, bid: BufferId) needs { std.sys.Env
     editor_ai_reject_all_hunks(mut ed, bid, false)
     if is_vis {
         if range_opt is .Some((s0, s1)) {
+            let target_sp = editor_find_split_for_buffer(ed, bid).unwrap_or(ed.active_split)
+            ed.active_split = target_sp
             let ag_lbl = match resolve_acp_inline_agent(ed.config) {
                 .Some(ag) => acp_agent_command_preview(ag)
                 .None => "no agent"
@@ -2794,7 +3018,7 @@ pub fn editor_ai_retry_inline(mut ed: Editor, bid: BufferId) needs { std.sys.Env
                 active: true,
                 kind: .VisualEdit,
                 buffer_id: bid,
-                split_idx: ed.active_split,
+                split_idx: target_sp,
                 start_line: s0,
                 end_line: s1,
                 cursor_pos: Pos { line: s0, col: 0u64 },
@@ -2803,7 +3027,7 @@ pub fn editor_ai_retry_inline(mut ed: Editor, bid: BufferId) needs { std.sys.Env
             }
             ed.focus = .InlinePrompt
             ed.mode = .VisualLine { anchor_line: s0 }
-            ed.splits[ed.active_split].cursor = Pos { line: s1, col: 0u64 }
+            ed.splits[target_sp].cursor = Pos { line: s1, col: 0u64 }
         }
     } else {
         editor_inline_start_complete(mut ed)
@@ -3294,6 +3518,7 @@ pub fn editor_agent_send_prompt(mut ed: Editor, sid: AcpSessionId) {
         refs,
     })
     ed.acp_sessions[si].composer_text = ""
+    ed.acp_sessions[si].popup_dismissed = false
     ed.acp_sessions[si].context_refs.clear()
     ed.acp_sessions[si].edited_files.clear()
     ed.acp_sessions[si].plan.clear()
@@ -3377,7 +3602,8 @@ pub fn editor_agent_cycle_config_option(mut ed: Editor, sid: AcpSessionId, opt_i
 
 priv fn editor_first_non_agent_split_idx(ed: Editor) -> Option<u64> {
     for i in 0u64..ed.splits.len() {
-        if !(ed.splits[i].content is SplitContent.Agent { .. }) {
+        let c = ed.splits[i].content
+        if !(c is SplitContent.Agent { .. }) && c != SplitContent.Settings {
             return .Some(i)
         }
     }
@@ -3486,6 +3712,7 @@ pub fn editor_agent_pick_mention(mut ed: Editor, sid: AcpSessionId, cand_idx: u6
     prefix.push(" ")
     ed.acp_sessions[si].composer_text = prefix
     ed.acp_sessions[si].mention_selected = 0u64
+    ed.acp_sessions[si].popup_dismissed = false
 }
 
 pub fn editor_agent_pick_slash(mut ed: Editor, sid: AcpSessionId, cand_idx: u64) {
@@ -3495,6 +3722,7 @@ pub fn editor_agent_pick_slash(mut ed: Editor, sid: AcpSessionId, cand_idx: u64)
     if cand_idx >= cands.len() { return }
     ed.acp_sessions[si].composer_text = "/${cands[cand_idx].name} "
     ed.acp_sessions[si].slash_selected = 0u64
+    ed.acp_sessions[si].popup_dismissed = false
 }
 
 pub fn editor_handle_acp_fs_write(
@@ -3783,17 +4011,10 @@ pub fn editor_apply_ui_msg(mut ed: Editor, msg: Msg) needs { std.sys.Env, std.sy
             editor_open_picker_item(mut ed, idx, false)
         }
         .ClickConfigOpen => {
-            if ed.focus == Focus.Config {
-                ed.focus = .Editor
-                ed.config_mode = .Browse
-            } else {
-                ed.focus = .Config
-                ed.config_mode = .Browse
-                ed.mode = .Normal
-                ed.cmdline = ""
-                editor_clear_cmd_comp(mut ed)
-                ed.pending = .None
-            }
+            editor_toggle_settings(mut ed)
+        }
+        .CloseSettings => {
+            editor_close_settings(mut ed)
         }
         .CloseOverlay => {
             if ed.focus == Focus.Picker {
@@ -3859,6 +4080,9 @@ pub fn editor_apply_ui_msg(mut ed: Editor, msg: Msg) needs { std.sys.Env, std.sy
             ed.config_tab = tab
             ed.config_mode = .Browse
             ed.acp_cfg_edit_buf = ""
+            if editor_find_settings_split_idx(ed) is .Some(si) {
+                ed.splits[si].settings_scroll_y = 0.0
+            }
         }
         .ConfigAcpSelectProfile { idx } => {
             ed.acp_cfg_row = .Profiles
@@ -3889,16 +4113,19 @@ pub fn editor_apply_ui_msg(mut ed: Editor, msg: Msg) needs { std.sys.Env, std.sy
         .ConfigAcpToggleDefault => {
             ed.acp_cfg_row = .DefaultAgent
             ed.config_mode = .Browse
+            ed.acp_cfg_edit_buf = ""
             editor_acp_toggle_default(mut ed)
         }
         .ConfigAcpCycleInline { delta } => {
             ed.acp_cfg_row = .InlineAgent
             ed.config_mode = .Browse
+            ed.acp_cfg_edit_buf = ""
             editor_acp_cycle_inline(mut ed, delta)
         }
         .ConfigAcpSetPermission { mode } => {
             ed.acp_cfg_row = .Permissions
             ed.config_mode = .Browse
+            ed.acp_cfg_edit_buf = ""
             editor_acp_set_permission(mut ed, mode)
         }
         .ConfigAcpTestConnection => {

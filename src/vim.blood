@@ -188,7 +188,14 @@ priv fn paste_over_visual(mut ed: Editor, bi: u64, force_charwise: bool) needs {
     }
 }
 
-priv fn handle_config_font_picker_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Env, std.sys.Fs } {
+priv fn handle_config_font_picker_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods, commit_text: Option<str>) needs { std.sys.Env, std.sys.Fs } {
+    if commit_text is .Some(txt) {
+        if !txt.is_empty() {
+            ed.font_picker.query.push(txt)
+            editor_refresh_font_picker(mut ed, false)
+        }
+        return
+    }
     if mods.ctrl || mods.cmd {
         if key is ui.KeyIn.Char { ch } {
             if ch == 'j' || ch == 'n' {
@@ -246,7 +253,13 @@ priv fn handle_config_font_picker_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mo
     }
 }
 
-priv fn handle_config_acp_edit_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Env, std.sys.Fs } {
+priv fn handle_config_acp_edit_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods, commit_text: Option<str>) needs { std.sys.Env, std.sys.Fs } {
+    if commit_text is .Some(txt) {
+        if !txt.is_empty() {
+            ed.acp_cfg_edit_buf.push(txt)
+        }
+        return
+    }
     if is_paste_shortcut(key, mods) {
         if paste_single_line(ed) is .Some(txt) {
             ed.acp_cfg_edit_buf.push(txt)
@@ -288,21 +301,48 @@ priv fn handle_config_acp_edit_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods)
 }
 
 priv fn handle_config_acp_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Env, std.sys.Fs } {
-    if mods.ctrl || mods.cmd { return }
+    if mods.ctrl || mods.cmd {
+        if key is ui.KeyIn.Char { ch } {
+            if ch == 'w' {
+                ed.pending = .Window
+            } else if ch == 'd' {
+                if editor_find_settings_split_idx(ed) is .Some(si) {
+                    let _ = scroll_settings_split(mut ed, si, 180.0)
+                }
+            } else if ch == 'u' {
+                if editor_find_settings_split_idx(ed) is .Some(si) {
+                    let _ = scroll_settings_split(mut ed, si, -180.0)
+                }
+            }
+        }
+        return
+    }
     match key {
         .Escape => {
-            ed.focus = .Editor
-            ed.config_mode = .Browse
+            editor_close_settings(mut ed)
         }
         .Tab => {
             ed.config_tab = .General
             ed.config_mode = .Browse
+            if editor_find_settings_split_idx(ed) is .Some(si) {
+                ed.splits[si].settings_scroll_y = 0.0
+            }
         }
         .Down => {
-            ed.acp_cfg_row = acp_config_row_step(ed.acp_cfg_row, 1)
+            if ed.config.acp_agents.is_empty() {
+                ed.acp_cfg_row = .Profiles
+            } else {
+                ed.acp_cfg_row = acp_config_row_step(ed.acp_cfg_row, 1)
+                settings_ensure_selected_visible(mut ed)
+            }
         }
         .Up => {
-            ed.acp_cfg_row = acp_config_row_step(ed.acp_cfg_row, -1)
+            if ed.config.acp_agents.is_empty() {
+                ed.acp_cfg_row = .Profiles
+            } else {
+                ed.acp_cfg_row = acp_config_row_step(ed.acp_cfg_row, -1)
+                settings_ensure_selected_visible(mut ed)
+            }
         }
         .Left => {
             match ed.acp_cfg_row {
@@ -352,6 +392,7 @@ priv fn handle_config_acp_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) need
                 .Name => { editor_acp_start_edit(mut ed, .Name) }
                 .Command => { editor_acp_start_edit(mut ed, .Command) }
                 .Args => { editor_acp_start_edit(mut ed, .Args) }
+                .Env => { editor_acp_start_edit(mut ed, .Env) }
                 .DefaultAgent => { editor_acp_toggle_default(mut ed) }
                 .InlineAgent => { editor_acp_cycle_inline(mut ed, 1) }
                 .Permissions => {
@@ -366,13 +407,25 @@ priv fn handle_config_acp_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) need
             }
         }
         .Char { ch } => {
-            if ch == 'q' {
-                ed.focus = .Editor
-                ed.config_mode = .Browse
+            if ch == ':' {
+                ed.mode = .Command
+                ed.cmdline = ""
+            } else if ch == 'q' {
+                editor_close_settings(mut ed)
             } else if ch == 'j' {
-                ed.acp_cfg_row = acp_config_row_step(ed.acp_cfg_row, 1)
+                if ed.config.acp_agents.is_empty() {
+                    ed.acp_cfg_row = .Profiles
+                } else {
+                    ed.acp_cfg_row = acp_config_row_step(ed.acp_cfg_row, 1)
+                    settings_ensure_selected_visible(mut ed)
+                }
             } else if ch == 'k' {
-                ed.acp_cfg_row = acp_config_row_step(ed.acp_cfg_row, -1)
+                if ed.config.acp_agents.is_empty() {
+                    ed.acp_cfg_row = .Profiles
+                } else {
+                    ed.acp_cfg_row = acp_config_row_step(ed.acp_cfg_row, -1)
+                    settings_ensure_selected_visible(mut ed)
+                }
             } else if ch == 'h' {
                 handle_config_acp_key(mut ed, .Left, mods)
             } else if ch == 'l' {
@@ -389,9 +442,15 @@ priv fn handle_config_acp_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) need
     }
 }
 
-priv fn handle_config_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Env, std.sys.Fs } {
+priv fn handle_settings_split_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods, commit_text: Option<str>) needs { std.sys.Env, std.sys.Fs } {
+    if ed.pending == PendingOp.Window {
+        ed.pending = .None
+        handle_window_key(mut ed, key)
+        return
+    }
     match ed.config_mode {
         .CaptureLeader => {
+            if commit_text.is_some() { return }
             if key == ui.KeyIn.Escape {
                 ed.config_mode = .Browse
                 return
@@ -403,33 +462,54 @@ priv fn handle_config_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
             return
         }
         .PickFont { .. } => {
-            handle_config_font_picker_key(mut ed, key, mods)
+            handle_config_font_picker_key(mut ed, key, mods, commit_text)
             return
         }
         .EditAcpField { .. } => {
-            handle_config_acp_edit_key(mut ed, key, mods)
+            handle_config_acp_edit_key(mut ed, key, mods, commit_text)
             return
         }
         .Browse => ()
     }
+    if commit_text.is_some() { return }
     if ed.config_tab == ConfigTab.Acp {
         handle_config_acp_key(mut ed, key, mods)
         return
     }
+    if mods.ctrl || mods.cmd {
+        if key is ui.KeyIn.Char { ch } {
+            if ch == 'w' {
+                ed.pending = .Window
+            } else if ch == 'd' {
+                if editor_find_settings_split_idx(ed) is .Some(si) {
+                    let _ = scroll_settings_split(mut ed, si, 180.0)
+                }
+            } else if ch == 'u' {
+                if editor_find_settings_split_idx(ed) is .Some(si) {
+                    let _ = scroll_settings_split(mut ed, si, -180.0)
+                }
+            }
+        }
+        return
+    }
     match key {
         .Escape => {
-            ed.focus = .Editor
-            ed.config_mode = .Browse
+            editor_close_settings(mut ed)
         }
         .Tab => {
             ed.config_tab = .Acp
             ed.config_mode = .Browse
+            if editor_find_settings_split_idx(ed) is .Some(si) {
+                ed.splits[si].settings_scroll_y = 0.0
+            }
         }
         .Down => {
             ed.config_row = config_row_step(ed.config.theme, ed.config_row, 1)
+            settings_ensure_selected_visible(mut ed)
         }
         .Up => {
             ed.config_row = config_row_step(ed.config.theme, ed.config_row, -1)
+            settings_ensure_selected_visible(mut ed)
         }
         .Left => {
             let row = ed.config_row
@@ -456,13 +536,17 @@ priv fn handle_config_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) needs { 
             }
         }
         .Char { ch } => {
-            if ch == 'q' {
-                ed.focus = .Editor
-                ed.config_mode = .Browse
+            if ch == ':' {
+                ed.mode = .Command
+                ed.cmdline = ""
+            } else if ch == 'q' {
+                editor_close_settings(mut ed)
             } else if ch == 'j' {
                 ed.config_row = config_row_step(ed.config.theme, ed.config_row, 1)
+                settings_ensure_selected_visible(mut ed)
             } else if ch == 'k' {
                 ed.config_row = config_row_step(ed.config.theme, ed.config_row, -1)
+                settings_ensure_selected_visible(mut ed)
             } else if ch == 'h' {
                 let row = ed.config_row
                 editor_apply_config_adjust(mut ed, row, -1)
@@ -830,7 +914,7 @@ priv fn handle_leader_key(mut ed: Editor, ch: u32) needs { std.sys.Env, std.sys.
     } else if ch == 't' {
         ed.pending = .Tab
     } else if ch == ',' {
-        ed.focus = .Config
+        editor_toggle_settings(mut ed)
     }
 }
 
@@ -1172,7 +1256,7 @@ pub fn exec_ex_command(mut ed: Editor, raw_cmd: str) needs { std.sys.Env, std.sy
             editor_switch_tab(mut ed, ed.tabs.len() - 1u64)
         }
     } else if base == "config" || base == "settings" {
-        ed.focus = .Config
+        editor_open_settings(mut ed, .None)
     } else if base == "agent" || base == "acp" {
         if arg == "close" {
             if editor_find_agent_split_idx(ed) is .Some(sp_i) {
@@ -2556,6 +2640,9 @@ priv fn handle_agent_split_key(
     if ed.acp_sessions[si].composer_focused {
         if commit_text is .Some(txt) {
             if !txt.is_empty() {
+                if txt.contains("@") || txt.contains("/") || txt.contains(" ") || txt.contains("\n") {
+                    ed.acp_sessions[si].popup_dismissed = false
+                }
                 ed.acp_sessions[si].composer_text.push(txt)
             }
             return
@@ -2563,20 +2650,25 @@ priv fn handle_agent_split_key(
         if is_paste_shortcut(key, mods) {
             if editor_paste_payload(ed, true) is .Some(payload) {
                 ed.acp_sessions[si].composer_text.push(payload.text)
+                ed.acp_sessions[si].popup_dismissed = false
             }
             return
         }
+        let mention_open = acp_composer_has_mention_popup(ed, ed.acp_sessions[si])
+        let slash_open = !mention_open && acp_composer_has_slash_popup(ed.acp_sessions[si])
         if key == ui.KeyIn.Escape {
-            ed.acp_sessions[si].composer_focused = false
+            if mention_open || slash_open {
+                ed.acp_sessions[si].popup_dismissed = true
+            } else {
+                ed.acp_sessions[si].composer_focused = false
+            }
             return
         }
-        let has_mention = acp_composer_active_mention(ed.acp_sessions[si].composer_text)
-        let has_slash = acp_composer_active_slash(ed.acp_sessions[si].composer_text)
         if key == ui.KeyIn.Tab {
-            if has_mention.is_some() {
+            if mention_open {
                 let sel = ed.acp_sessions[si].mention_selected
                 editor_agent_pick_mention(mut ed, sid, sel)
-            } else if has_slash.is_some() {
+            } else if slash_open {
                 let sel = ed.acp_sessions[si].slash_selected
                 editor_agent_pick_slash(mut ed, sid, sel)
             } else {
@@ -2585,23 +2677,27 @@ priv fn handle_agent_split_key(
             return
         }
         if key == ui.KeyIn.Down {
-            if has_mention is .Some((_, mq)) {
-                let n = acp_mention_candidates(ed, mq).len()
-                if n > 0u64 && ed.acp_sessions[si].mention_selected + 1u64 < n {
-                    ed.acp_sessions[si].mention_selected += 1u64
+            if mention_open {
+                if acp_composer_active_mention(ed.acp_sessions[si].composer_text) is .Some((_, mq)) {
+                    let n = acp_mention_candidates(ed, mq).len()
+                    if n > 0u64 && ed.acp_sessions[si].mention_selected + 1u64 < n {
+                        ed.acp_sessions[si].mention_selected += 1u64
+                    }
                 }
-            } else if has_slash is .Some(sq) {
-                let n = acp_slash_candidates(ed.acp_sessions[si], sq).len()
-                if n > 0u64 && ed.acp_sessions[si].slash_selected + 1u64 < n {
-                    ed.acp_sessions[si].slash_selected += 1u64
+            } else if slash_open {
+                if acp_composer_active_slash(ed.acp_sessions[si].composer_text) is .Some(sq) {
+                    let n = acp_slash_candidates(ed.acp_sessions[si], sq).len()
+                    if n > 0u64 && ed.acp_sessions[si].slash_selected + 1u64 < n {
+                        ed.acp_sessions[si].slash_selected += 1u64
+                    }
                 }
             }
             return
         }
         if key == ui.KeyIn.Up {
-            if has_mention.is_some() && ed.acp_sessions[si].mention_selected > 0u64 {
+            if mention_open && ed.acp_sessions[si].mention_selected > 0u64 {
                 ed.acp_sessions[si].mention_selected -= 1u64
-            } else if has_slash.is_some() && ed.acp_sessions[si].slash_selected > 0u64 {
+            } else if slash_open && ed.acp_sessions[si].slash_selected > 0u64 {
                 ed.acp_sessions[si].slash_selected -= 1u64
             }
             return
@@ -2609,10 +2705,11 @@ priv fn handle_agent_split_key(
         if key == ui.KeyIn.Enter {
             if mods.shift {
                 ed.acp_sessions[si].composer_text.push("\n")
-            } else if !mods.ctrl && !mods.cmd && has_mention.is_some() {
+                ed.acp_sessions[si].popup_dismissed = false
+            } else if !mods.ctrl && !mods.cmd && mention_open {
                 let sel = ed.acp_sessions[si].mention_selected
                 editor_agent_pick_mention(mut ed, sid, sel)
-            } else if !mods.ctrl && !mods.cmd && has_slash.is_some() {
+            } else if !mods.ctrl && !mods.cmd && slash_open {
                 let sel = ed.acp_sessions[si].slash_selected
                 editor_agent_pick_slash(mut ed, sid, sel)
             } else {
@@ -2626,17 +2723,27 @@ priv fn handle_agent_split_key(
                 ed.acp_sessions[si].composer_text = pop_last_char(ed.acp_sessions[si].composer_text)
                 ed.acp_sessions[si].mention_selected = 0u64
                 ed.acp_sessions[si].slash_selected = 0u64
+                if ed.acp_sessions[si].composer_text.is_empty()
+                    || (acp_composer_active_mention(ed.acp_sessions[si].composer_text).is_none()
+                        && acp_composer_active_slash(ed.acp_sessions[si].composer_text).is_none())
+                {
+                    ed.acp_sessions[si].popup_dismissed = false
+                }
             }
             .Space => {
                 ed.acp_sessions[si].composer_text.push(" ")
                 ed.acp_sessions[si].mention_selected = 0u64
                 ed.acp_sessions[si].slash_selected = 0u64
+                ed.acp_sessions[si].popup_dismissed = false
             }
             .Char { ch } => {
                 if ch >= 32u32 {
                     ed.acp_sessions[si].composer_text.push(encode_char(ch))
                     ed.acp_sessions[si].mention_selected = 0u64
                     ed.acp_sessions[si].slash_selected = 0u64
+                    if ch == '@' || ch == '/' {
+                        ed.acp_sessions[si].popup_dismissed = false
+                    }
                 }
             }
             _ => ()
@@ -2645,17 +2752,28 @@ priv fn handle_agent_split_key(
     }
 
     // Agent split Normal/Browse mode
+    if commit_text.is_some() { return }
     if !mods.ctrl && !mods.cmd && !mods.opt && key_matches_leader(key, ed.config.leader_key) {
         ed.pending = .Leader
         return
     }
-    if mods.ctrl || mods.cmd { return }
+    if mods.ctrl || mods.cmd {
+        if key is ui.KeyIn.Char { ch } {
+            if ch == 'd' {
+                let _ = scroll_agent_split(mut ed, ed.active_split, 180.0)
+            } else if ch == 'u' {
+                let _ = scroll_agent_split(mut ed, ed.active_split, -180.0)
+            }
+        }
+        return
+    }
     match key {
         .Down => {
             let n = ed.acp_sessions[si].items.len()
             if n > 0u64 && ed.acp_sessions[si].selected_item + 1u64 < n {
                 ed.acp_sessions[si].selected_item += 1u64
                 ed.acp_sessions[si].auto_follow = ed.acp_sessions[si].selected_item + 1u64 >= n
+                acp_ensure_selected_visible(mut ed, ed.active_split, si)
             }
         }
         .Up => {
@@ -2665,6 +2783,7 @@ priv fn handle_agent_split_key(
                 if ed.acp_sessions[si].selected_item < ed.acp_sessions[si].scroll_items {
                     ed.acp_sessions[si].scroll_items = ed.acp_sessions[si].selected_item
                 }
+                acp_ensure_selected_visible(mut ed, ed.active_split, si)
             }
         }
         .Enter => {
@@ -2714,6 +2833,7 @@ priv fn handle_agent_split_key(
                 if n > 0u64 && ed.acp_sessions[si].selected_item + 1u64 < n {
                     ed.acp_sessions[si].selected_item += 1u64
                     ed.acp_sessions[si].auto_follow = ed.acp_sessions[si].selected_item + 1u64 >= n
+                    acp_ensure_selected_visible(mut ed, ed.active_split, si)
                 }
             } else if ch == 'k' {
                 if ed.acp_sessions[si].selected_item > 0u64 {
@@ -2722,6 +2842,7 @@ priv fn handle_agent_split_key(
                     if ed.acp_sessions[si].selected_item < ed.acp_sessions[si].scroll_items {
                         ed.acp_sessions[si].scroll_items = ed.acp_sessions[si].selected_item
                     }
+                    acp_ensure_selected_visible(mut ed, ed.active_split, si)
                 }
             } else if ch == 'o' {
                 let n = ed.acp_sessions[si].items.len()
@@ -2733,9 +2854,11 @@ priv fn handle_agent_split_key(
                 let n = ed.acp_sessions[si].items.len()
                 if n > 0u64 { ed.acp_sessions[si].selected_item = n - 1u64 }
                 ed.acp_sessions[si].auto_follow = true
+                ed.acp_sessions[si].scroll_y = acp_max_scroll_y(ed.acp_sessions[si])
             } else if ch == 'g' {
                 ed.acp_sessions[si].selected_item = 0u64
                 ed.acp_sessions[si].scroll_items = 0u64
+                ed.acp_sessions[si].scroll_y = 0.0
                 ed.acp_sessions[si].auto_follow = false
             } else if ch == 'q' {
                 editor_agent_close(mut ed, sid)
@@ -2754,10 +2877,6 @@ pub fn handle_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods, commit_text: Opt
         }
     }
     match ed.focus {
-        .Config => {
-            handle_config_key(mut ed, key, mods)
-            return
-        }
         .Picker => {
             handle_picker_key(mut ed, key, mods)
             return
@@ -2917,7 +3036,9 @@ pub fn handle_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods, commit_text: Opt
             }
         }
         .Normal => {
-            if editor_active_agent_session_id(ed) is .Some(sid) {
+            if editor_active_is_settings(ed) {
+                handle_settings_split_key(mut ed, key, mods, commit_text)
+            } else if editor_active_agent_session_id(ed) is .Some(sid) {
                 handle_agent_split_key(mut ed, sid, key, mods, commit_text)
             } else {
                 handle_normal_key(mut ed, key, mods)

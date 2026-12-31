@@ -52,7 +52,7 @@ pub fn acp_format_args(args: [str]) -> str {
     for i in 0u64..args.len() {
         if i > 0u64 { out.push(" ") }
         let a = args[i]
-        let needs_quote = a.is_empty() || a.contains(" ") || a.contains("\t")
+        let needs_quote = a.is_empty() || a.contains(" ") || a.contains("\t") || a.contains("\"") || a.contains("'")
         if needs_quote {
             out.push("\"")
             let bytes: [u8] = a

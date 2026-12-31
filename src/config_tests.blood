@@ -169,10 +169,11 @@ test "legacy font_size migrates cleanly and explicit keys take precedence" {
     assert(override_both.chrome_font_size == 12u64)
 }
 
-test "config overlay click messages adjust code and chrome font sizes independently" {
+test "settings pane click messages adjust code and chrome font sizes independently" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         let ed = editor_new("/work", default_config())
-        ed.focus = .Config
+        editor_open_settings(mut ed, .Some(.General))
+        assert(editor_active_is_settings(ed))
         ed.fonts_dirty = false
 
         editor_apply_ui_msg(mut ed, .ConfigSelect { row: .CodeFontSize })
@@ -237,6 +238,10 @@ test "svg icons rasterize non-empty alpha" {
         svg_gear("#888888"),
         svg_chev_right("#888888"),
         svg_chev_down("#888888"),
+        svg_chev_left("#888888"),
+        svg_close("#888888"),
+        svg_plus("#888888"),
+        svg_check("#7ea676"),
         svg_folder("#8fbfdc"),
         svg_folder_open("#8fbfdc"),
         svg_file("#888888"),
@@ -323,11 +328,12 @@ test "acp args parsing and formatting handles quotes" {
     assert(acp_parse_args(formatted) == parsed)
 }
 
-test "settings acp tab keyboard and mouse messages manage profiles" {
+test "settings acp tab keyboard and mouse messages manage profiles and env" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         let ed = editor_new("/work", default_config())
-        ed.focus = .Config
+        editor_open_settings(mut ed, .Some(.General))
         assert(ed.config_tab == ConfigTab.General)
+        assert(ed.splits.len() == 2u64)
 
         // Tab switches to ACP Agents
         handle_key(mut ed, .Tab, ui.Mods {}, .None)
@@ -338,7 +344,7 @@ test "settings acp tab keyboard and mouse messages manage profiles" {
         assert(ed.config.acp_agents.len() == 2u64)
         assert(ed.acp_cfg_selected == 1u64)
 
-        // Edit Name, Command, Args via keyboard
+        // Edit Name, Command, Args, Env via keyboard
         editor_apply_ui_msg(mut ed, .ConfigAcpStartEdit { field: .Name })
         assert(ed.config_mode == ConfigMode.EditAcpField { field: .Name })
         ed.acp_cfg_edit_buf = "Pi"
@@ -355,6 +361,11 @@ test "settings acp tab keyboard and mouse messages manage profiles" {
         ed.acp_cfg_edit_buf = "--acp --fast"
         handle_key(mut ed, .Enter, ui.Mods {}, .None)
         assert(ed.config.acp_agents[1u64].args == ["--acp", "--fast"])
+
+        editor_apply_ui_msg(mut ed, .ConfigAcpStartEdit { field: .Env })
+        ed.acp_cfg_edit_buf = "FOO=bar BAZ=\"two words\""
+        handle_key(mut ed, .Enter, ui.Mods {}, .None)
+        assert(ed.config.acp_agents[1u64].env == ["FOO=bar", "BAZ=two words"])
 
         // Toggle default, cycle inline, set permission mode
         editor_apply_ui_msg(mut ed, .ConfigAcpToggleDefault)
@@ -379,5 +390,342 @@ test "settings acp tab keyboard and mouse messages manage profiles" {
         // Tab switches back to General
         handle_key(mut ed, .Tab, ui.Mods {}, .None)
         assert(ed.config_tab == ConfigTab.General)
+
+        // Ctrl-w h switches focus to code split; Ctrl-w l returns to Settings; q closes Settings split
+        handle_key(mut ed, .Char { ch: 'w' }, ui.Mods { ctrl: true }, .None)
+        handle_key(mut ed, .Char { ch: 'h' }, ui.Mods {}, .None)
+        assert(ed.active_split == 0u64)
+        assert(!editor_active_is_settings(ed))
+        handle_key(mut ed, .Char { ch: 'w' }, ui.Mods { ctrl: true }, .None)
+        handle_key(mut ed, .Char { ch: 'l' }, ui.Mods {}, .None)
+        assert(editor_active_is_settings(ed))
+        handle_key(mut ed, .Char { ch: 'q' }, ui.Mods {}, .None)
+        assert(ed.splits.len() == 1u64)
+        assert(!editor_active_is_settings(ed))
+    }
+}
+
+test "settings pane mouse focus, scroll, divider resize, and inline overlay hit-testing" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ed = editor_new("/work", default_config())
+        ed.tree.visible = false
+        let lines = ""
+        for i in 0u64..40u64 {
+            lines.push("line ${i}\n")
+        }
+        ed.buffers[0u64] = buffer_from_text(BufferId { raw: 1u64 }, .Some("/work/demo.blood"), lines)
+
+        // Open Settings split via <leader>,
+        handle_key(mut ed, .Space, ui.Mods {}, .None)
+        handle_key(mut ed, .Char { ch: ',' }, ui.Mods {}, .None)
+        assert(ed.splits.len() == 2u64)
+        assert(editor_active_is_settings(ed))
+
+        let m = Metrics { vp_w: 1200.0, vp_h: 420.0, cell_w: 9.0, cell_h: 22.0, chrome_h: 18.0 }
+        update_split_geometry(mut ed, m)
+        let bounds = split_x_bounds(ed, m)
+        let (sx1, sw1) = bounds[1u64]
+        let ms = MouseState {}
+
+        // Hit-test Settings pane and scroll smoothly via mouse wheel
+        assert(hit_test_zone(ed, m, sx1 + sw1 * 0.5, 100.0) == PointerZone.SplitSettings { idx: 1u64 })
+        let scrolled = mouse_wheel(mut ed, m, mut ms, sx1 + sw1 * 0.5, 100.0, 1.0, false)
+        assert(scrolled)
+        assert(ed.splits[1u64].settings_scroll_y > 0.0)
+
+        // Close Settings via CloseSettings message
+        editor_apply_ui_msg(mut ed, .CloseSettings)
+        assert(ed.splits.len() == 1u64)
+
+        // Verify inline prompt flips above selection near bottom of viewport
+        let vrows: Vec<VisualRow> = []
+        for i in 0u64..16u64 {
+            vrows.push(VisualRow { line: i, start_col: 0u64, end_col: 10u64, is_first: true, is_last: true })
+        }
+        ed.inline_prompt = InlinePromptState {
+            active: true,
+            buffer_id: ed.buffers[0u64].id,
+            split_idx: 0u64,
+            start_line: 13u64,
+            end_line: 15u64,
+        }
+        let body_h = workspace_body_h(ed, m)
+        let rect = compute_inline_prompt_rect(ed, m, vrows.view_of(), 0u64, 900.0, body_h, 2u64, 0u64)
+        let sel_top_y = TEXT_PAD_TOP + 13.0 * m.cell_h
+        assert(rect.y + rect.h <= sel_top_y)
+
+        // Verify inline hunk bar mouse_down + mouse_up both forward to Scene!
+        ed.inline_prompt = InlinePromptState {}
+        let mod_txt = lines.replace("line 2", "LINE TWO")
+        buffer_replace_all_text(mut ed.buffers[0u64], mod_txt, Pos { line: 2u64, col: 0u64 })
+        ed.splits[0u64].cursor = Pos { line: 2u64, col: 0u64 }
+        editor_set_ai_review(mut ed, ed.buffers[0u64].id, AiReviewMeta {
+            baseline_text: lines,
+            agent_label: "agy acp",
+            source_prompt: "test",
+            source_range: .Some((2u64, 2u64)),
+            is_visual_edit: true,
+        })
+        update_split_geometry(mut ed, m)
+        editor_ensure_wraps(mut ed)
+        let wc = editor_ensure_split_wrap(mut ed, 0u64, 20u64) ?? 0u64
+        let hunk = ed.ai_reviews[0u64].hunks[0u64].clone()
+        let hrect = compute_inline_hunk_rect(ed, m, ed.wrap_cache[wc].rows.view_of(), 0u64, hunk, 1200.0, body_h)
+        let cx = hrect.x + hrect.w - 30.0
+        let cy = hrect.y + hrect.h - 14.0
+        assert(point_in_inline_hunk_bar(ed, m, 0u64, 0u64, cx, cy))
+        let r_down = mouse_down(mut ed, m, mut ms, .Left, ui.Mods {}, cx, cy, 100u64)
+        let r_up = mouse_up(mut ed, m, mut ms, .Left, cx, cy)
+        assert(r_down == MouseRoute.ForwardToScene)
+        assert(r_up == MouseRoute.ForwardToScene)
+    }
+}
+
+priv fn qa_on_bim_msg(mut app: AppView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Fs } {
+    editor_apply_ui_msg(mut app.ed, msg)
+    cmds
+}
+
+priv fn qa_click_scene(mut sc: ui.Scene<Msg>, mut app: AppView, mut sh: ui.FakeShell, x: f32, y: f32) needs { std.sys.Env, std.sys.Fs } {
+    let _ = sc.step_with(app, mut sh, ui.OutlineText {}, draw_bim)
+    sc.input_with(mut app, ui.Input.Down { x, y }, draw_bim, qa_on_bim_msg)
+    sc.input_with(mut app, ui.Input.Up { x, y }, draw_bim, qa_on_bim_msg)
+    update_split_geometry(mut app.ed, app.m)
+    sc.invalidate()
+    let _ = sc.step_with(app, mut sh, ui.OutlineText {}, draw_bim)
+}
+
+priv fn qa_find_click_center(sc: ui.Scene<Msg>, want: Msg) -> Option<(f32, f32)> {
+    let blk_opt: Option<u64> = match sc.routing.displayed.block {
+        .Some(b) => .Some(b)
+        .None => sc.routing.current
+    }
+    let .Some(bi) = blk_opt else { return .None }
+    if bi >= sc.bindings.len() { return .None }
+    let want_key: Option<u64> = .None
+    for ai in 0u64..sc.bindings[bi].actions.len() {
+        let act = sc.bindings[bi].actions[ai]
+        let mu = act.msg.to_u64()
+        if mu < sc.bindings[bi].msgs.len() && sc.bindings[bi].msgs[mu] == want {
+            want_key = .Some(act.key)
+            break
+        }
+    }
+    let .Some(k) = want_key else { return .None }
+    for hi in 0u64..sc.slab.out.hits.len() {
+        let h = sc.slab.out.hits[hi]
+        if h.id.bits == k && h.at.w > 2.0 && h.at.h > 2.0 {
+            return .Some((h.at.x + h.at.w * 0.5, h.at.y + h.at.h * 0.5))
+        }
+    }
+    .None
+}
+
+test "settings pane closing when only split never leaves zero splits" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        // Case 1: only split is Settings, with 1 buffer available
+        let ed = editor_new("/work", default_config())
+        ed.splits[0u64].content = .Settings
+        ed.active_split = 0u64
+        assert(ed.splits.len() == 1u64)
+        handle_key(mut ed, .Char { ch: 'q' }, ui.Mods {}, .None)
+        assert(ed.splits.len() == 1u64)
+        assert(!editor_active_is_settings(ed))
+
+        // Re-open as only split and close via :q, Esc, CloseSettings, and gear
+        ed.splits[0u64].content = .Settings
+        exec_ex_command(mut ed, "q")
+        assert(ed.splits.len() == 1u64 && !editor_active_is_settings(ed))
+
+        ed.splits[0u64].content = .Settings
+        handle_key(mut ed, .Escape, ui.Mods {}, .None)
+        assert(ed.splits.len() == 1u64 && !editor_active_is_settings(ed))
+
+        ed.splits[0u64].content = .Settings
+        editor_apply_ui_msg(mut ed, .CloseSettings)
+        assert(ed.splits.len() == 1u64 && !editor_active_is_settings(ed))
+
+        ed.splits[0u64].content = .Settings
+        editor_apply_ui_msg(mut ed, .ClickConfigOpen)
+        assert(ed.splits.len() == 1u64 && !editor_active_is_settings(ed))
+
+        // Case 2: only split is Settings AND buffers is completely empty!
+        ed.buffers.clear()
+        ed.splits[0u64].content = .Settings
+        ed.active_split = 0u64
+        editor_close_settings(mut ed)
+        assert(ed.splits.len() == 1u64)
+        assert(!editor_active_is_settings(ed))
+        assert(ed.buffers.len() == 1u64)
+    }
+}
+
+test "settings pane scrolled click hit-testing, pick-font scroll reset, and leader esc" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let cfg = default_config()
+        cfg.theme = .SmuiDark
+        let ed = editor_new("/work", cfg)
+        ed.tree.visible = false
+        editor_open_settings(mut ed, .Some(.General))
+        let m = Metrics { vp_w: 960.0, vp_h: 480.0, cell_w: 9.0, cell_h: 22.0, chrome_h: 18.0 }
+        update_split_geometry(mut ed, m)
+
+        let app = AppView { ed, m }
+        let sc = ui.Scene.open<Msg>(2048, 960.0, 480.0)
+        let sh = ui.FakeShell {}
+        let _ = sc.step_with(app, mut sh, ui.OutlineText {}, draw_bim)
+
+        // Verify SMUI Dark Accent swatch click at top works
+        let acc_pt = qa_find_click_center(sc, Msg.ConfigSetAccent { idx: 2u64 })
+        assert(acc_pt.is_some())
+        if acc_pt is .Some((ax, ay)) {
+            qa_click_scene(mut sc, mut app, mut sh, ax, ay)
+        }
+        assert(theme_active_accent_index(app.ed.config.theme, app.ed.config.accent) == 2u64)
+
+        // Scroll Settings down to the bottom (scroll_y > 0) and verify Respect .gitignore is reachable & clickable 1:1!
+        let scrolled = scroll_settings_split(mut app.ed, 1u64, 500.0)
+        assert(scrolled)
+        let saved_scroll = app.ed.splits[1u64].settings_scroll_y
+        assert(saved_scroll > 100.0)
+        sc.invalidate()
+        let _ = sc.step_with(app, mut sh, ui.OutlineText {}, draw_bim)
+
+        let gi_pt = qa_find_click_center(sc, Msg.ConfigAdjust { row: .RespectGitignore, delta: 1 })
+        assert(gi_pt.is_some())
+        assert(app.ed.config.respect_gitignore)
+        if gi_pt is .Some((gx, gy)) {
+            // Confirm hit sits inside scrollable viewport (below header 39pt and above footer)
+            assert(gy > 39.0 && gy < 450.0)
+            qa_click_scene(mut sc, mut app, mut sh, gx, gy)
+        }
+        assert(!app.ed.config.respect_gitignore)
+
+        // Click LeaderKey while scrolled -> starts CaptureLeader; Esc cancels capture WITHOUT closing Settings!
+        let ld_pt = qa_find_click_center(sc, Msg.ConfigStartLeaderCapture)
+        assert(ld_pt.is_some())
+        if ld_pt is .Some((lx, ly)) {
+            qa_click_scene(mut sc, mut app, mut sh, lx, ly)
+        }
+        assert(app.ed.config_mode == ConfigMode.CaptureLeader)
+        handle_key(mut app.ed, .Escape, ui.Mods {}, .None)
+        assert(app.ed.config_mode == ConfigMode.Browse)
+        assert(editor_active_is_settings(app.ed))
+
+        // Open CodeFont picker while scrolled down -> PickFont renders at top (Back button visible & clickable!), Esc returns without closing Settings!
+        let cf_pt = qa_find_click_center(sc, Msg.ConfigOpenFontPicker { target: .Code })
+        assert(cf_pt.is_some())
+        if cf_pt is .Some((fx, fy)) {
+            qa_click_scene(mut sc, mut app, mut sh, fx, fy)
+        }
+        assert(app.ed.config_mode == ConfigMode.PickFont { target: .Code })
+        let back_pt = qa_find_click_center(sc, Msg.ConfigCloseSubView)
+        assert(back_pt.is_some())
+        if back_pt is .Some((_, by)) {
+            assert(by > 39.0 && by < 120.0)
+        }
+        handle_key(mut app.ed, .Escape, ui.Mods {}, .None)
+        assert(app.ed.config_mode == ConfigMode.Browse)
+        assert(editor_active_is_settings(app.ed))
+        assert(app.ed.splits[1u64].settings_scroll_y == saved_scroll)
+
+        // Clicking header Close button while scrolled down must NOT be stolen by scrolled-off items!
+        let cls_pt = qa_find_click_center(sc, Msg.CloseSettings)
+        assert(cls_pt.is_some())
+        if cls_pt is .Some((cx, cy)) {
+            assert(cy < 39.0)
+            qa_click_scene(mut sc, mut app, mut sh, cx, cy)
+        }
+        assert(app.ed.splits.len() == 1u64)
+        assert(!editor_active_is_settings(app.ed))
+    }
+}
+
+test "settings acp zero agents, env editing edge cases, ime guard, and long probe error" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ed = editor_new("/work", default_config())
+        ed.tree.visible = false
+        editor_open_settings(mut ed, .Some(.Acp))
+        let m = Metrics { vp_w: 840.0, vp_h: 520.0, cell_w: 9.0, cell_h: 22.0, chrome_h: 18.0 }
+        update_split_geometry(mut ed, m)
+
+        // IME Commit in Browse mode must NOT mutate settings
+        let before_theme = ed.config.theme
+        handle_key(mut ed, .Space, ui.Mods {}, .Some("x"))
+        assert(ed.config.theme == before_theme)
+        assert(ed.config.acp_agents.len() == 1u64)
+
+        // Remove the ONLY agent (0 agents left) -> zero panics on nav, test, remove, render!
+        editor_apply_ui_msg(mut ed, .ConfigAcpRemoveProfile)
+        assert(ed.config.acp_agents.is_empty())
+        assert(ed.config.acp_default.is_empty())
+        assert(ed.config.acp_inline.is_empty())
+        assert(ed.acp_cfg_row == AcpConfigRow.Profiles)
+        handle_key(mut ed, .Char { ch: 'j' }, ui.Mods {}, .None)
+        assert(ed.acp_cfg_row == AcpConfigRow.Profiles)
+        handle_key(mut ed, .Char { ch: 'k' }, ui.Mods {}, .None)
+        assert(ed.acp_cfg_row == AcpConfigRow.Profiles)
+        handle_key(mut ed, .Char { ch: 't' }, ui.Mods {}, .None)
+        assert(ed.acp_probe_pending.is_none())
+        handle_key(mut ed, .Char { ch: 'x' }, ui.Mods {}, .None)
+        assert(ed.config.acp_agents.is_empty())
+
+        // Render 0-agent narrow Settings pane via Scene without panic
+        update_split_geometry(mut ed, m)
+        let app = AppView { ed, m }
+        let sc = ui.Scene.open<Msg>(2048, 840.0, 520.0)
+        let sh = ui.FakeShell {}
+        let _ = sc.step_with(app, mut sh, ui.OutlineText {}, draw_bim)
+
+        // Click + Add creates a fresh profile cleanly and makes it default
+        let add_pt = qa_find_click_center(sc, Msg.ConfigAcpAddProfile)
+        assert(add_pt.is_some())
+        if add_pt is .Some((ax, ay)) {
+            qa_click_scene(mut sc, mut app, mut sh, ax, ay)
+        }
+        assert(app.ed.config.acp_agents.len() == 1u64)
+        assert(app.ed.config.acp_default == app.ed.config.acp_agents[0u64].id)
+
+        // Edit Env with '=' inside value, leading/trailing spaces, Backspace, Ctrl+u, paste, and Esc cancel!
+        editor_apply_ui_msg(mut app.ed, .ConfigAcpStartEdit { field: .Env })
+        assert(app.ed.config_mode == ConfigMode.EditAcpField { field: .Env })
+        handle_key(mut app.ed, .Char { ch: 'A' }, ui.Mods {}, .None)
+        handle_key(mut app.ed, .Char { ch: '=' }, ui.Mods {}, .None)
+        handle_key(mut app.ed, .Char { ch: '1' }, ui.Mods {}, .None)
+        handle_key(mut app.ed, .Escape, ui.Mods {}, .None)
+        // Esc cancels edit WITHOUT closing Settings pane!
+        assert(app.ed.config_mode == ConfigMode.Browse)
+        assert(editor_active_is_settings(app.ed))
+        assert(app.ed.config.acp_agents[0u64].env.is_empty())
+
+        editor_apply_ui_msg(mut app.ed, .ConfigAcpStartEdit { field: .Env })
+        handle_key(mut app.ed, .Char { ch: 'Z' }, ui.Mods {}, .None)
+        handle_key(mut app.ed, .Char { ch: 'u' }, ui.Mods { ctrl: true }, .None)
+        assert(app.ed.acp_cfg_edit_buf.is_empty())
+        app.ed.clipboard_in = .Some("  TOKEN=a=b=c EXTRA=\"two words\"  ")
+        handle_key(mut app.ed, .Char { ch: 'v' }, ui.Mods { cmd: true }, .None)
+        handle_key(mut app.ed, .Char { ch: 'X' }, ui.Mods {}, .None)
+        handle_key(mut app.ed, .Backspace, ui.Mods {}, .None)
+        handle_key(mut app.ed, .Enter, ui.Mods {}, .None)
+        assert(app.ed.config.acp_agents[0u64].env == ["TOKEN=a=b=c", "EXTRA=two words"])
+
+        // Format/parse roundtrip with embedded quotes
+        let qargs: Vec<str> = ["KEY=a\"b", "PLAIN=1=2"]
+        let qfmt = acp_format_args(qargs.view_of())
+        assert(acp_parse_args(qfmt) == qargs)
+
+        // Long multi-line probe error increases settings_content_h so user can scroll to see all of it
+        let aid = app.ed.config.acp_agents[0u64].id.clone()
+        let base_h = settings_estimate_content_h(app.ed, 420.0)
+        app.ed.acp_probe_status.insert(
+            aid,
+            AcpProbeState.Err {
+                message: "Failed to spawn /nonexistent/path/to/agent: No such file or directory (os error 2)\nstderr line 1: command not found in PATH\nstderr line 2: check your ACP command and env settings\nstderr line 3: additional diagnostic detail for wrapping verification",
+            },
+        )
+        let err_h = settings_estimate_content_h(app.ed, 420.0)
+        assert(err_h > base_h + 60.0)
+        update_split_geometry(mut app.ed, app.m)
+        let _ = sc.step_with(app, mut sh, ui.OutlineText {}, draw_bim)
     }
 }
