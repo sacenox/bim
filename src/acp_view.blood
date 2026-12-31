@@ -79,6 +79,7 @@ pub struct AcpSession {
     pub context_refs: Vec<str> = [],
     pub mention_selected: u64 = 0u64,
     pub slash_selected: u64 = 0u64,
+    pub popup_dismissed: bool = false,
 }
 
 pub fn acp_humanize_count(n: u64) -> str {
@@ -388,6 +389,22 @@ pub fn acp_slash_candidates(sess: AcpSession, query: str) -> Vec<AcpSlashCommand
     out
 }
 
+pub fn acp_composer_has_mention_popup(ed: Editor, sess: AcpSession) -> bool {
+    if sess.popup_dismissed { return false }
+    if acp_composer_active_mention(sess.composer_text) is .Some((_, mq)) {
+        return !acp_mention_candidates(ed, mq).is_empty()
+    }
+    false
+}
+
+pub fn acp_composer_has_slash_popup(sess: AcpSession) -> bool {
+    if sess.popup_dismissed { return false }
+    if acp_composer_active_slash(sess.composer_text) is .Some(sq) {
+        return !acp_slash_candidates(sess, sq).is_empty()
+    }
+    false
+}
+
 priv fn acp_config_current_label(opt: AcpConfigOption) -> str {
     for i in 0u64..opt.options.len() {
         if opt.options[i].value == opt.current_value {
@@ -438,10 +455,93 @@ priv fn acp_extract_tool_diff_preview(diffs: [AcpToolDiff]) -> Vec<(bool, str)> 
     out
 }
 
+priv fn acp_item_est_height(
+    item: AcpStreamItem,
+    inner_w: f32,
+    lh_prose: f32,
+    lh_code: f32,
+    cw_prose: f32,
+) -> f32 {
+    match item {
+        .UserMsg { text, refs } => {
+            let rh: f32 = if refs.is_empty() { 0.0 } else { 26.0 }
+            let l_raw = acp_est_wrapped_lines(text, inner_w - 22.0, cw_prose)
+            let l = if l_raw > 14u64 { 14u64 } else { l_raw }
+            18.0 + rh + l.to_f32() * lh_prose
+        }
+        .Thought { text, expanded, .. } => {
+            let h: f32 = 24.0
+            if expanded {
+                let l = acp_est_wrapped_lines(text, inner_w - 20.0, cw_prose)
+                let clamped = if l > 16u64 { 16u64 } else { l }
+                h += 10.0 + clamped.to_f32() * lh_prose
+            }
+            h
+        }
+        .AssistantMsg { text } => {
+            let h: f32 = 10.0
+            let raw_lines = split_inline_lines(text)
+            let in_code = false
+            let code_lines = 0u64
+            for li in 0u64..raw_lines.len() {
+                let tr = raw_lines[li].trim()
+                if tr.starts_with("```") {
+                    if !in_code {
+                        in_code = true
+                        code_lines = 0u64
+                        h += 42.0 // header + borders + padding
+                    } else {
+                        if code_lines > 18u64 {
+                            h += lh_code + 2.0 // "... N more lines"
+                        }
+                        in_code = false
+                    }
+                } else if in_code {
+                    code_lines += 1u64
+                    if code_lines <= 18u64 {
+                        h += lh_code + 2.0
+                    }
+                } else if tr.is_empty() {
+                    h += 6.0
+                } else {
+                    let l = acp_est_wrapped_lines(tr, inner_w - 8.0, cw_prose)
+                    h += l.to_f32() * lh_prose + 4.0
+                }
+            }
+            if in_code && code_lines > 18u64 {
+                h += lh_code + 2.0
+            }
+            h
+        }
+        .ToolCall { expanded, content_text, diffs, terminal_tail, .. } => {
+            let h: f32 = 34.0
+            if expanded {
+                if !diffs.is_empty() {
+                    let rows = acp_extract_tool_diff_preview(diffs.view_of())
+                    h += 18.0 + rows.len().to_f32() * (lh_code + 4.0)
+                } else if !terminal_tail.is_empty() {
+                    let tl = split_inline_lines(terminal_tail)
+                    let shown = if tl.len() > 8u64 { 9u64 } else { tl.len() }
+                    h += 18.0 + shown.to_f32() * (lh_code + 2.0)
+                } else if !content_text.is_empty() {
+                    let cl = split_inline_lines(content_text)
+                    let shown = if cl.len() > 6u64 { 6u64 } else { cl.len() }
+                    h += 18.0 + shown.to_f32() * (lh_code + 2.0)
+                }
+            }
+            h
+        }
+        .SystemNote { text, .. } => {
+            let l = acp_est_wrapped_lines(text, inner_w, cw_prose)
+            l.to_f32() * lh_prose + 4.0
+        }
+    }
+}
+
 pub fn acp_estimate_stream_layout(sess: AcpSession, pane_w: f32, pane_h: f32, chrome_pt: f32) -> (f32, f32) {
-    let lh_prose = (chrome_pt - 0.5) * 1.56
-    let lh_code = (chrome_pt - 1.5) * 1.52
-    let cw_prose = (chrome_pt - 0.5) * 0.58
+    let lh_prose = (chrome_pt - 0.5) * 1.40
+    let lh_code = (chrome_pt - 1.5) * 1.42
+    let cw_prose = (chrome_pt - 0.5) * 0.52
     let inner_w = if pane_w > 40.0 { pane_w - 28.0 } else { 120.0 }
 
     // Estimate docked strip + composer heights
@@ -475,11 +575,15 @@ pub fn acp_estimate_stream_layout(sess: AcpSession, pane_w: f32, pane_h: f32, ch
         if l > 6u64 { 6u64 } else { l }
     }
     let refs_h: f32 = if sess.context_refs.is_empty() { 0.0 } else { 28.0 }
-    let pop_h: f32 = if sess.composer_focused
-        && (acp_composer_active_mention(sess.composer_text).is_some()
-            || acp_composer_active_slash(sess.composer_text).is_some())
-    {
-        38.0
+    let pop_h: f32 = if sess.composer_focused && !sess.popup_dismissed {
+        if acp_composer_active_mention(sess.composer_text).is_some() {
+            38.0
+        } else if acp_composer_active_slash(sess.composer_text) is .Some(sq) {
+            let n = acp_slash_candidates(sess, sq).len()
+            if n > 0u64 { 12.0 + n.to_f32() * 24.0 } else { 0.0 }
+        } else {
+            0.0
+        }
     } else {
         0.0
     }
@@ -487,71 +591,51 @@ pub fn acp_estimate_stream_layout(sess: AcpSession, pane_w: f32, pane_h: f32, ch
 
     let view_h = if pane_h > fixed_h + 60.0 { pane_h - fixed_h } else { 60.0 }
 
-    // Content height (generous padding so newest message is never clipped at bottom!)
-    let content_h: f32 = 34.0
+    // Content height
+    let content_h: f32 = 24.0
     for idx in 0u64..sess.items.len() {
         if idx > 0u64 { content_h += 10.0 }
-        match sess.items[idx].clone() {
-            .UserMsg { text, refs } => {
-                let rh: f32 = if refs.is_empty() { 0.0 } else { 26.0 }
-                let l = acp_est_wrapped_lines(text, inner_w - 22.0, cw_prose)
-                content_h += 18.0 + rh + l.to_f32() * lh_prose
-            }
-            .Thought { text, expanded, .. } => {
-                content_h += 24.0
-                if expanded {
-                    let l = acp_est_wrapped_lines(text, inner_w - 20.0, cw_prose)
-                    let clamped = if l > 16u64 { 16u64 } else { l }
-                    content_h += 10.0 + clamped.to_f32() * lh_prose
-                }
-            }
-            .AssistantMsg { text } => {
-                let raw_lines = split_inline_lines(text)
-                let in_code = false
-                for li in 0u64..raw_lines.len() {
-                    let tr = raw_lines[li].trim()
-                    if tr.starts_with("```") {
-                        if !in_code {
-                            in_code = true
-                            content_h += 42.0 // header + borders + padding
-                        } else {
-                            in_code = false
-                        }
-                    } else if in_code {
-                        content_h += lh_code + 2.0
-                    } else if tr.is_empty() {
-                        content_h += 6.0
-                    } else {
-                        let l = acp_est_wrapped_lines(tr, inner_w - 8.0, cw_prose)
-                        content_h += l.to_f32() * (lh_prose + 3.0)
-                    }
-                }
-                content_h += 10.0
-            }
-            .ToolCall { expanded, content_text, diffs, terminal_tail, .. } => {
-                content_h += 34.0
-                if expanded {
-                    if !diffs.is_empty() {
-                        let rows = acp_extract_tool_diff_preview(diffs.view_of())
-                        content_h += 18.0 + rows.len().to_f32() * (lh_code + 4.0)
-                    } else if !terminal_tail.is_empty() {
-                        let tl = split_inline_lines(terminal_tail)
-                        let shown = if tl.len() > 8u64 { 8u64 } else { tl.len() }
-                        content_h += 18.0 + shown.to_f32() * (lh_code + 2.0)
-                    } else if !content_text.is_empty() {
-                        let cl = split_inline_lines(content_text)
-                        let shown = if cl.len() > 6u64 { 6u64 } else { cl.len() }
-                        content_h += 18.0 + shown.to_f32() * (lh_code + 2.0)
-                    }
-                }
-            }
-            .SystemNote { text, .. } => {
-                let l = acp_est_wrapped_lines(text, inner_w, cw_prose)
-                content_h += l.to_f32() * lh_prose + 4.0
-            }
-        }
+        content_h += acp_item_est_height(sess.items[idx].clone(), inner_w, lh_prose, lh_code, cw_prose)
     }
     (content_h, view_h)
+}
+
+pub fn acp_ensure_selected_visible(mut ed: Editor, split_idx: u64, si: u64) {
+    if split_idx >= ed.splits.len() || si >= ed.acp_sessions.len() { return }
+    let pane_w = ed.splits[split_idx].last_pane_w
+    let pane_h = ed.splits[split_idx].preview_view_h
+    let chrome_pt = ed.config.chrome_font_size.to_f32()
+    acp_sync_session_metrics(mut ed.acp_sessions[si], pane_w, pane_h, chrome_pt)
+    let sess = ed.acp_sessions[si].clone()
+    if sess.items.is_empty() { return }
+    let sel = if sess.selected_item < sess.items.len() { sess.selected_item } else { sess.items.len() - 1u64 }
+    let lh_prose = (chrome_pt - 0.5) * 1.40
+    let lh_code = (chrome_pt - 1.5) * 1.42
+    let cw_prose = (chrome_pt - 0.5) * 0.52
+    let inner_w = if pane_w > 40.0 { pane_w - 28.0 } else { 120.0 }
+    let y: f32 = 12.0
+    let item_h: f32 = 34.0
+    for idx in 0u64..sess.items.len() {
+        if idx > 0u64 { y += 10.0 }
+        let h = acp_item_est_height(sess.items[idx].clone(), inner_w, lh_prose, lh_code, cw_prose)
+        if idx == sel {
+            item_h = h
+            break
+        }
+        y += h
+    }
+    let view_h = sess.stream_view_h
+    let max_y = acp_max_scroll_y(sess)
+    let cur = sess.scroll_y
+    let next = if y < cur {
+        y
+    } else if y + item_h + 16.0 > cur + view_h {
+        y + item_h + 16.0 - view_h
+    } else {
+        cur
+    }
+    let clamped = if next < 0.0 { 0.0 } else if next > max_y { max_y } else { next }
+    ed.acp_sessions[si].scroll_y = clamped
 }
 
 pub fn acp_max_scroll_y(sess: AcpSession) -> f32 {
@@ -703,7 +787,8 @@ priv fn draw_styled_prose_line(
         }
         return
     }
-    v.row(key, ui.Box { h: .Hug, align: .Center, gap: 0.0 }) { mut v =>
+    let row_clip_st = v.style(ui.Style { clip_children: true })
+    v.row(key, ui.Box { h: .Hug, align: .Center, gap: 0.0, style: row_clip_st }) { mut v =>
         for si in 0u64..segs.len() {
             match segs[si].kind {
                 .Plain => { v.text("p_${si}", segs[si].text, plain_st) }
@@ -771,7 +856,11 @@ priv fn draw_highlighted_code_block(
                 let clipped = disp_l != raw_l
                 if li < hl_all.len() && !hl_all[li].is_empty() {
                     let spans = hl_all[li].clone()
-                    let vis_bytes = if clipped && disp_l.len() > 3u64 { disp_l.len() - 3u64 } else { disp_l.len() }
+                    let vis_bytes = if clipped {
+                        if disp_l.len() > 3u64 { disp_l.len() - 3u64 } else { 0u64 }
+                    } else {
+                        raw_l.len()
+                    }
                     let rlen = if vis_bytes <= raw_l.len() { vis_bytes } else { raw_l.len() }
                     v.row("cbl_${li}", ui.Box { h: .Hug, align: .Center, gap: 0.0 }) { mut v =>
                         let cur_b = 0u64
@@ -924,13 +1013,19 @@ pub fn draw_agent_split(
 
     v.col_ix(split_idx, ui.Box { w: .Fixed { pt: pane_w }, h: .Fill, style: pane_st }) { mut v =>
         // 1. Header (38pt matching Settings pane, crisp SVG + / × icons, proper · separator)
+        let hdr_font = ui.Font.sized(pt - 0.5, FACE_CHROME_MED)
+        let show_hdr_status = pane_w >= 250.0
+        let status_w = if show_hdr_status { v.measure_text(status_text, small_code_font) + 22.0 } else { 0.0 }
+        let title_budget = if pane_w > status_w + 92.0 { pane_w - status_w - 92.0 } else { 54.0 }
         v.row("ag_head", ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0, style: head_st }) { mut v =>
             v.row("ag_hl", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 7.0, style: clip_st }) { mut v =>
                 v.rect("ag_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
                 let aid = if !sess.agent_id.is_empty() { sess.agent_id.clone() } else { "acp" }
-                v.text("ag_nm", "ACP · ${aid}", hdr_fg_st)
-                v.text("ag_mid", "·", faint_code)
-                v.text("ag_st", status_text, status_st)
+                v.text("ag_nm", fit_text_ellipsis_view(mut v, "ACP · ${aid}", hdr_font, title_budget), hdr_fg_st)
+                if show_hdr_status {
+                    v.text("ag_mid", "·", faint_code)
+                    v.text("ag_st", status_text, status_st)
+                }
             }
             v.row("ag_hr", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 4.0 }) { mut v =>
                 v.row("ag_new", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: icon_btn }) { mut v =>
@@ -1107,7 +1202,12 @@ pub fn draw_agent_split(
                                         } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
                                             let btext = ""
                                             btext.push(trimmed[2u64..trimmed.len()])
-                                            let wrapped = wrap_text_width_view(mut v, btext, prose_font, inner_w - 16.0)
+                                            let b_budget = if btext.contains("`") {
+                                                if inner_w > 56.0 { inner_w - 48.0 } else { inner_w - 16.0 }
+                                            } else {
+                                                inner_w - 16.0
+                                            }
+                                            let wrapped = wrap_text_width_view(mut v, btext, prose_font, b_budget)
                                             for wi in 0u64..wrapped.len() {
                                                 v.row("ab_${li}_${wi}", ui.Box { h: .Hug, align: .Center, gap: 7.0, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                                                     if wi == 0u64 {
@@ -1338,7 +1438,7 @@ pub fn draw_agent_split(
                     + v.measure_text("A Always", btn_lbl_font)
                     + v.measure_text("r Reject", btn_lbl_font)
                     + v.measure_text("R Reject always", btn_lbl_font)
-                    + 96.0
+                    + 116.0
                 if inner_w >= one_row_need {
                     v.row("perm_acts", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
                         draw_perm_button("pa_0", "a", "Allow once", session_id, 0u8, chip_prim, acc_code, chip_lbl_fg, mut v)
@@ -1393,6 +1493,11 @@ pub fn draw_agent_split(
                         }
                     }
                 }
+                let ed_btn_font = ui.Font.sized(pt - 1.5, FACE_CHROME)
+                let ed_acts_need = v.measure_text("K Keep all", ed_btn_font)
+                    + v.measure_text("X Revert all", ed_btn_font)
+                    + v.measure_text("]c Next hunk", ed_btn_font)
+                    + 84.0
                 v.row("ed_acts", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
                     v.row("ea_k", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0, style: chip_prim }) { mut v =>
                         v.on_click(Msg.AgentKeepAllEdits { session_id })
@@ -1404,7 +1509,7 @@ pub fn draw_agent_split(
                         v.text("eaxk", "X", muted_code)
                         v.text("eaxl", "Revert all", chip_lbl_dng)
                     }
-                    if pane_w >= 310.0 {
+                    if inner_w >= ed_acts_need {
                         v.row("ea_j", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0, style: chip_norm }) { mut v =>
                             v.on_click(Msg.AgentJumpNextHunk)
                             v.text("eajk", "]c", muted_code)
@@ -1453,7 +1558,7 @@ pub fn draw_agent_split(
         v.rect("cp_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
         v.col("cp_wrap", ui.Box { h: .Hug, gap: 7.0, style: comp_wrap_st }) { mut v =>
             // @file or /slash completion popup cleanly bounded inside split
-            if comp_focused {
+            if comp_focused && !sess.popup_dismissed {
                 if acp_composer_active_mention(sess.composer_text) is .Some((_, mq)) {
                     let cands = acp_mention_candidates(ed, mq)
                     if !cands.is_empty() {
@@ -1522,9 +1627,10 @@ pub fn draw_agent_split(
                         v.text("cp_ph", ph_disp, faint_prose)
                     }
                 } else {
-                    let lines = wrap_text_width_view(mut v, sess.composer_text, code_font, comp_text_w)
+                    let lines = wrap_text_width_view(mut v, sess.composer_text, code_font, comp_text_w - 6.0)
                     let total_l = lines.len()
                     let start_l = if total_l > 6u64 { total_l - 6u64 } else { 0u64 }
+                    let blank_lh = if code_pt > 8.0 { code_pt * 1.25 } else { 14.0 }
                     v.col("cp_lines", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
                         for li in start_l..total_l {
                             if comp_focused && li + 1u64 == total_l {
@@ -1534,6 +1640,8 @@ pub fn draw_agent_split(
                                     }
                                     draw_text_caret(t, code_pt, "cp_caret", mut v)
                                 }
+                            } else if lines[li].is_empty() {
+                                v.rect("cp_l_${li}", ui.Box { h: .Fixed { pt: blank_lh } })
                             } else {
                                 v.text("cp_l_${li}", lines[li], fg_code)
                             }
@@ -1568,7 +1676,8 @@ pub fn draw_agent_split(
                             shown += 1u64
                         }
                         if shown == 0u64 {
-                            v.text("cp_pm", "Perms · ${acp_permission_mode_label(ed.config.acp_permission_mode)}", faint_code)
+                            let pm_lbl = fit_text_ellipsis_view(mut v, "Perms · ${acp_permission_mode_label(ed.config.acp_permission_mode)}", small_code_font, left_budget)
+                            v.text("cp_pm", pm_lbl, faint_code)
                         }
                     }
                     v.row("cp_r", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>

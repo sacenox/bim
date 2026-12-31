@@ -101,6 +101,8 @@ priv struct CliOpts {
     pub start_line: Option<u64> = .None,
     pub theme_override: Option<ThemeId> = .None,
     pub ui_demo: str = "",
+    pub width_override: Option<f32> = .None,
+    pub height_override: Option<f32> = .None,
 }
 
 priv fn parse_cli_targets() -> CliOpts needs { std.sys.Env, std.sys.Fs } {
@@ -109,7 +111,27 @@ priv fn parse_cli_targets() -> CliOpts needs { std.sys.Env, std.sys.Fs } {
     let i = 0u64
     while i < args.len() {
         let a = args[i].clone()
-        if a == "--headless-render" || a == "--frames" || a == "--width" || a == "--height" {
+        if a == "--headless-render" || a == "--frames" {
+            i += 2u64
+            continue
+        }
+        if a == "--width" && i + 1u64 < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            if parsed is .Some(w) {
+                if w >= 640u64 && w <= 4096u64 {
+                    opts.width_override = .Some(w.to_f32())
+                }
+            }
+            i += 2u64
+            continue
+        }
+        if a == "--height" && i + 1u64 < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            if parsed is .Some(h) {
+                if h >= 420u64 && h <= 2400u64 {
+                    opts.height_override = .Some(h.to_f32())
+                }
+            }
             i += 2u64
             continue
         }
@@ -453,8 +475,8 @@ pub fn main() -> u8 {
             cfg.theme = th_ov
         }
         let init_theme = if theme_for_config(cfg.theme, cfg.accent).is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
-        let init_w: f32 = 1280.0
-        let init_h: f32 = 800.0
+        let init_w: f32 = cli.width_override.unwrap_or(1280.0)
+        let init_h: f32 = cli.height_override.unwrap_or(800.0)
         let sh = ui.Window.open(init_w, init_h, "bim", init_theme, .Standard)
         if !sh.is_open() { return 2u8 }
         let _ = sh.set_min_size(640.0, 420.0)
@@ -782,7 +804,16 @@ pub fn main() -> u8 {
                             }
                             .Commit { text, .. } => {
                                 if !text.is_empty() {
-                                    if app.ed.focus == Focus.Editor && (app.ed.mode == Mode.Insert || editor_active_agent_session_id(app.ed).is_some() || editor_active_is_settings(app.ed)) {
+                                    let in_settings_text = editor_active_is_settings(app.ed)
+                                        && (app.ed.config_mode is ConfigMode.PickFont { .. } || app.ed.config_mode is ConfigMode.EditAcpField { .. })
+                                    let in_agent_composer = match editor_active_agent_session_id(app.ed) {
+                                        .Some(sid) => match editor_find_acp_session_idx(app.ed, sid) {
+                                            .Some(si) => app.ed.acp_sessions[si].composer_focused
+                                            .None => false
+                                        }
+                                        .None => false
+                                    }
+                                    if app.ed.focus == Focus.Editor && (app.ed.mode == Mode.Insert || in_agent_composer || in_settings_text) {
                                         handle_key(mut app.ed, ui.KeyIn.Space, ui.Mods {}, .Some(text.clone()))
                                         dirty = true
                                     } else if app.ed.focus == Focus.InlinePrompt && !app.ed.inline_prompt.running {

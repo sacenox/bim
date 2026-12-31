@@ -128,6 +128,29 @@ pub fn fit_text_ellipsis_view(mut v: ui.View<Msg>, s: str, font: ui.Font, max_w:
     out
 }
 
+pub fn fit_text_tail_ellipsis_view(mut v: ui.View<Msg>, s: str, font: ui.Font, max_w: f32) -> str {
+    if s.is_empty() || max_w <= 6.0 { return "" }
+    let full_w = v.measure_text(s, font)
+    if full_w <= max_w { return s.clone() }
+    let ell = "…"
+    let ell_w = v.measure_text(ell, font)
+    if max_w <= ell_w + 2.0 { return ell }
+    let target = max_w - ell_w
+    let n = char_count(s)
+    if n <= 1u64 { return s.clone() }
+    let est = ((n.to_f32() * target) / full_w).to_u64()
+    let keep = if est >= n { n - 1u64 } else if est < 1u64 { 1u64 } else { est }
+    while keep > 1u64 && v.measure_text(slice_chars(s, n - keep, n), font) > target {
+        keep -= 1u64
+    }
+    while keep + 1u64 < n && v.measure_text(slice_chars(s, n - (keep + 1u64), n), font) <= target {
+        keep += 1u64
+    }
+    let out = "…"
+    out.push(slice_chars(s, n - keep, n))
+    out
+}
+
 pub fn wrap_text_width_view(mut v: ui.View<Msg>, text: str, font: ui.Font, max_w: f32) -> Vec<str> {
     let out: Vec<str> = []
     let limit_w = if max_w < 48.0 { 48.0 } else { max_w }
@@ -182,7 +205,11 @@ pub fn wrap_text_width_view(mut v: ui.View<Msg>, text: str, font: ui.Font, max_w
                 }
             }
             out.push(slice_chars(cur, 0u64, break_at))
-            let next_start = if break_at < n && char_at(cur, break_at) == .Some(' ') { break_at + 1u64 } else { break_at }
+            let next_start = if break_at < n && char_at(cur, break_at) == .Some(' ') && break_at + 1u64 < n {
+                break_at + 1u64
+            } else {
+                break_at
+            }
             cur = slice_chars(cur, next_start, n)
         }
     }
@@ -197,16 +224,47 @@ pub fn draw_text_caret(t: Theme, pt: f32, key: str, mut v: ui.View<Msg>) {
 
 pub fn settings_estimate_content_h(ed: Editor, pane_w: f32) -> f32 {
     let col_w = if pane_w > 688.0 { 640.0 } else if pane_w > 88.0 { pane_w - 48.0 } else { 40.0 }
+    let pt = ed.config.chrome_font_size.to_f32()
+    let font_extra = if pt > 14.0 { (pt - 14.0) * 2.6 } else { 0.0 }
     if ed.config_tab == ConfigTab.Acp {
-        let base: f32 = 590.0
-        let extra_chips: f32 = if ed.config.acp_agents.len() > 2u64 && col_w < 500.0 { 38.0 } else { 0.0 }
-        base + extra_chips
+        if ed.config.acp_agents.is_empty() {
+            return 220.0 + font_extra * 2.0
+        }
+        let max_per_row: u64 = if col_w > 460.0 { 3u64 } else { 2u64 }
+        let show_ag = if ed.config.acp_agents.len() > 6u64 { 6u64 } else { ed.config.acp_agents.len() }
+        // +1 accounts for the Add button alongside chips
+        let chip_rows = (show_ag + max_per_row) / max_per_row
+        let extra_chips: f32 = if chip_rows > 1u64 { (chip_rows - 1u64).to_f32() * 36.0 } else { 0.0 }
+        let probe_lines: u64 = match editor_acp_selected_idx(ed) {
+            .Some(idx) => {
+                let probe = editor_acp_probe_state(ed, ed.config.acp_agents[idx].id)
+                let msg = match probe {
+                    .Idle => "Press t to test the ACP handshake and inspect agent capabilities."
+                    .Testing => "Testing agent..."
+                    .Ok { summary } => summary
+                    .Err { message } => message
+                }
+                let avail_w = if col_w > 48.0 { col_w - 48.0 } else { 120.0 }
+                let cw = (pt - 1.5) * 0.62
+                let cols = if avail_w > cw * 8.0 { (avail_w / cw).to_u64() } else { 14u64 }
+                let raw = split_inline_lines(msg)
+                let tot = 0u64
+                for i in 0u64..raw.len() {
+                    let c = char_count(raw[i])
+                    tot += if c == 0u64 { 1u64 } else { (c + cols - 1u64) / cols }
+                }
+                if tot < 1u64 { 1u64 } else { tot }
+            }
+            .None => 1u64
+        }
+        let lh_probe = (pt - 1.5) * 1.55 + 3.0
+        580.0 + extra_chips + probe_lines.to_f32() * lh_probe + font_extra * 3.0
     } else if ed.config_mode is ConfigMode.PickFont { .. } {
-        440.0
+        460.0 + font_extra * 2.0
     } else {
-        let has_acc: f32 = if theme_has_accent_presets(ed.config.theme) { 82.0 } else { 0.0 }
-        let narrow_th: f32 = if col_w < 520.0 { 40.0 } else { 0.0 }
-        560.0 + has_acc + narrow_th
+        let has_acc: f32 = if theme_has_accent_presets(ed.config.theme) { 94.0 + font_extra } else { 0.0 }
+        let narrow_th: f32 = if col_w < 520.0 { 44.0 } else { 0.0 }
+        636.0 + has_acc + narrow_th + font_extra * 6.0
     }
 }
 
@@ -230,7 +288,9 @@ pub fn update_split_geometry(mut ed: Editor, m: Metrics) {
             clamp_preview_scroll(mut ed.splits[i])
         } else if ed.splits[i].content == SplitContent.Settings {
             ed.splits[i].settings_content_h = settings_estimate_content_h(ed, sw)
-            clamp_settings_scroll(mut ed.splits[i])
+            if !(ed.config_mode is ConfigMode.PickFont { .. }) {
+                clamp_settings_scroll(mut ed.splits[i])
+            }
         } else if ed.splits[i].content is SplitContent.Agent { session_id } {
             if editor_find_acp_session_idx(ed, session_id) is .Some(si) {
                 acp_sync_session_metrics(mut ed.acp_sessions[si], sw, full_body_h, ed.config.chrome_font_size.to_f32())
@@ -1188,7 +1248,7 @@ pub fn compute_inline_prompt_rect(
     pane_w: f32,
     pane_h: f32,
     body_lines: u64,
-    has_err: bool,
+    err_lines: u64,
 ) -> OverlayRect {
     let ip = ed.inline_prompt.clone()
     let num_cols = num_gutter_cols_for(buffer_line_count(ed.buffers[bi]))
@@ -1198,7 +1258,7 @@ pub fn compute_inline_prompt_rect(
     let w = if max_avail > 520.0 { 520.0 } else if max_avail > 180.0 { max_avail } else { if pane_w > 24.0 { pane_w - 24.0 } else { pane_w } }
     let vis_l = if body_lines < 1u64 { 1u64 } else if body_lines > 5u64 { 5u64 } else { body_lines }
     let lh_in = (ed.config.chrome_font_size.to_f32() - 1.0) * 1.45
-    let err_h: f32 = if has_err { 20.0 } else { 0.0 }
+    let err_h: f32 = if err_lines > 0u64 { err_lines.to_f32() * ((ed.config.chrome_font_size.to_f32() - 2.0) * 1.45 + 2.0) + 4.0 } else { 0.0 }
     let h = 28.0 + 1.0 + 18.0 + vis_l.to_f32() * lh_in + err_h + 1.0 + 28.0
 
     let after_vi = match find_anchor_row_for_line(vrows, ip.end_line) {
@@ -1242,8 +1302,8 @@ pub fn point_in_inline_hunk_bar(ed: Editor, m: Metrics, split_idx: u64, bi: u64,
     ) {
         .Some(wc) => compute_inline_hunk_rect(ed, m, ed.wrap_cache[wc].rows.view_of(), bi, hunk, sw, body_h)
         .None => {
-            let empty_v: Vec<VisualRow> = []
-            compute_inline_hunk_rect(ed, m, empty_v.view_of(), bi, hunk, sw, body_h)
+            let vrows = build_viewport_rows_cached(ed.buffers[bi], ed.splits[split_idx].scroll, vis_rows, avail_cols, ed.config.soft_wrap)
+            compute_inline_hunk_rect(ed, m, vrows.view_of(), bi, hunk, sw, body_h)
         }
     }
     overlay_rect_contains(rect, local_x, y)
@@ -1262,14 +1322,24 @@ priv fn draw_inline_prompt_card(
     let ip = ed.inline_prompt.clone()
     let pt = ed.config.chrome_font_size.to_f32()
     let input_font = ui.Font.sized(pt - 1.0, FACE_CODE)
+    let err_font = ui.Font.sized(pt - 2.0, FACE_CHROME)
+    let muted_font = ui.Font.sized(pt - 2.0, FACE_CODE)
+    let faint_font = ui.Font.sized(pt - 2.0, FACE_CHROME)
+    let scope_font = ui.Font.sized(pt - 1.5, FACE_CHROME_MED)
 
-    let pre_rect = compute_inline_prompt_rect(ed, m, vrows, bi, pane_w, pane_h, 1u64, !ip.error_msg.is_empty())
+    let pre_rect = compute_inline_prompt_rect(ed, m, vrows, bi, pane_w, pane_h, 1u64, if !ip.error_msg.is_empty() { 1u64 } else { 0u64 })
+    let body_max_w = if pre_rect.w > 34.0 { pre_rect.w - 34.0 } else { 80.0 }
     let wrapped_lines: Vec<str> = if ip.running || ip.input.is_empty() {
         [""]
     } else {
-        wrap_text_width_view(mut v, ip.input, input_font, pre_rect.w - 28.0)
+        wrap_text_width_view(mut v, ip.input, input_font, body_max_w)
     }
-    let rect = compute_inline_prompt_rect(ed, m, vrows, bi, pane_w, pane_h, wrapped_lines.len(), !ip.error_msg.is_empty())
+    let err_lines: Vec<str> = if ip.error_msg.is_empty() {
+        []
+    } else {
+        wrap_text_width_view(mut v, ip.error_msg, err_font, body_max_w + 6.0)
+    }
+    let rect = compute_inline_prompt_rect(ed, m, vrows, bi, pane_w, pane_h, wrapped_lines.len(), err_lines.len())
 
     let card_st = v.style(ui.Style {
         bg: .Some(t.surface),
@@ -1318,19 +1388,21 @@ priv fn draw_inline_prompt_card(
     }) { mut v =>
         v.col("inline_prompt_card", ui.Box { w: .Fixed { pt: rect.w }, h: .Hug, style: card_st }) { mut v =>
             v.on_click(Msg.Noop)
-            v.row("ip_head", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween, style: head_st }) { mut v =>
+            v.row("ip_head", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0, style: head_st }) { mut v =>
+                let range_lbl = if ip.start_line == ip.end_line {
+                    "Inline edit · L${ip.start_line + 1u64}"
+                } else {
+                    "Inline edit · L${ip.start_line + 1u64}–L${ip.end_line + 1u64}"
+                }
+                let scope_w = v.measure_text(range_lbl, scope_font) + (if ip.running { 14.0 } else { 0.0 })
+                let ag_max_w = if rect.w > scope_w + 38.0 { rect.w - scope_w - 38.0 } else { 44.0 }
                 v.row("ip_hl", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 7.0 }) { mut v =>
                     if ip.running {
                         v.rect("ip_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
                     }
-                    let range_lbl = if ip.start_line == ip.end_line {
-                        "Inline edit · L${ip.start_line + 1u64}"
-                    } else {
-                        "Inline edit · L${ip.start_line + 1u64}–L${ip.end_line + 1u64}"
-                    }
                     v.text("ip_scope", range_lbl, scope_st)
                 }
-                v.text("ip_ag", ip.agent_label, if ip.running { act_st } else { muted_st })
+                v.text("ip_ag", fit_text_ellipsis_view(mut v, ip.agent_label, muted_font, ag_max_w), if ip.running { act_st } else { muted_st })
             }
             v.rect("ip_s1", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
             v.col("ip_body", ui.Box { h: .Hug, gap: 3.0, style: body_st }) { mut v =>
@@ -1345,11 +1417,12 @@ priv fn draw_inline_prompt_card(
                 } else if ip.input.is_empty() {
                     v.row("ip_ph_row", ui.Box { h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
                         draw_text_caret(t, pt - 1.0, "ip_caret", mut v)
-                        v.text("ip_ph", "Describe edit for selected lines…", faint_st)
+                        v.text("ip_ph", fit_text_ellipsis_view(mut v, "Describe edit for selected lines…", faint_font, body_max_w), faint_st)
                     }
                 } else {
                     let total_l = wrapped_lines.len()
                     let start_l = if total_l > 5u64 { total_l - 5u64 } else { 0u64 }
+                    let blank_lh = if pt > 9.0 { (pt - 1.0) * 1.25 } else { 14.0 }
                     for li in start_l..total_l {
                         if li + 1u64 == total_l {
                             v.row("ip_l_${li}", ui.Box { h: .Hug, align: .Center, gap: 1.0 }) { mut v =>
@@ -1358,18 +1431,27 @@ priv fn draw_inline_prompt_card(
                                 }
                                 draw_text_caret(t, pt - 1.0, "ip_caret", mut v)
                             }
+                        } else if wrapped_lines[li].is_empty() {
+                            v.rect("ip_l_${li}", ui.Box { h: .Fixed { pt: blank_lh } })
                         } else {
                             v.text("ip_l_${li}", wrapped_lines[li], input_st)
                         }
                     }
                 }
-                if !ip.error_msg.is_empty() {
-                    v.text("ip_err", ip.error_msg, err_st)
+                for ei in 0u64..err_lines.len() {
+                    v.text("ip_err_${ei}", err_lines[ei], err_st)
                 }
             }
             v.rect("ip_s2", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
-            v.row("ip_foot", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween, style: foot_st }) { mut v =>
-                v.text("ip_hint", if ip.running { "Esc cancel" } else { "Shift+Enter run · Esc cancel" }, faint_st)
+            let foot_clip_st = v.style(ui.Style { clip_children: true })
+            let btns_reserve: f32 = if ip.running { 68.0 } else { 116.0 }
+            let hint_max_w = if rect.w > btns_reserve + 30.0 { rect.w - btns_reserve - 30.0 } else { 40.0 }
+            let raw_hint = if ip.running { "Esc cancel" } else { "Shift+Enter run · Esc cancel" }
+            let hint_disp = fit_text_ellipsis_view(mut v, raw_hint, faint_font, hint_max_w)
+            v.row("ip_foot", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0, style: foot_st }) { mut v =>
+                v.row("ip_hlw", ui.Box { w: .Fill, h: .Fill, align: .Center, style: foot_clip_st }) { mut v =>
+                    v.text("ip_hint", hint_disp, faint_st)
+                }
                 v.row("ip_btns", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                     v.row("ip_can", ui.Box { w: .Hug, h: .Hug, align: .Center, style: foot_btn }) { mut v =>
                         v.on_click(Msg.AiInlineCancel)
@@ -1488,11 +1570,18 @@ priv fn draw_inline_hunk_review_overlay(
                 pad: ui.Insets.xy(10.0, 0.0),
                 gap: 8.0,
             }) { mut v =>
-                v.row("ai_h_l", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 7.0, style: clip_st }) { mut v =>
+                v.row("ai_h_l", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0, style: clip_st }) { mut v =>
                     v.rect("ai_hd", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
-                    v.text("ai_hn", "Hunk ${hi + 1u64}/${rev.hunks.len()}", meta_st)
-                    v.text("ai_ha", "+${hunk.added_count}", add_st)
-                    v.text("ai_hr", "-${hunk.deleted_count}", del_cnt_st)
+                    let hunk_lbl = if rect.w >= 340.0 {
+                        "Hunk ${hi + 1u64}/${rev.hunks.len()}"
+                    } else {
+                        "${hi + 1u64}/${rev.hunks.len()}"
+                    }
+                    v.text("ai_hn", hunk_lbl, meta_st)
+                    if rect.w >= 335.0 {
+                        v.text("ai_ha", "+${hunk.added_count}", add_st)
+                        v.text("ai_hr", "-${hunk.deleted_count}", del_cnt_st)
+                    }
                     if !rev.agent_label.is_empty() && rect.w > 390.0 {
                         v.text("ai_hag", "· ${rev.agent_label}", meta_st)
                     }
@@ -2285,10 +2374,12 @@ priv fn draw_theme_option(ed: Editor, tid: ThemeId, pt: f32, mut v: ui.View<Msg>
 
 priv fn draw_config_font_row(
     ed: Editor,
+    is_active: bool,
     row: ConfigRow,
     target: FontTarget,
     label: str,
     pt: f32,
+    col_w: f32,
     row_sel: ui.StyleId,
     row_norm: ui.StyleId,
     lbl_st: ui.StyleId,
@@ -2315,7 +2406,7 @@ priv fn draw_config_font_row(
     let pick_btn = v.style(ui.Style {
         bg: .Some(t.bg),
         hover_bg: .Some(t.selection),
-        border: .Some(if ed.config_row == row { t.accent } else { t.line }),
+        border: .Some(if is_active && ed.config_row == row { t.accent } else { t.line }),
         border_w: 1.0,
         radius: r,
         pad: ui.Insets.xy(10.0, 5.0),
@@ -2328,21 +2419,25 @@ priv fn draw_config_font_row(
         radius: r,
         pad: ui.Insets.xy(8.0, 5.0),
     })
+    let fam_font = ui.Font.sized(pt - 1.0, FACE_CODE)
     let fam_st = v.style(ui.Style {
         color: .Some(t.fg),
-        font: ui.Font.sized(pt - 1.0, FACE_CODE),
+        font: fam_font,
     })
     let tag_st = v.style(ui.Style {
         color: .Some(t.muted),
         font: ui.Font.sized(pt - 2.0, FACE_CHROME),
     })
     let id_tag = match target { .Code => "code", .Chrome => "chrome" }
+    let reserve: f32 = 160.0 + (if is_custom { 64.0 } else { 52.0 })
+    let fam_max_w = if col_w > reserve + 60.0 { col_w - reserve } else { 80.0 }
+    let fam_disp = fit_text_ellipsis_view(mut v, effective, fam_font, fam_max_w)
 
     v.row("cfg_font_${id_tag}", ui.Box {
         h: .Fixed { pt: 38.0 },
         align: .Center,
         justify: .SpaceBetween,
-        style: if ed.config_row == row { row_sel } else { row_norm },
+        style: if is_active && ed.config_row == row { row_sel } else { row_norm },
     }) { mut v =>
         v.on_click(Msg.ConfigSelect { row })
         v.text("cfl_${id_tag}", label, lbl_st)
@@ -2355,7 +2450,7 @@ priv fn draw_config_font_row(
             }
             v.row("cfp_${id_tag}", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0, style: pick_btn }) { mut v =>
                 v.on_click(Msg.ConfigOpenFontPicker { target })
-                v.text("cfv_${id_tag}", effective, fam_st)
+                v.text("cfv_${id_tag}", fam_disp, fam_st)
                 if !tag_text.is_empty() {
                     v.text("cft_${id_tag}", tag_text, tag_st)
                 }
@@ -2593,9 +2688,10 @@ priv fn draw_config_acp_field_row(
         }) { mut v =>
             v.on_click(Msg.ConfigAcpStartEdit { field })
             if is_editing {
+                let edit_disp = fit_text_tail_ellipsis_view(mut v, ed.acp_cfg_edit_buf, val_font, in_max_w - 8.0)
                 v.row("acp_ed_${spec.id_tag}", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 1.0 }) { mut v =>
-                    if !ed.acp_cfg_edit_buf.is_empty() {
-                        v.text("acp_inv_${spec.id_tag}", ed.acp_cfg_edit_buf, val_fg)
+                    if !edit_disp.is_empty() {
+                        v.text("acp_inv_${spec.id_tag}", edit_disp, val_fg)
                     }
                     draw_text_caret(t, pt - 1.0, "acp_car_${spec.id_tag}", mut v)
                 }
@@ -2657,65 +2753,20 @@ priv fn draw_config_acp_tab(
         let max_per_row: u64 = if col_w > 460.0 { 3u64 } else { 2u64 }
         let total_ag = ed.config.acp_agents.len()
         let show_ag = if total_ag > 6u64 { 6u64 } else { total_ag }
-        let r0_end = if show_ag < max_per_row { show_ag } else { max_per_row }
-        v.row("acp_chips_0", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
-            for ci in 0u64..r0_end {
-                let ag = ed.config.acp_agents[ci].clone()
-                let is_sel = sel_idx_opt == .Some(ci)
-                let probe_st = editor_acp_probe_state(ed, ag.id)
-                let dot_color = match probe_st {
-                    .Ok { .. } => t.git_add
-                    .Testing => t.git_mod
-                    .Err { .. } => t.danger
-                    .Idle => if !ag.command.trim().is_empty() { t.git_add } else { t.faint }
-                }
-                let chip_st = v.style(ui.Style {
-                    bg: .Some(t.bg),
-                    hover_bg: .Some(t.selection),
-                    border: .Some(if is_sel { t.accent } else { t.line }),
-                    border_w: 1.0,
-                    radius: r,
-                    pad: ui.Insets.xy(10.0, 5.0),
-                })
-                let chip_fg = v.style(ui.Style {
-                    color: .Some(if is_sel { t.fg } else { t.muted }),
-                    font: ui.Font.sized(pt - 1.0, if is_sel { FACE_CHROME_MED } else { FACE_CHROME }),
-                })
-                let dot_st = v.style(ui.Style { bg: .Some(dot_color), radius: 3.0 })
-                v.row_ix(ci, ui.Box {
-                    w: .Hug,
-                    h: .Fixed { pt: 30.0 },
-                    align: .Center,
-                    gap: 6.0,
-                    style: chip_st,
-                }) { mut v =>
-                    v.on_click(Msg.ConfigAcpSelectProfile { idx: ci })
-                    v.rect("acp_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
-                    v.text("acp_cn", ag.name, chip_fg)
-                    if !ag.command.trim().is_empty() {
-                        v.text("acp_cc", acp_agent_command_preview(ag), chip_cmd_st)
-                    }
-                }
-            }
-            if show_ag <= r0_end {
-                v.row("acp_add_btn", ui.Box {
-                    w: .Hug,
-                    h: .Fixed { pt: 30.0 },
-                    align: .Center,
-                    gap: 5.0,
-                    style: add_chip_st,
-                }) { mut v =>
-                    v.on_click(Msg.ConfigAcpAddProfile)
-                    if !ed.icons.plus.is_none() {
-                        v.image("acp_add_i", ui.Size { w: 12.0, h: 12.0 }, ed.icons.plus)
-                    }
-                    v.text("acp_add_t", "Add", add_txt_st)
-                }
-            }
+        let chip_row_clip = v.style(ui.Style { clip_children: true })
+        let chip_name_max_w = if max_per_row == 3u64 {
+            if col_w > 120.0 { (col_w - 110.0) / 3.0 } else { 80.0 }
+        } else {
+            if col_w > 100.0 { (col_w - 96.0) * 0.5 } else { 80.0 }
         }
-        if show_ag > r0_end {
-            v.row("acp_chips_1", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
-                for ci in r0_end..show_ag {
+        let chip_row_idx = 0u64
+        let ci_start = 0u64
+        while ci_start < show_ag || (ci_start == 0u64 && show_ag == 0u64) {
+            let ci_end = if ci_start + max_per_row < show_ag { ci_start + max_per_row } else { show_ag }
+            let is_last_row = ci_end == show_ag
+            let add_fits_here = is_last_row && (ci_end - ci_start) < max_per_row
+            v.row("acp_chips_${chip_row_idx}", ui.Box { h: .Hug, gap: 6.0, style: chip_row_clip }) { mut v =>
+                for ci in ci_start..ci_end {
                     let ag = ed.config.acp_agents[ci].clone()
                     let is_sel = sel_idx_opt == .Some(ci)
                     let probe_st = editor_acp_probe_state(ed, ag.id)
@@ -2733,11 +2784,14 @@ priv fn draw_config_acp_tab(
                         radius: r,
                         pad: ui.Insets.xy(10.0, 5.0),
                     })
+                    let chip_font = ui.Font.sized(pt - 1.0, if is_sel { FACE_CHROME_MED } else { FACE_CHROME })
                     let chip_fg = v.style(ui.Style {
                         color: .Some(if is_sel { t.fg } else { t.muted }),
-                        font: ui.Font.sized(pt - 1.0, if is_sel { FACE_CHROME_MED } else { FACE_CHROME }),
+                        font: chip_font,
                     })
                     let dot_st = v.style(ui.Style { bg: .Some(dot_color), radius: 3.0 })
+                    let show_cmd = show_ag == 1u64 && !ag.command.trim().is_empty() && col_w >= 340.0
+                    let name_disp = fit_text_ellipsis_view(mut v, ag.name, chip_font, if show_cmd { chip_name_max_w * 1.4 } else { chip_name_max_w })
                     v.row_ix(ci, ui.Box {
                         w: .Hug,
                         h: .Fixed { pt: 30.0 },
@@ -2747,30 +2801,66 @@ priv fn draw_config_acp_tab(
                     }) { mut v =>
                         v.on_click(Msg.ConfigAcpSelectProfile { idx: ci })
                         v.rect("acp_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
-                        v.text("acp_cn", ag.name, chip_fg)
+                        v.text("acp_cn", name_disp, chip_fg)
+                        if show_cmd {
+                            let cmd_prev = fit_text_ellipsis_view(mut v, acp_agent_command_preview(ag), ui.Font.sized(pt - 2.0, FACE_CODE), 130.0)
+                            v.text("acp_cc", cmd_prev, chip_cmd_st)
+                        }
                     }
                 }
-                v.row("acp_add_btn2", ui.Box {
-                    w: .Hug,
-                    h: .Fixed { pt: 30.0 },
-                    align: .Center,
-                    gap: 5.0,
-                    style: add_chip_st,
-                }) { mut v =>
-                    v.on_click(Msg.ConfigAcpAddProfile)
-                    if !ed.icons.plus.is_none() {
-                        v.image("acp_add_i2", ui.Size { w: 12.0, h: 12.0 }, ed.icons.plus)
+                if add_fits_here {
+                    v.row("acp_add_btn", ui.Box {
+                        w: .Hug,
+                        h: .Fixed { pt: 30.0 },
+                        align: .Center,
+                        gap: 5.0,
+                        style: add_chip_st,
+                    }) { mut v =>
+                        v.on_click(Msg.ConfigAcpAddProfile)
+                        if !ed.icons.plus.is_none() {
+                            v.image("acp_add_i", ui.Size { w: 12.0, h: 12.0 }, ed.icons.plus)
+                        }
+                        v.text("acp_add_t", "Add", add_txt_st)
                     }
-                    v.text("acp_add_t2", "Add", add_txt_st)
                 }
             }
+            if is_last_row && !add_fits_here {
+                v.row("acp_chips_add", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                    v.row("acp_add_btn2", ui.Box {
+                        w: .Hug,
+                        h: .Fixed { pt: 30.0 },
+                        align: .Center,
+                        gap: 5.0,
+                        style: add_chip_st,
+                    }) { mut v =>
+                        v.on_click(Msg.ConfigAcpAddProfile)
+                        if !ed.icons.plus.is_none() {
+                            v.image("acp_add_i2", ui.Size { w: 12.0, h: 12.0 }, ed.icons.plus)
+                        }
+                        v.text("acp_add_t2", "Add", add_txt_st)
+                    }
+                }
+            }
+            if is_last_row { break }
+            ci_start = ci_end
+            chip_row_idx += 1u64
         }
     }
 
     match sel_idx_opt {
         .None => {
-            v.row("acp_empty", ui.Box { h: .Fixed { pt: 56.0 }, align: .Center, justify: .Center }) { mut v =>
-                v.text("acp_empty_t", "No ACP agents configured. Press a or click Add to create one.", val_muted_st)
+            let empty_font = ui.Font.sized(pt - 1.0, FACE_CHROME)
+            let empty_st = v.style(ui.Style { color: .Some(t.muted), font: empty_font })
+            let empty_lines = wrap_text_width_view(
+                mut v,
+                "No ACP agents configured. Press a or click Add to create one.",
+                empty_font,
+                if col_w > 24.0 { col_w - 24.0 } else { 120.0 },
+            )
+            v.col("acp_empty", ui.Box { h: .Hug, gap: 3.0, pad: ui.Insets.xy(10.0, 14.0) }) { mut v =>
+                for ei in 0u64..empty_lines.len() {
+                    v.text("acp_empty_${ei}", empty_lines[ei], empty_st)
+                }
             }
         }
         .Some(idx) => {
@@ -2847,9 +2937,11 @@ priv fn draw_config_acp_tab(
                         v.text("acp_inl_l", "Inline edit", lbl_st)
                         v.text("acp_inl_s", "<leader>a", sub_st)
                     }
+                    let inl_max_w = if col_w > 220.0 { col_w - 200.0 } else { 80.0 }
+                    let inl_disp = fit_text_ellipsis_view(mut v, editor_acp_inline_label(ed.config), ui.Font.sized(pt - 1.5, FACE_CODE), inl_max_w)
                     v.row("acp_inl_b", ui.Box { w: .Hug, h: .Hug, align: .Center, style: inl_box }) { mut v =>
                         v.on_click(Msg.ConfigAcpCycleInline { delta: 1 })
-                        v.text("acp_inl_t", editor_acp_inline_label(ed.config), fg_code)
+                        v.text("acp_inl_t", inl_disp, fg_code)
                     }
                 }
 
@@ -2857,10 +2949,12 @@ priv fn draw_config_acp_tab(
                     h: .Fixed { pt: 40.0 },
                     align: .Center,
                     justify: .SpaceBetween,
+                    gap: 8.0,
                     style: if is_active && ed.acp_cfg_row == AcpConfigRow.Permissions { row_sel } else { row_norm },
                 }) { mut v =>
                     v.on_click(Msg.ConfigAcpSelectRow { row: .Permissions })
                     v.text("acp_perm_l", "Permissions", lbl_st)
+                    let compact_perm = col_w < 330.0
                     v.row("acp_perm_seg", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
                         let modes: Vec<AcpPermissionMode> = [.Ask, .AutoRead, .AllowAll]
                         for mi in 0u64..modes.len() {
@@ -2872,15 +2966,24 @@ priv fn draw_config_acp_tab(
                                 border: .Some(if is_act { t.accent } else { t.line }),
                                 border_w: 1.0,
                                 radius: r,
-                                pad: ui.Insets.xy(9.0, 5.0),
+                                pad: ui.Insets.xy(if compact_perm { 7.0 } else { 9.0 }, 5.0),
                             })
                             let seg_fg = v.style(ui.Style {
                                 color: .Some(if is_act { t.fg } else { t.muted }),
                                 font: ui.Font.sized(pt - 1.5, FACE_CHROME),
                             })
+                            let pm_lbl = if compact_perm {
+                                match pm {
+                                    .Ask => "Ask"
+                                    .AutoRead => "Read"
+                                    .AllowAll => "All"
+                                }
+                            } else {
+                                acp_permission_mode_label(pm)
+                            }
                             v.row_ix(mi, ui.Box { w: .Hug, h: .Hug, align: .Center, style: seg_st }) { mut v =>
                                 v.on_click(Msg.ConfigAcpSetPermission { mode: pm })
-                                v.text("acp_pm_t", acp_permission_mode_label(pm), seg_fg)
+                                v.text("acp_pm_t", pm_lbl, seg_fg)
                             }
                         }
                     }
@@ -3033,8 +3136,9 @@ priv fn draw_settings_split(
 
     v.col_ix(split_idx, ui.Box { w: .Fixed { pt: pane_w }, h: .Fill, style: pane_st }) { mut v =>
         // 1. Top Header (38pt, 1px bottom hairline)
-        v.row("cfg_hdr", ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, justify: .SpaceBetween, style: head_st }) { mut v =>
-            v.row("cfg_hdr_l", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 16.0 }) { mut v =>
+        let compact_hdr = pane_w < 380.0
+        v.row("cfg_hdr", ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0, style: head_st }) { mut v =>
+            v.row("cfg_hdr_l", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: if compact_hdr { 10.0 } else { 16.0 } }) { mut v =>
                 v.text("cfg_title", "Settings", title_st)
                 v.row("cfg_tabs", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 4.0 }) { mut v =>
                     let is_gen = ed.config_tab == ConfigTab.General
@@ -3047,7 +3151,7 @@ priv fn draw_settings_split(
                     v.col("cfg_tab_acp", ui.Box { w: .Hug, h: .Fill, justify: .SpaceBetween, style: tab_btn_st }) { mut v =>
                         v.on_click(Msg.ConfigSetTab { tab: .Acp })
                         v.rect("ta_sp", ui.Box { h: .Fixed { pt: 2.0 } })
-                        v.text("cfg_tab_acp_t", "ACP Agents", if !is_gen { tab_act_txt } else { tab_norm_txt })
+                        v.text("cfg_tab_acp_t", if compact_hdr { "ACP" } else { "ACP Agents" }, if !is_gen { tab_act_txt } else { tab_norm_txt })
                         v.rect("ta_ln", ui.Box { h: .Fixed { pt: 2.0 }, style: if !is_gen { acc_bar_st } else { clr_bar_st } })
                     }
                 }
@@ -3067,11 +3171,12 @@ priv fn draw_settings_split(
         v.rect("cfg_sep", ui.Box { h: .Fixed { pt: 1.0 }, style: sep_st })
 
         // 2. Scrollable Body (centered max 640pt readable column)
+        let eff_scroll_y = if ed.config_mode is ConfigMode.PickFont { .. } { 0.0 } else { scroll_y }
         v.list("cfg_scroll", ui.Box { h: .Fill, style: list_st }, ui.ListAt {
             first: 0u64,
             end: 1u64,
             anchor: 0u64,
-            top: 0.0 - scroll_y,
+            top: 0.0 - eff_scroll_y,
             sticky: .None,
             count: 1u64,
         }) { mut v =>
@@ -3176,8 +3281,8 @@ priv fn draw_settings_split(
                             v.row("cfg_ty_h", ui.Box { h: .Hug, pad: ui.Insets.xy(10.0, 2.0) }) { mut v =>
                                 v.text("cfg_ty_t", "Typography", sec_lbl_st)
                             }
-                            draw_config_font_row(ed, .CodeFont, .Code, "Code font", pt, if is_active { row_sel } else { row_norm }, row_norm, lbl_st, mut v)
-                            draw_config_font_row(ed, .ChromeFont, .Chrome, "Chrome font", pt, if is_active { row_sel } else { row_norm }, row_norm, lbl_st, mut v)
+                            draw_config_font_row(ed, is_active, .CodeFont, .Code, "Code font", pt, col_w, row_sel, row_norm, lbl_st, mut v)
+                            draw_config_font_row(ed, is_active, .ChromeFont, .Chrome, "Chrome font", pt, col_w, row_sel, row_norm, lbl_st, mut v)
                             draw_config_size_row(ed, .CodeFontSize, "code", "Code font size", ed.config.code_font_size, if is_active { row_sel } else { row_norm }, row_norm, lbl_st, val_st, step_btn, step_txt, mut v)
                             draw_config_size_row(ed, .ChromeFontSize, "chrome", "Chrome font size", ed.config.chrome_font_size, if is_active { row_sel } else { row_norm }, row_norm, lbl_st, val_st, step_btn, step_txt, mut v)
                         }

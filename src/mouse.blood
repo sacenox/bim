@@ -592,6 +592,8 @@ pub fn mouse_down(mut ed: Editor, m: Metrics, mut ms: MouseState, button: ui.But
             let .Some(bi) = split_buffer_idx(ed, idx) else { return .Handled }
             if button == ui.Button.Left && editor_find_ai_review_idx(ed, ed.buffers[bi].id).is_some() {
                 if point_in_inline_hunk_bar(ed, m, idx, bi, x, y) {
+                    ed.active_split = idx
+                    ed.focus = .Editor
                     return .ForwardToScene
                 }
             }
