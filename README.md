@@ -1,21 +1,27 @@
 <p align="center">
-  <img src="assets/logo.png" alt="Bim" width="320" />
+  <img src="assets/logo.png" alt="Rim" width="480" />
 </p>
 
-# Bim
+# Rim
 
-A native GUI Vim-like editor written in [Blood](https://blood-lang.org/), built for speed, low memory usage, and calm minimal chrome.
+Standalone Vim/Neovim-inspired native GPU code editor written in Rust (`wgpu`, `winit`, `cosmic-text`, and `tree-sitter`), built for fast huge-file editing (4 GiB+), native media and video viewing, and first-class ACP (Agent Client Protocol v1) support.
 
-![Bim screenshot](docs/screenshot.png)
+## Status
+
+`main` is undergoing a clean-room Rust rewrite. The prior Blood prototype is archived on branch [`archive/blood-bim`](https://github.com/sacenox/rim/tree/archive/blood-bim) and tag [`blood-final`](https://github.com/sacenox/rim/tree/blood-final).
 
 ## Features
 
-- **Modal editing**: Normal, Insert, Visual, Visual-Line, Command, and Search modes with undo/redo, counts, motions, text operators, vertical splits, mouse selection, and system clipboard support.
-- **File tree sidebar**: Nvimtree-style workspace tree showing dotfiles, optional `.gitignore` filtering, live git status dots, and inline file create/rename/delete prompts.
-- **Image viewer**: Opens PNG, JPEG, WebP, animated GIF, BMP, and SVG files directly inside editor splits with zoom controls.
-- **Fuzzy picker**: Instant file finder, live grep across the workspace, grep for the word under cursor, and open buffer switching.
-- **Readable defaults**: Word-boundary soft wrap with visual-line `j`/`k` motion, relative + absolute line numbers, 2-space soft tabs, smart-case literal search, syntax highlighting, git gutter signs, live disk auto-reload, and no swap/backup files.
-- **Themes & fonts**: Defaults to the `Blood` theme paired with bundled `OpenMono Kinky` fonts, with a Settings overlay (`:config` or the statusbar gear icon) to switch between `Blood`, `Jellybeans`, `Slate`, `Paper`, and `Bone`, adjust font size, and change the leader key (`~/.config/bim/config.toml`).
+- Modal Vim editing (Normal, Insert, Visual, Visual-Line, Command, Search) backed by a disk-streamed chunked text engine (no `mmap`) for 4 GiB+ files, with word-boundary soft wrap, hybrid relative/absolute line numbers, smart-case search, git gutter signs, and atomic saves with no swap or backup files.
+- Workspace tabs, flat side-by-side vertical splits, an Nvimtree-style file sidebar, a `nucleo`-powered fuzzy picker (files, live grep, open buffers), and directory commands (`:cd`, `:tcd`, `:lcd`, `:pwd`, `:Ex`) with cmdline path completion.
+- Incremental `tree-sitter` syntax highlighting and a live GitHub-Flavored Markdown preview split (`<leader>P`) with tables, fenced code blocks, and local inline images.
+- Native still and animated image viewing (PNG, JPEG, WebP, GIF, BMP, SVG) and hardware-accelerated GPU video playback (FFmpeg decode with planar YUV `wgpu` rendering and audio sync) inside regular editor splits.
+- Two-speed ACP v1 integration: fast inline AI completions and anchored visual edits with per-hunk review (`<leader>a`), plus a full right-side Agent split (`<leader>A` / `:agent`) with buffer-first file I/O, PTY terminals, and non-modal permissions.
+- Live side-by-side Settings split (`<leader>,` / `:config`) backed by `~/.config/rim/config.toml` for themes (8 built-in palettes, defaulting to `Rust`), fonts, leader key, and ACP agent profiles.
+
+## Scope
+
+Rim intentionally omits LSP clients, completion popups, Vim macros, named registers, marks, Visual-Block/Replace modes, nested horizontal splits, swap/backup files, and Vimscript/Lua plugins.
 
 ## Keybinds
 
@@ -23,42 +29,20 @@ Leader defaults to `Space`:
 
 | Keybind | Action |
 | --- | --- |
-| `<leader>e` | Toggle file tree |
-| `<leader>o` | Find files |
-| `<leader>g` | Live grep |
-| `<leader>f` | Grep word under cursor |
-| `<leader>b` | Open buffers |
+| `<leader>e` | Toggle file tree sidebar |
+| `<leader>o` | Fuzzy find files |
+| `<leader>g` | Live grep across workspace |
+| `<leader>f` | Live grep word under cursor |
+| `<leader>b` | Switch open buffers |
 | `<leader>s` / `<leader>S` | Save / save all |
-| `<leader>q` / `<leader>Q` | Quit all / close split or buffer |
+| `<leader>q` / `<leader>Q` | Quit all / close split, tab, or buffer |
 | `<leader>h` | Clear search highlight |
+| `<leader>P` | Toggle live Markdown preview split |
+| `<leader>a` | Inline AI completion (Normal) or edit prompt (Visual); review hunks with `y`/`n`/`Y`/`N`/`]c`/`[c`/`r` |
+| `<leader>A` | Toggle ACP Agent split (attaches selection in Visual) |
+| `<leader>t` + `n`/`c`/`o`/`l`/`h`/`1`-`9` | New tab, close, close others, next, prev, jump 1-9 |
+| `<leader>,` | Toggle Settings split pane |
 
-Ex commands: `:e`, `:w` / `:W`, `:q` / `:Q`, `:wq`, `:qa` / `:qall` (with `!`), `:vsp`, and `:config`.
+Splits and tabs: `Ctrl-w` + `v`/`h`/`l`/`w`/`q`/`=` manage vertical splits; `gt`/`gT`, `(Ctrl|Cmd)+Tab`, `(Ctrl|Cmd)+Shift+T`/`W`, and `Alt+1`-`9` navigate and manage tabs.
 
-## Build & Run
-
-Requires the [Blood](https://blood-lang.org/) toolchain.
-
-```sh
-blood build bim.main -o ./bim
-./bim
-```
-
-Open specific files, a vertical split, or jump to a line:
-
-```sh
-./bim +12 src/main.blood
-./bim src/config.blood assets/icon.png
-```
-
-Install bundled fonts (`OpenMono Kinky` and `Figtree`) so `bim` finds them from any directory:
-
-```sh
-mkdir -p ~/.local/share/bim/fonts
-cp assets/fonts/*.ttf ~/.local/share/bim/fonts/
-```
-
-Run the test suite:
-
-```sh
-blood test
-```
+Ex commands: `:e[!]`, `:w` / `:W`, `:q[!]`, `:wq[!]`, `:qa[!]`, `:vsp`, `:cd`, `:tcd`, `:lcd`, `:pwd`, `:Ex`, `:tabnew`, `:tabclose[!]`, `:tabnext`, `:tabprev`, `:tabonly[!]`, `:tabfirst`, `:tablast`, `:config`, `:agent [new|close]`, and `:noh`.
