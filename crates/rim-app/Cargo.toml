@@ -1,0 +1,17 @@
+[package]
+name = "rim-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "rim"
+path = "src/main.rs"
+
+[dependencies]
+rim-text.workspace = true
+rim-core.workspace = true
+rim-acp.workspace = true
+rim-media.workspace = true
+rim-ui.workspace = true

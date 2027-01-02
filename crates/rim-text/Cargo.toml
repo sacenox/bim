@@ -1,0 +1,10 @@
+[package]
+name = "rim-text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+memchr.workspace = true
+unicode-width.workspace = true

@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rim-text",
+    "crates/rim-core",
+    "crates/rim-acp",
+    "crates/rim-media",
+    "crates/rim-ui",
+    "crates/rim-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/sacenox/rim"
+
+[workspace.dependencies]
+rim-text = { path = "crates/rim-text" }
+rim-core = { path = "crates/rim-core" }
+rim-acp = { path = "crates/rim-acp" }
+rim-media = { path = "crates/rim-media" }
+rim-ui = { path = "crates/rim-ui" }
+memchr = { version = "=2.8.4", default-features = false, features = ["std"] }
+unicode-width = { version = "=0.2.3", default-features = false, features = ["cjk"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
