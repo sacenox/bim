@@ -4,3 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[dependencies]
+portable-pty = "=0.9.0"
+serde = { version = "=1.0.230", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "=1.0.158", default-features = false, features = ["std"] }
+thiserror = { version = "=2.0.32", default-features = false }
+tokio = { version = "=1.55.1", default-features = false, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "=0.2.192", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { version = "=1.55.1", default-features = false, features = ["macros", "rt-multi-thread", "time"] }
