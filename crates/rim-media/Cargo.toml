@@ -4,3 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[dependencies]
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tga", "tiff", "qoi", "pnm"] }
+resvg = { version = "=0.51.0", default-features = false, features = ["svgz", "text", "system-fonts", "raster-images"] }
+ffmpeg-next = { version = "=9.1.0", default-features = false, features = ["format", "codec", "software-resampling", "software-scaling"] }
+cpal = { version = "=0.18.2", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "=0.18.2", default-features = false, features = ["pipewire"] }
